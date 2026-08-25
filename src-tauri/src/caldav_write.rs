@@ -863,6 +863,7 @@ mod tests {
             guests: None,
             reminders: None,
             conference: None,
+            create_zoom: false,
             transparency,
             visibility,
         }
@@ -1147,6 +1148,7 @@ mod tests {
                 guests: None,
                 reminders: None,
                 conference: None,
+                create_zoom: false,
                 transparency: None,
                 visibility: None,
             }

@@ -330,6 +330,16 @@ const SAFE_EXACT: &[&str] = &[
     // src-tauri/src/caldav_write.rs — `respond` finding no ATTENDEE line for
     // the account, before any write; reached by a bare `?`.
     crate::caldav_write::NOT_A_GUEST_HERE,
+    // src-tauri/src/zoom.rs — fixed, secret-free refusals from the Zoom OAuth
+    // and create path. Endpoint status/error detail is logged separately and
+    // never interpolated into these strings; each reaches `connect_zoom` or an
+    // event command through a bare `?` and exact `user_facing` match.
+    crate::zoom::NOT_CONFIGURED,
+    crate::zoom::RECONNECT,
+    crate::zoom::AUTH_FAILED,
+    crate::zoom::CREATE_FAILED,
+    crate::zoom::ALL_DAY_UNSUPPORTED,
+    crate::zoom::TOO_LONG,
 ];
 
 /// The generic replacement. Deliberately says where to look rather than
@@ -686,6 +696,12 @@ mod tests {
             crate::write::REMINDER_OUT_OF_RANGE,
             crate::events::MEET_ONLY_ON_GOOGLE,
             crate::caldav_write::NOT_A_GUEST_HERE,
+            crate::zoom::NOT_CONFIGURED,
+            crate::zoom::RECONNECT,
+            crate::zoom::AUTH_FAILED,
+            crate::zoom::CREATE_FAILED,
+            crate::zoom::ALL_DAY_UNSUPPORTED,
+            crate::zoom::TOO_LONG,
         ];
         for expected in EXPECTED {
             assert!(
