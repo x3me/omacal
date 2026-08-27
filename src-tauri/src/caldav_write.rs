@@ -326,6 +326,7 @@ pub(crate) async fn create(
         }
         .await,
     )
+    .map_err(crate::events::mark_calendar_write_committed)
 }
 
 /// The resource name and the UID a create writes, given the UID the event
@@ -568,7 +569,11 @@ pub(crate) async fn update(
             client.put(&new_href, &ics, None).await.map_err(friendly)?;
             if let Err(e) = client.put(&href, &new_raw, master.etag.as_deref()).await {
                 tracing::error!(%e, %uid, "split wrote the new series but could not shorten the original");
-                anyhow::bail!(crate::events::SPLIT_LEFT_TWO_SERIES);
+                // Committed, as the Google split's is: the series that landed
+                // carries the form's fields, a new Zoom link among them.
+                return Err(crate::events::mark_calendar_write_committed(anyhow::anyhow!(
+                    crate::events::SPLIT_LEFT_TWO_SERIES
+                )));
             }
         }
     }
@@ -588,6 +593,7 @@ pub(crate) async fn update(
         }
         .await,
     )
+    .map_err(crate::events::mark_calendar_write_committed)
 }
 
 /// Google's response vocabulary rendered as `PARTSTAT` — two spellings of
@@ -1276,6 +1282,26 @@ mod tests {
 
             assert_eq!(crate::errors::user_facing(&err), crate::events::SPLIT_LEFT_TWO_SERIES);
             assert_eq!(put_paths(&server).await.len(), 2, "the tail landed, which is why it says so");
+        }
+
+        /// That half-done split is a committed write. The series that landed
+        /// already carries what the form asked for, a new Zoom link included,
+        /// so the event command must not delete the meeting behind it.
+        #[tokio::test]
+        async fn a_split_that_left_two_series_is_a_committed_write() {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(wiremock::matchers::path("/cal/series-1.ics"))
+                .respond_with(ResponseTemplate::new(500))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            accepting(&server).await;
+            let (state, ids) = seeded(&server, "split-zoom@x.test", &plain("RRULE:FREQ=WEEKLY")).await;
+
+            let err = split_third(&state, &ids, None).await.unwrap_err();
+
+            assert!(crate::events::is_calendar_write_committed(&err));
         }
 
         /// A series that ends after a set number of times is refused before
