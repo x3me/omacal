@@ -376,7 +376,11 @@ pub fn user_facing(err: &anyhow::Error) -> String {
     // Google answering with an error status, in the words CalDAV's already
     // get (`server_answered`). Every `ApiError::Http` carries the status
     // alone, a number and its fixed reason phrase, never a URL or a body.
-    if let Some(omacal_google::ApiError::Http(status)) = err.downcast_ref::<omacal_google::ApiError>() {
+    // Looked for under the committed-write marker too: a calendar move Google
+    // refuses after the fields were saved is marked, and is still this answer.
+    if let Some(omacal_google::ApiError::Http(status)) =
+        crate::events::without_committed_marker(err).downcast_ref::<omacal_google::ApiError>()
+    {
         return server_answered(status);
     }
 
