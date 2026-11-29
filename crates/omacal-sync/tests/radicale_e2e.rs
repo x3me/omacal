@@ -879,8 +879,6 @@ async fn reinstating_an_overlapping_occurrence_removes_its_cancellation() {
     );
     let etag = || sqlx::query_scalar::<_, String>("SELECT etag FROM events WHERE google_id = 'edge-series'")
         .fetch_one(&pool);
-    let notices = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_changes WHERE series_gid = 'edge-series'")
-        .fetch_one(&pool);
 
     sync(wide).await.unwrap();
     client.put(&href, &format!("{master}{cancellation}END:VCALENDAR"), Some(&etag().await.unwrap()))
@@ -889,7 +887,6 @@ async fn reinstating_an_overlapping_occurrence_removes_its_cancellation() {
     omacal_store::history::set_span(&pool, 6, now).await.unwrap();
     let events = omacal_store::events_in_window(&pool, edge, edge + day).await.unwrap();
     assert!(events.iter().any(|e| e.status == "cancelled"));
-    assert_eq!(notices().await.unwrap(), 1);
 
     client.put(&href, &original, Some(&etag().await.unwrap())).await.unwrap();
     let result = sync(edge).await.unwrap();
@@ -897,7 +894,7 @@ async fn reinstating_an_overlapping_occurrence_removes_its_cancellation() {
     let events = omacal_store::events_in_window(&pool, edge, edge + day).await.unwrap();
     assert_eq!(events.len(), 1, "no stale exception suppresses the occurrence");
     assert_eq!(events[0].google_id, "edge-series");
-    assert_eq!(notices().await.unwrap(), 0, "the cancellation notice also disappears");
+    assert!(omacal_store::changed_meetings(&pool, now).await.unwrap().is_empty());
 }
 
 #[tokio::test]

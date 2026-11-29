@@ -205,83 +205,71 @@ pub fn caldav_todo_to_stored(
     }
 }
 
-/// Before replacing a cached resource, recover its DATE identifiers for
-/// pre-migration rows. Within one resource distinct DATEs and their saved
-/// midnights have the same order, including across offset changes. Only
-/// pair complete sets: pruning can leave fewer rows than wire components.
-async fn recover_cached_dates(conn: &mut sqlx::SqliteConnection, calendar_id: i64) -> sqlx::Result<()> {
-    let resources: Vec<(String, String)> = sqlx::query_as(
-        "SELECT google_id, raw_ics FROM events WHERE calendar_id=?1 AND raw_ics IS NOT NULL
-         AND google_id IN (SELECT e.recurring_event_id FROM caldav_recurrence_dates d
-             JOIN events e ON e.calendar_id=d.calendar_id AND e.google_id=d.gid
-             WHERE d.calendar_id=?1 AND d.recurrence_date IS NULL)",
-    ).bind(calendar_id).fetch_all(&mut *conn).await?;
-    for (uid, raw) in resources {
-        let Some(root) = omacal_caldav::parse(&raw) else { continue };
-        let events = omacal_caldav::events_in(&root);
-        if events.len() != root.components("VEVENT").count() || events.iter().any(|e| e.uid != uid)
-            || root.components("VEVENT").filter(|c| c.prop("RECURRENCE-ID").is_none()).count() != 1 {
-            continue;
-        }
-        let dates: Option<Vec<_>> = root.components("VEVENT").filter_map(|c| c.prop("RECURRENCE-ID"))
-            .map(|p| match omacal_caldav::parse_time(p) {
-                Some(IcsTime::Date(d)) => Some(d),
-                _ => None,
-            }).collect();
-        let Some(mut dates) = dates else { continue };
-        dates.sort_unstable();
-        if dates.windows(2).any(|pair| pair[0] == pair[1]) { continue; }
-        let keys: Vec<String> = sqlx::query_scalar(
-            "SELECT google_id FROM events WHERE calendar_id=? AND recurring_event_id=?
-             ORDER BY original_start_utc",
-        ).bind(calendar_id).bind(&uid).fetch_all(&mut *conn).await?;
-        if keys.len() != dates.len() { continue; }
-        for (key, date) in keys.iter().zip(dates) {
-            sqlx::query("UPDATE caldav_recurrence_dates SET recurrence_date=?
-                         WHERE calendar_id=? AND gid=? AND recurrence_date IS NULL")
-                .bind(date.to_string()).bind(calendar_id).bind(key).execute(&mut *conn).await?;
-        }
+/// Cap expansion when checking whether a stored master still draws one slot.
+/// Normal rules produce a handful of occurrences over a two-day window; a
+/// dense rule truncates quickly and leaves the notice for the user to dismiss
+/// rather than stalling the sync transaction.
+const REINSTATE_EXPAND_LIMIT: u16 = 64;
+
+fn master_includes_slot(master: &StoredEvent, slot_ms: i64) -> bool {
+    if master.status == "cancelled" {
+        return false;
     }
-    Ok(())
+    let lines: Vec<String> = master
+        .recurrence
+        .as_deref()
+        .map(|rule| rule.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let series = omacal_core::Series {
+        dtstart_ms: master.start_utc,
+        dtstart_tz: &master.start_tz,
+        duration_ms: (master.end_utc - master.start_utc).max(0),
+        is_all_day: master.is_all_day,
+        recurrence: &lines,
+    };
+    let from_ms = slot_ms.saturating_sub(DAY_MS);
+    let to_ms = slot_ms.saturating_add(DAY_MS);
+    match omacal_core::recur::expand(&series, from_ms, to_ms, REINSTATE_EXPAND_LIMIT) {
+        Ok(expanded) => expanded.intervals.iter().any(|i| i.start_ms == slot_ms),
+        Err(_) => false,
+    }
 }
 
 /// A delete trigger records a cancellation even if removing an override
-/// merely reinstated the original slot. Recheck orphan notices on subsequent
-/// reports too: the organizer may later remove an EXDATE without sending
-/// another detached event.
+/// merely reinstated the original slot. Recheck active future orphan notices
+/// on subsequent reports too: the organizer may later remove an EXDATE without
+/// sending another detached event. Expanding the stored master with the grid's
+/// own `expand` keeps the tray and calendar grid in agreement.
 async fn clear_reinstated_notices(
     conn: &mut sqlx::SqliteConnection,
     calendar_id: i64,
-    masters: &HashMap<String, CalEvent>,
-    cal_tz: &str,
+    masters: &HashMap<&str, &StoredEvent>,
+    now_ms: i64,
 ) -> sqlx::Result<()> {
-    let notices: Vec<(String, String, bool, Option<String>)> = sqlx::query_as(
-        "SELECT ec.gid, ec.series_gid, d.gid IS NOT NULL, d.recurrence_date FROM event_changes ec
-         LEFT JOIN caldav_recurrence_dates d ON d.calendar_id=ec.calendar_id AND d.gid=ec.gid
-         WHERE ec.calendar_id = ?1 AND ec.series_gid IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM events e
-                           WHERE e.calendar_id = ec.calendar_id AND e.google_id = ec.gid)",
+    if masters.is_empty() {
+        return Ok(());
+    }
+    let notices: Vec<(String, String)> = sqlx::query_as(
+        "SELECT ec.gid, ec.series_gid FROM event_changes ec
+          WHERE ec.calendar_id = ?1
+            AND ec.series_gid IS NOT NULL
+            AND ec.dismissed = 0
+            AND COALESCE(ec.old_end_utc, ec.old_start_utc) > ?2
+            AND NOT EXISTS (SELECT 1 FROM events e
+                            WHERE e.calendar_id = ec.calendar_id AND e.google_id = ec.gid)",
     )
     .bind(calendar_id)
+    .bind(now_ms)
     .fetch_all(&mut *conn)
     .await?;
-    for (gid, series, date_id, date) in notices {
-        let Some(master) = masters.get(&series) else { continue };
+    for (gid, series) in notices {
+        let Some(master) = masters.get(series.as_str()) else { continue };
         // CalDAV keys are uid#<original-start-ms>. The notice's old_start_utc
         // can be the moved time, so it cannot identify the original slot.
         let Some((uid, timestamp)) = gid.rsplit_once('#') else { continue };
         let Ok(slot) = timestamp.parse::<i64>() else { continue };
         if uid != series { continue; }
-        // The organizer may have changed the master to a timed series
-        // between REPORTs. Its rule then names instants, even if the last
-        // detached component we saw used a DATE.
-        let reinstated = match date {
-            _ if !matches!(master.start, IcsTime::Date(_)) => master.includes_occurrence(slot, cal_tz),
-            Some(date) => date.parse().ok().is_some_and(|d| master.includes_date(d, cal_tz)),
-            None if date_id => master.includes_legacy_date_id(slot, cal_tz),
-            None => master.includes_occurrence(slot, cal_tz),
-        };
-        if reinstated {
+        if master_includes_slot(master, slot) {
             sqlx::query("DELETE FROM event_changes WHERE calendar_id = ?1 AND gid = ?2")
                 .bind(calendar_id).bind(gid).execute(&mut *conn).await?;
         }
@@ -352,8 +340,7 @@ pub async fn sync_caldav_calendar(
             .events_in_window(collection_url, window_start_ms, window_end_ms)
             .await?;
         let mut seen: Vec<String> = Vec::new();
-        let mut masters = HashMap::new();
-        let mut recurrence_ids = Vec::new();
+        let mut complete_masters: Vec<usize> = Vec::new();
         let mut rows: Vec<(StoredEvent, Option<(String, String)>)> = Vec::new();
         for res in &resources {
             let Some(root) = omacal_caldav::parse(&res.ics) else {
@@ -369,12 +356,6 @@ pub async fn sync_caldav_calendar(
                     tracing::warn!(url = %res.url, "VEVENT with unusable times; skipping");
                     continue;
                 };
-                if let Some(rid) = &ev.recurrence_id {
-                    recurrence_ids.push((stored.google_id.clone(), match rid {
-                        IcsTime::Date(d) => Some(*d),
-                        _ => None,
-                    }));
-                }
                 seen.push(stored.google_id.clone());
                 // The master (first, by events_in's ordering) carries the
                 // resource pointer and raw bytes for the write path.
@@ -384,17 +365,21 @@ pub async fn sync_caldav_calendar(
             // A REPORT returns the whole resource. Trust its exception list
             // only if we read every component and they belong to one master.
             let resource = &rows[first..];
-            if let (Some(((master, _), exceptions)), Some(event)) = (resource.split_first(), events.into_iter().next()) {
+            if let Some(((master, _), exceptions)) = resource.split_first() {
                 let uid = master.google_id.as_str();
                 if master.recurring_event_id.is_none()
                     && exceptions.iter().all(|(e, _)| e.recurring_event_id.as_deref() == Some(uid))
                     && root.components("VEVENT").count() == resource.len()
                     && root.components("VEVENT").any(|c| c.prop("RECURRENCE-ID").is_none())
                 {
-                    masters.insert(master.google_id.clone(), event);
+                    complete_masters.push(first);
                 }
             }
         }
+        let masters: HashMap<&str, &StoredEvent> = complete_masters
+            .iter()
+            .map(|&idx| (rows[idx].0.google_id.as_str(), &rows[idx].0))
+            .collect();
 
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(anyhow::Error::from)?;
         let enabled: Option<i64> =
@@ -411,20 +396,6 @@ pub async fn sync_caldav_calendar(
         // is the baseline, not news (`forget_baseline_changes`).
         let first_sync = omacal_store::is_first_sync(&mut tx, calendar_id).await.map_err(anyhow::Error::from)?;
 
-        recover_cached_dates(&mut tx, calendar_id).await.map_err(anyhow::Error::from)?;
-        for (gid, date) in recurrence_ids {
-            if let Some(date) = date {
-                sqlx::query("INSERT INTO caldav_recurrence_dates(calendar_id,gid,recurrence_date)
-                             VALUES (?,?,?) ON CONFLICT(calendar_id,gid) DO UPDATE
-                             SET recurrence_date=excluded.recurrence_date")
-                    .bind(calendar_id).bind(gid).bind(date.to_string())
-                    .execute(&mut *tx).await.map_err(anyhow::Error::from)?;
-            } else {
-                // A DATE-TIME override can reuse a former DATE's numeric key.
-                sqlx::query("DELETE FROM caldav_recurrence_dates WHERE calendar_id=? AND gid=?")
-                    .bind(calendar_id).bind(gid).execute(&mut *tx).await.map_err(anyhow::Error::from)?;
-            }
-        }
         for (row, src) in &rows {
             let id = omacal_store::upsert_event(&mut *tx, row).await?;
             if let Some((href, ics)) = src {
@@ -440,6 +411,7 @@ pub async fn sync_caldav_calendar(
         }
 
         // Reconcile the requested window and every complete resource it returned.
+        let complete_resources: Vec<&str> = masters.keys().copied().collect();
         let deleted = crate::reap::delete_unnamed(
             &mut tx,
             calendar_id,
@@ -447,14 +419,14 @@ pub async fn sync_caldav_calendar(
             crate::reap::Reach::CalDav {
                 start_ms: window_start_ms,
                 end_ms: window_end_ms,
-                complete_resources: &masters.keys().map(String::as_str).collect::<Vec<_>>(),
+                complete_resources: &complete_resources,
             },
         )
         .await
         .map_err(anyhow::Error::from)?;
         outcome.deleted += deleted as usize;
 
-        clear_reinstated_notices(&mut tx, calendar_id, &masters, &cal_tz)
+        clear_reinstated_notices(&mut tx, calendar_id, &masters, now_ms)
             .await.map_err(anyhow::Error::from)?;
 
         let window_start_ms = omacal_store::history::retain_current_history(
@@ -479,10 +451,6 @@ pub async fn sync_caldav_calendar(
         if first_sync {
             omacal_store::forget_baseline_changes(&mut tx, calendar_id).await.map_err(anyhow::Error::from)?;
         }
-        sqlx::query("DELETE FROM caldav_recurrence_dates AS d WHERE calendar_id=?
-                     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.calendar_id=d.calendar_id AND e.google_id=d.gid)
-                     AND NOT EXISTS (SELECT 1 FROM event_changes ec WHERE ec.calendar_id=d.calendar_id AND ec.gid=d.gid)")
-            .bind(calendar_id).execute(&mut *tx).await.map_err(anyhow::Error::from)?;
         tx.commit().await.map_err(anyhow::Error::from)?;
     }
 
@@ -1308,6 +1276,153 @@ mod tests {
                 .filter(|r| r.method.as_str() == "REPORT").count();
             assert_eq!(count, reports, "start {start}");
         }
+    }
+
+    #[tokio::test]
+    async fn reinstated_notice_check_matches_grid_and_skips_inactive_rows() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        async fn serve(server: &MockServer, tag: &str, master: &str, exception: &str) {
+            server.reset().await;
+            let guest = "ORGANIZER:mailto:organizer@example.test\nATTENDEE;PARTSTAT=ACCEPTED:mailto:guest@example.test";
+            let ics = format!(
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:s\nSUMMARY:Meeting\nDTSTART{master}\n{guest}\nEND:VEVENT\n{exception}END:VCALENDAR"
+            );
+            for (verb, path, prop) in [
+                ("PROPFIND", "/cal/", format!("<cs:getctag>{tag}</cs:getctag>")),
+                ("REPORT", "/cal/s.ics", format!("<d:getetag>{tag}</d:getetag><c:calendar-data>{ics}</c:calendar-data>")),
+            ] {
+                let xml = format!(
+                    r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/"><d:response><d:href>{path}</d:href><d:propstat><d:prop>{prop}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                );
+                Mock::given(method(verb))
+                    .respond_with(ResponseTemplate::new(207).set_body_string(xml))
+                    .mount(server)
+                    .await;
+            }
+        }
+
+        let server = MockServer::start().await;
+        let url = format!("{}/cal/", server.uri());
+        let client = CalDavClient::new(&server.uri(), "guest@example.test", "pw").unwrap();
+        let pool = omacal_store::connect_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts (google_sub, email, created_at, provider)
+             VALUES ('caldav:guest', 'guest@example.test', 0, 'caldav')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO calendars (account_id, google_id, summary, timezone, access_role)
+             VALUES (1, ?1, 'Meetings', 'America/Havana', 'owner')",
+        )
+        .bind(&url)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let now = ms("2026-03-07T12:00:00Z");
+        let end = ms("2026-04-01T00:00:00Z");
+        let sync = || sync_caldav_calendar(&pool, &client, 1, &url, true, false, now - 7 * DAY_MS, end, now);
+
+        // All-day series crossing Havana's skipped midnight (2026-03-08):
+        // move March 8, then genuinely cancel via EXDATE, then restore it.
+        let master = ";VALUE=DATE:20260306\nRRULE:FREQ=DAILY;COUNT=5";
+        let moved = "BEGIN:VEVENT\nUID:s\nRECURRENCE-ID;VALUE=DATE:20260308\nDTSTART;VALUE=DATE:20260312\nSUMMARY:Meeting\nORGANIZER:mailto:organizer@example.test\nATTENDEE;PARTSTAT=ACCEPTED:mailto:guest@example.test\nEND:VEVENT\n";
+        serve(&server, "t1", master, moved).await;
+        sync().await.unwrap();
+
+        serve(&server, "t2", &format!("{master}\nEXDATE;VALUE=DATE:20260308"), "").await;
+        sync().await.unwrap();
+        let cancelled = omacal_store::changed_meetings(&pool, now).await.unwrap();
+        assert_eq!(cancelled.len(), 1, "genuine EXDATE keeps the guest notice");
+        assert_eq!(cancelled[0].kind, "cancelled");
+
+        // Seed two inactive orphan rows on the same series whose slots the
+        // restored master also produces: one dismissed future row, one past row.
+        let dismissed_slot = ms("2026-03-09T04:00:00Z"); // 2026-03-09 midnight Havana (CDT -4)
+        let past_slot = ms("2026-03-06T05:00:00Z"); // 2026-03-06 midnight Havana (CST -5)
+        let dismissed_gid = format!("s#{dismissed_slot}");
+        let past_gid = format!("s#{past_slot}");
+        for (gid, start, end_utc, dismissed) in [
+            (&dismissed_gid, dismissed_slot, dismissed_slot + DAY_MS, 1i64),
+            (&past_gid, past_slot, past_slot + DAY_MS, 0i64),
+        ] {
+            sqlx::query(
+                "INSERT INTO event_changes
+                 (calendar_id, gid, series_gid, kind, is_all_day, old_start_utc, old_end_utc, dismissed, changed_at_ms)
+                 VALUES (1, ?1, 's', 'cancelled', 1, ?2, ?3, ?4, 0)",
+            )
+            .bind(gid)
+            .bind(start)
+            .bind(end_utc)
+            .bind(dismissed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // Restoring March 8 clears the active future notice, while dismissed
+        // and past rows are never touched.
+        serve(&server, "t3", master, "").await;
+        sync().await.unwrap();
+        assert!(
+            omacal_store::changed_meetings(&pool, now).await.unwrap().is_empty(),
+            "restored slot clears the active cancellation notice"
+        );
+        let remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT gid FROM event_changes WHERE calendar_id = 1 ORDER BY gid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let mut expected = vec![dismissed_gid, past_gid];
+        expected.sort();
+        assert_eq!(
+            remaining, expected,
+            "dismissed and past orphan notices are skipped by clear_reinstated_notices"
+        );
+    }
+
+    #[test]
+    fn dense_rule_truncation_keeps_notice_safely() {
+        let start = "2026-08-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let slot = "2026-08-10T12:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let master = StoredEvent {
+            id: 1,
+            calendar_id: 1,
+            google_id: "dense".into(),
+            summary: Some("Dense".into()),
+            location: None,
+            start_utc: start,
+            end_utc: start + 60_000,
+            start_tz: "UTC".into(),
+            end_tz: "UTC".into(),
+            is_all_day: false,
+            recurrence: Some("RRULE:FREQ=MINUTELY".into()),
+            recurring_event_id: None,
+            original_start_utc: None,
+            status: "confirmed".into(),
+            self_response: None,
+            conference_uri: None,
+            color_hex: None,
+            calendar_timezone: "UTC".into(),
+            description: None,
+            etag: None,
+            sequence: 0,
+            organizer_email: None,
+            guests_can_modify: false,
+            transparency: "opaque".into(),
+            visibility: "default".into(),
+            attendees: Vec::new(),
+            reminders: Default::default(),
+            calendar_default_reminders: Vec::new(),
+        };
+        // Over [slot - 1 day, slot + 1 day), FREQ=MINUTELY hits the expansion
+        // cap well before `slot`, so it returns quickly and leaves the notice.
+        assert!(!master_includes_slot(&master, slot));
     }
 
 }
