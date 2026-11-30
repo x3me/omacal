@@ -74,6 +74,16 @@ fn read_system_zone() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Whether `event` is a mutation of `/etc/localtime` rather than `/etc`'s
+/// background traffic (`passwd`, `ld.so.cache`) or a process opening a copied
+/// `/etc/localtime` to read it ([`crate::theme_watch::is_change`]).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn touches_localtime(event: &notify::Event) -> bool {
+    let localtime = std::ffi::OsStr::new("localtime");
+    crate::theme_watch::is_change(&event.kind)
+        && event.paths.iter().any(|p| p.file_name() == Some(localtime))
+}
+
 /// Starts the watcher. Never fatal — a box where `/etc` cannot be watched
 /// just goes without the banner, exactly as every install did before this
 /// module existed.
@@ -112,10 +122,9 @@ pub(crate) fn spawn(app: tauri::AppHandle) {
 
         let mut last = read_system_zone();
         for event in &rx {
-            // `/etc` is a busy directory; only `localtime` is our business.
+            // `/etc` is a busy directory; only a mutation of `localtime` is our business.
             let Ok(event) = event else { continue };
-            let localtime = std::ffi::OsStr::new("localtime");
-            if !event.paths.iter().any(|p| p.file_name() == Some(localtime)) {
+            if !touches_localtime(&event) {
                 continue;
             }
             // Debounce: the symlink swap arrives as a remove/create burst.
@@ -198,5 +207,46 @@ mod tests {
         assert_eq!(zone_name_of("/etc/localtime.bak"), None);
         assert_eq!(zone_name_of(""), None);
         assert_eq!(zone_name_of("/usr/share/zoneinfo/"), None, "the tree root names no zone");
+    }
+
+    /// `/etc` wakes for `passwd` and `ld.so.cache` traffic, and on distros
+    /// where `/etc/localtime` is a copied file rather than a symlink, every
+    /// process reading the zone opens it too. Only a mutation of `localtime`
+    /// itself counts.
+    #[test]
+    fn reading_localtime_or_mutating_other_files_is_ignored() {
+        use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, Event, EventKind, ModifyKind, RenameMode};
+
+        let at = |kind, path: &str| Event::new(kind).add_path(path.into());
+
+        assert!(!touches_localtime(&at(
+            EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            "/etc/localtime",
+        )), "opening localtime for reading is not a timezone move");
+        assert!(!touches_localtime(&at(
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            "/etc/localtime",
+        )));
+        assert!(!touches_localtime(&at(
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            "/etc/passwd",
+        )), "another file in /etc");
+        assert!(!touches_localtime(&at(
+            EventKind::Create(CreateKind::Any),
+            "/etc/localtime.tmp",
+        )), "staging name, not localtime itself");
+
+        assert!(touches_localtime(&at(
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            "/etc/localtime",
+        )));
+        assert!(touches_localtime(&at(
+            EventKind::Create(CreateKind::Any),
+            "/etc/localtime",
+        )));
+        assert!(touches_localtime(&at(
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            "/etc/localtime",
+        )));
     }
 }
