@@ -17,6 +17,56 @@ pub fn watch_target() -> Option<PathBuf> {
     crate::theme::omarchy_theme_dir()?.parent().map(PathBuf::from)
 }
 
+/// Whether a watcher event says something on disk changed, rather than that
+/// something opened or read a file.
+///
+/// `notify`'s Linux backend subscribes to `IN_OPEN` alongside the mutation
+/// masks (`inotify.rs`), so every read of `~/.config/fontconfig/fonts.conf`
+/// arrives as `Access(Open(_))`. Acting on that emitted `font-changed`, which
+/// ran `fc-match`, which opened `fonts.conf` after the 150 ms debounce — six
+/// `fc-match` spawns a second forever while "Use the Omarchy font" was on
+/// (~12% of a core on an M2 Omarchy laptop in v6.8.0–v6.11.0), plus spurious
+/// wakeups whenever another process read `fonts.conf`.
+///
+/// `Close(Write)` (`IN_CLOSE_WRITE`) is kept: it marks the end of an in-place
+/// write, not a read.
+pub(crate) fn is_change(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode, EventKind};
+    match kind {
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
+        EventKind::Access(_) => false,
+        EventKind::Create(_)
+        | EventKind::Modify(_)
+        | EventKind::Remove(_)
+        | EventKind::Any
+        | EventKind::Other => true,
+    }
+}
+
+/// Blocks until a real change arrives on `rx`, then waits `debounce` and
+/// drains whatever arrived alongside it. `false` only when the sender hangs up.
+///
+/// The [`is_change`] gate sits **before** the sleep: a read-only open is
+/// dropped in place without sleeping, emitting `font-changed`, or touching
+/// SQLite.
+fn next_change(
+    rx: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    debounce: std::time::Duration,
+) -> bool {
+    for event in rx {
+        let Ok(event) = event else {
+            continue;
+        };
+        if !is_change(&event.kind) {
+            continue;
+        }
+        std::thread::sleep(debounce);
+        while rx.try_recv().is_ok() {}
+        return true;
+    }
+    false
+}
+
 /// Starts the theme watcher. A no-op when there is nothing to watch (macOS,
 /// or a Linux box without Omarchy), and never fatal — a watcher that cannot
 /// start leaves the app on its startup palette.
@@ -74,14 +124,8 @@ pub fn spawn(app: AppHandle) {
             appearance(&app),
             auto_pair(&app),
         );
-        for event in &rx {
-            if event.is_err() {
-                continue;
-            }
-            // Debounce: a theme switch touches several paths in quick succession.
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            while rx.try_recv().is_ok() {}
-
+        // Debounce: a theme switch touches several paths in quick succession.
+        while next_change(&rx, std::time::Duration::from_millis(150)) {
             // The font may have moved, and whatever the palette did: a
             // refresh to the same theme, or one under a pinned palette, is
             // just when it has, and both stop below without a word. So it is
@@ -114,6 +158,11 @@ pub fn spawn(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notify::event::{
+        AccessKind, AccessMode, CreateKind, DataChange, Event, EventKind, MetadataKind, ModifyKind,
+        RemoveKind, RenameMode,
+    };
+    use std::time::Duration;
 
     #[test]
     fn there_is_nothing_to_watch_without_an_omarchy_theme() {
@@ -128,5 +177,81 @@ mod tests {
     fn spawning_without_a_target_is_a_no_op() {
         // Proves the guard exists: no panic, no watcher, no error.
         assert!(watch_target().is_none() || watch_target().is_some());
+    }
+
+    /// The M2 Omarchy CPU loop (v6.8.0–v6.11.0): `fc-match monospace` opens
+    /// `~/.config/fontconfig/fonts.conf` for reading, which `notify`'s Linux
+    /// backend reports as `Access(Open(Any))`. Counting any non-write access
+    /// as a change re-emitted `font-changed` every 150 ms forever.
+    #[test]
+    fn opens_and_reads_never_count_as_a_change_while_writes_do() {
+        for access in [
+            EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            EventKind::Access(AccessKind::Open(AccessMode::Read)),
+            EventKind::Access(AccessKind::Open(AccessMode::Write)),
+            EventKind::Access(AccessKind::Open(AccessMode::Execute)),
+            EventKind::Access(AccessKind::Open(AccessMode::Other)),
+            EventKind::Access(AccessKind::Read),
+            EventKind::Access(AccessKind::Any),
+            EventKind::Access(AccessKind::Other),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            EventKind::Access(AccessKind::Close(AccessMode::Any)),
+            EventKind::Access(AccessKind::Close(AccessMode::Execute)),
+            EventKind::Access(AccessKind::Close(AccessMode::Other)),
+        ] {
+            assert!(!is_change(&access), "{access:?} is an access, not a change");
+        }
+
+        for mutation in [
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            EventKind::Create(CreateKind::File),
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Any,
+            EventKind::Other,
+        ] {
+            assert!(is_change(&mutation), "{mutation:?} is a change");
+        }
+    }
+
+    /// Reaches the loop driver (`next_change`) itself: a stream of `fc-match`
+    /// opens and watcher errors never wakes the caller, a write-close alone
+    /// does, and a multi-event write burst wakes once with trailing opens
+    /// ignored afterwards.
+    #[test]
+    fn next_change_drops_opens_and_coalesces_a_write_burst() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(notify::Error::generic("transient"))).unwrap();
+        for _ in 0..8 {
+            tx.send(Ok(Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any))))).unwrap();
+        }
+        tx.send(Ok(Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read))))).unwrap();
+        drop(tx);
+        assert!(!next_change(&rx, Duration::ZERO), "read-only opens never wake the watcher");
+
+        // `IN_CLOSE_WRITE` on its own (e.g. truncating/rewriting in place) wakes.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))))).unwrap();
+        drop(tx);
+        assert!(next_change(&rx, Duration::ZERO), "a write-close wakes the watcher");
+        assert!(!next_change(&rx, Duration::ZERO));
+
+        // A real font/theme write burst wakes once; `fc-match`'s subsequent
+        // open of `fonts.conf` does not re-trigger a second wake.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any))))).unwrap();
+        tx.send(Ok(Event::new(EventKind::Create(CreateKind::File)))).unwrap();
+        tx.send(Ok(Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))))).unwrap();
+        tx.send(Ok(Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))))).unwrap();
+        assert!(next_change(&rx, Duration::ZERO), "the burst wakes once");
+
+        // Now `fc-match` runs in answer to `font-changed` and opens `fonts.conf`.
+        tx.send(Ok(Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any))))).unwrap();
+        tx.send(Ok(Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read))))).unwrap();
+        drop(tx);
+        assert!(!next_change(&rx, Duration::ZERO), "fc-match's own open does not loop");
     }
 }
