@@ -25,7 +25,7 @@ import type { TemperatureUnit } from '../../src/lib/temperature';
 import { sliceWeek } from '../../src/lib/weekwindow';
 import {
   labelledWeek, weekLabel, APP_FIVE_MIN_AGO, APP_NOW, APP_SERIES_ID, APP_SERIES_OCCURRENCE,
-  LOCAL_TASK_LIST, TASK_LISTS, TASKS, VISIBILITY_TASKS, TIMED_TASK, DONE_HISTORY, IMPORT_PLANS,
+  LOCAL_TASK_LIST, TASK_LISTS, TASKS, VISIBILITY_TASKS, TIMED_TASK, MANY_OVERDUE, DONE_HISTORY, IMPORT_PLANS,
   APP_ONE_OFF_ID, APP_ONE_OFF_START, APP_GUESTS_ID, APP_SOLO_SERIES_ID,
   POPOVER_DETAILS, busyDayMonth,
   appWritableWeek, APP_WRITE_CALENDARS, APP_WEATHER, CREATED_DETAIL, crossZoneWeek,
@@ -1038,6 +1038,7 @@ export function installTauriStub(scenario: string): Harness {
   preferencesPending = scenario === 'launched-with-preferences';
   // The default week, with a task due at an hour beside its one meeting.
   if (scenario === 'timed-task') taskRows = [...TASKS, TIMED_TASK];
+  if (scenario === 'many-tasks') taskRows = [...TASKS, ...MANY_OVERDUE];
   if (scenario === 'task-visibility') taskRows = [...VISIBILITY_TASKS];
   // Task lists from a CalDAV server that publishes no colour: `color_hex`
   // null on the calendar, the list and every task.

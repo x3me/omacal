@@ -2166,6 +2166,21 @@ export const TIMED_TASK: Task = {
   completed: false, status: 'needs-action', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true,
 };
 
+/** The `many-tasks` scenario (#227). Twenty overdue tasks land on today,
+ *  which holds 22 with the two `TASKS` already put there: enough that an
+ *  open day must scroll rather than push the hours off the screen. Tuesday
+ *  holds exactly three (no "+N more"), Wednesday four ("+1 more"), so a
+ *  cap that is off by one, or one click opening every day, shows. */
+const manyTask = (id: number, summary: string, dueMs: number): Task => ({
+  id, calendarId: 2, summary, notes: null, dueMs, dueAllDay: true,
+  completed: false, status: 'needs-action', completedMs: null, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true,
+});
+export const MANY_OVERDUE: Task[] = [
+  ...Array.from({ length: 20 }, (_, i) => manyTask(40 + i, `Overdue chore ${i + 1}`, APP_MON - (i + 1) * 24 * H)),
+  ...Array.from({ length: 3 }, (_, i) => manyTask(70 + i, `Tuesday task ${i + 1}`, APP_MON + 24 * H)),
+  ...Array.from({ length: 4 }, (_, i) => manyTask(80 + i, `Wednesday task ${i + 1}`, APP_MON + 2 * 24 * H)),
+];
+
 /** What `plan_ics_import` answers, by the shape a spec asks for: a file
  *  with something to import and something refused, and one with nothing.
  *  Two guest entries, because the panel's whole job is saying that out

@@ -8620,6 +8620,42 @@ test.describe('tasks on the grid', () => {
     await expect(row.getByText('Old standup note')).toHaveCount(0);
   });
 
+  /** #227: a day shows three tasks above the grid and folds the rest
+   *  behind "+N more", so twenty overdue tasks cannot push the hours off the
+   *  screen. "Show fewer" folds them again; the Tasks pane keeps the full list. */
+  test('a day with many tasks shows three and a "+N more"', async ({ page }) => {
+    await openWeek(page, 'many-tasks');
+    const DAY = 24 * 3_600_000;
+    const cell = (day: number) => page.locator(`.trow .tcell[data-start-ms="${APP_MON + day * DAY}"]`);
+    const [today, tuesday, wednesday] = [cell(0), cell(1), cell(2)];
+    await expect(today.locator('.tchip')).toHaveCount(3);
+    // Exactly three fit: no "+0 more".
+    await expect(tuesday.locator('.tchip')).toHaveCount(3);
+    await expect(tuesday.locator('.tmore')).toHaveCount(0);
+    await expect(wednesday.getByRole('button', { name: '+1 more' })).toBeVisible();
+
+    // The button says which day it opens, to a screen reader.
+    await today.getByRole('button', { name: '+19 more on Mon 29' }).click();
+    await expect(today.locator('.tchip')).toHaveCount(22);
+    await expect(wednesday.locator('.tchip')).toHaveCount(3);
+    // Open, the row scrolls rather than taking the hours' room.
+    const row = (await page.locator('.trow .track').boundingBox())!;
+    expect(row.height).toBeLessThanOrEqual(page.viewportSize()!.height * 0.38 + 1);
+    // And without a scrollbar that would narrow the columns under it.
+    expect(await page.locator('.trow .track').evaluate((el) => getComputedStyle(el).scrollbarWidth)).toBe('none');
+    expect((await page.locator('.body').first().boundingBox())!.height).toBeGreaterThan(200);
+
+    await today.getByRole('button', { name: 'Show fewer' }).click();
+    await expect(today.locator('.tchip')).toHaveCount(3);
+    await expect(today.getByRole('button', { name: '+19 more' })).toBeVisible();
+  });
+
+  test('a day with three tasks or fewer has no "+N more"', async ({ page }) => {
+    await openWeek(page);
+    await expect(page.locator('.trow .tchip')).not.toHaveCount(0);
+    await expect(page.locator('.trow .tmore')).toHaveCount(0);
+  });
+
   test('dragging a task to another day moves its due date', async ({ page }) => {
     await openWeek(page);
     // The title is the grab handle; the checkbox beside it is not.
