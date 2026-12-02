@@ -8620,6 +8620,26 @@ test.describe('tasks on the grid', () => {
     await expect(row.getByText('Old standup note')).toHaveCount(0);
   });
 
+  /** #227: a day shows three tasks above the grid and folds the rest
+   *  behind "+N more", so twenty overdue tasks cannot push the hours off the
+   *  screen. "Show less" folds them again; the Tasks pane keeps the full list. */
+  test('a day with many tasks shows three and a "+N more"', async ({ page }) => {
+    await openWeek(page, 'many-tasks');
+    const today = page.locator(`.trow .tcell[data-start-ms="${APP_MON}"]`);
+    await expect(today.locator('.tchip')).toHaveCount(3);
+    await today.getByRole('button', { name: '+5 more' }).click();
+    await expect(today.locator('.tchip')).toHaveCount(8);
+    await today.getByRole('button', { name: 'Show less' }).click();
+    await expect(today.locator('.tchip')).toHaveCount(3);
+    await expect(today.getByRole('button', { name: '+5 more' })).toBeVisible();
+  });
+
+  test('a day with three tasks or fewer has no "+N more"', async ({ page }) => {
+    await openWeek(page);
+    await expect(page.locator('.trow .tchip')).not.toHaveCount(0);
+    await expect(page.locator('.trow .tmore')).toHaveCount(0);
+  });
+
   test('dragging a task to another day moves its due date', async ({ page }) => {
     await openWeek(page);
     // The title is the grab handle; the checkbox beside it is not.

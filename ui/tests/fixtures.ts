@@ -2166,6 +2166,14 @@ export const TIMED_TASK: Task = {
   completed: false, status: 'needs-action', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true,
 };
 
+/** The `many-tasks` scenario (#227): six more overdue tasks, so today's cell
+ *  in the TASKS row holds eight with the two `TASKS` already puts there. */
+export const MANY_OVERDUE: Task[] = Array.from({ length: 6 }, (_, i) => ({
+  id: 40 + i, calendarId: 2, summary: `Overdue chore ${i + 1}`, notes: null,
+  dueMs: APP_MON - (i + 1) * 24 * H, dueAllDay: true,
+  completed: false, status: 'needs-action' as const, completedMs: null, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true,
+}));
+
 /** What `plan_ics_import` answers, by the shape a spec asks for: a file
  *  with something to import and something refused, and one with nothing.
  *  Two guest entries, because the panel's whole job is saying that out

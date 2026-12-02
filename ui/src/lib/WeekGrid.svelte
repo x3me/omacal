@@ -964,6 +964,19 @@
     ];
   }
 
+  /** Tasks a day shows in the row before "+N more" (#227). Twenty overdue
+   *  tasks used to stack on today and push the hours off the screen; three
+   *  say what is due, and the Tasks pane keeps the full list. */
+  const TASK_ROW_CAP = 3;
+  /** The days whose tasks are all shown, by `dateKey`. Each day opens on its
+   *  own: the day with twenty overdue tasks is not every day. */
+  let tasksOpen = $state(new Set<string>());
+  function toggleTasksOpen(key: string) {
+    const next = new Set(tasksOpen);
+    if (!next.delete(key)) next.add(key);
+    tasksOpen = next;
+  }
+
   /** Whether any visible day has something for the row. It exists only then,
    *  and while a task is carried in from the Tasks pane: the row is where a
    *  task lands with a date and no hour, so it has to be there to aim at. */
@@ -2234,10 +2247,12 @@
     <div class="track"><div class="tcols" class:sliding={panActive}
          style="--cols:{renderedDays.length}; --visible:{visible}" style:transform={trackTransform}>
       {#each renderedDays as d (d.start_ms)}
+        {@const dayTasks = rowTasksFor(d)}
+        {@const open = tasksOpen.has(dateKey(d.start_ms))}
         <div class="tcell" data-start-ms={d.start_ms}
              class:drop={(taskDropMs === d.start_ms && taskDropMs !== taskDrag?.fromMs)
                || (paneLanding?.allDay === true && paneLanding.dayStartMs === d.start_ms)}>
-          {#each rowTasksFor(d) as chip (chip.id)}
+          {#each open ? dayTasks : dayTasks.slice(0, TASK_ROW_CAP) as chip (chip.id)}
             {#if !inFlight(chip)}
               <div class="tchip" class:over={chip.overdue} style:--cal={calendarInk(chip.color)}>
                 <input
@@ -2256,6 +2271,12 @@
               </div>
             {/if}
           {/each}
+          {#if dayTasks.length > TASK_ROW_CAP}
+            <button class="tmore" aria-expanded={open}
+                    onclick={() => toggleTasksOpen(dateKey(d.start_ms))}>
+              {open ? 'Show less' : `+${dayTasks.length - TASK_ROW_CAP} more`}
+            </button>
+          {/if}
           <!-- The chip in flight, drawn in the column it would land in. -->
           {#if taskDropMs === d.start_ms && taskDrag?.moving}
             <div class="tchip landing" class:over={taskDrag.chip.overdue}
@@ -2690,6 +2711,10 @@
   /* Inset 3px each side, as a timed block is, so a chip's edges stand over
      the edges of the meetings in its column. */
   .tcell { min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 0 3px; }
+  /* #227: the band's own "+N more" look, a quiet line under the chips. */
+  .tmore { align-self: flex-start; font: inherit; font-size: 11px; color: var(--muted);
+           background: none; border: 0; padding: 0 2px; cursor: pointer; }
+  .tmore:hover { color: var(--text); text-decoration: underline; }
   .tcell.drop { background: color-mix(in srgb, var(--accent) 7%, transparent);
                 box-shadow: inset 1px 0 0 0 color-mix(in srgb, var(--accent) 40%, transparent),
                             inset -1px 0 0 0 color-mix(in srgb, var(--accent) 40%, transparent); }
