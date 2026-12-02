@@ -15,7 +15,7 @@ omacal-core = { version = "0.1.0", path = "../omacal-core" }
 omacal-store = { version = "0.1.0", path = "../omacal-store" }
 reqwest = { version = "0.12", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"], default-features = false }
 url = "2"
-sqlx = { version = "0.8.6", features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite"] }
 tracing.workspace = true
 
 [dev-dependencies]
