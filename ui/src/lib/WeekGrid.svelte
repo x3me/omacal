@@ -2249,7 +2249,9 @@
        columns, or its chips shear off their days. -->
   <div class="trow" class:dragging={taskDrag?.moving} class:expanded={tasksRowOpen} style="--gutter:{gutterWidth()}">
     <div class="tgutter">TASKS</div>
-    <div class="track"><div class="tcols" class:sliding={panActive}
+    <!-- `quiet-scroll`, as the band's track and the body: open past 38vh it
+         scrolls, and a scrollbar here would narrow the columns under it. -->
+    <div class="track quiet-scroll"><div class="tcols" class:sliding={panActive}
          style="--cols:{renderedDays.length}; --visible:{visible}" style:transform={trackTransform}>
       {#each renderedDays as d (d.start_ms)}
         {@const dayTasks = rowTasksFor(d)}

@@ -8622,7 +8622,7 @@ test.describe('tasks on the grid', () => {
 
   /** #227: a day shows three tasks above the grid and folds the rest
    *  behind "+N more", so twenty overdue tasks cannot push the hours off the
-   *  screen. "Show less" folds them again; the Tasks pane keeps the full list. */
+   *  screen. "Show fewer" folds them again; the Tasks pane keeps the full list. */
   test('a day with many tasks shows three and a "+N more"', async ({ page }) => {
     await openWeek(page, 'many-tasks');
     const DAY = 24 * 3_600_000;
@@ -8641,6 +8641,8 @@ test.describe('tasks on the grid', () => {
     // Open, the row scrolls rather than taking the hours' room.
     const row = (await page.locator('.trow .track').boundingBox())!;
     expect(row.height).toBeLessThanOrEqual(page.viewportSize()!.height * 0.38 + 1);
+    // And without a scrollbar that would narrow the columns under it.
+    expect(await page.locator('.trow .track').evaluate((el) => getComputedStyle(el).scrollbarWidth)).toBe('none');
     expect((await page.locator('.body').first().boundingBox())!.height).toBeGreaterThan(200);
 
     await today.getByRole('button', { name: 'Show fewer' }).click();
