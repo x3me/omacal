@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "omacal"
-version = "6.11.1"
+version = "6.12.0"
 dependencies = [
  "anyhow",
  "block2",
