@@ -8625,13 +8625,27 @@ test.describe('tasks on the grid', () => {
    *  screen. "Show less" folds them again; the Tasks pane keeps the full list. */
   test('a day with many tasks shows three and a "+N more"', async ({ page }) => {
     await openWeek(page, 'many-tasks');
-    const today = page.locator(`.trow .tcell[data-start-ms="${APP_MON}"]`);
+    const DAY = 24 * 3_600_000;
+    const cell = (day: number) => page.locator(`.trow .tcell[data-start-ms="${APP_MON + day * DAY}"]`);
+    const [today, tuesday, wednesday] = [cell(0), cell(1), cell(2)];
     await expect(today.locator('.tchip')).toHaveCount(3);
-    await today.getByRole('button', { name: '+5 more' }).click();
-    await expect(today.locator('.tchip')).toHaveCount(8);
-    await today.getByRole('button', { name: 'Show less' }).click();
+    // Exactly three fit: no "+0 more".
+    await expect(tuesday.locator('.tchip')).toHaveCount(3);
+    await expect(tuesday.locator('.tmore')).toHaveCount(0);
+    await expect(wednesday.getByRole('button', { name: '+1 more' })).toBeVisible();
+
+    // The button says which day it opens, to a screen reader.
+    await today.getByRole('button', { name: '+19 more on Mon 29' }).click();
+    await expect(today.locator('.tchip')).toHaveCount(22);
+    await expect(wednesday.locator('.tchip')).toHaveCount(3);
+    // Open, the row scrolls rather than taking the hours' room.
+    const row = (await page.locator('.trow .track').boundingBox())!;
+    expect(row.height).toBeLessThanOrEqual(page.viewportSize()!.height * 0.38 + 1);
+    expect((await page.locator('.body').first().boundingBox())!.height).toBeGreaterThan(200);
+
+    await today.getByRole('button', { name: 'Show fewer' }).click();
     await expect(today.locator('.tchip')).toHaveCount(3);
-    await expect(today.getByRole('button', { name: '+5 more' })).toBeVisible();
+    await expect(today.getByRole('button', { name: '+19 more' })).toBeVisible();
   });
 
   test('a day with three tasks or fewer has no "+N more"', async ({ page }) => {

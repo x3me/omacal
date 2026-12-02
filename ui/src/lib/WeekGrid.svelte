@@ -976,6 +976,11 @@
     if (!next.delete(key)) next.add(key);
     tasksOpen = next;
   }
+  /** Whether a day on screen is open past the cap. Then the row scrolls at
+   *  38% of the window, the all-day band's own limit: twenty tasks opened
+   *  must not push the hours off the screen, which is what #227 is about. */
+  const tasksRowOpen = $derived(renderedDays.some((d) =>
+    tasksOpen.has(dateKey(d.start_ms)) && rowTasksFor(d).length > TASK_ROW_CAP));
 
   /** Whether any visible day has something for the row. It exists only then,
    *  and while a task is carried in from the Tasks pane: the row is where a
@@ -2242,7 +2247,7 @@
        the row's label sits over the hour ruler and its cells over the days,
        so it takes `--gutter` (wider with a second clock) and slides with the
        columns, or its chips shear off their days. -->
-  <div class="trow" class:dragging={taskDrag?.moving} style="--gutter:{gutterWidth()}">
+  <div class="trow" class:dragging={taskDrag?.moving} class:expanded={tasksRowOpen} style="--gutter:{gutterWidth()}">
     <div class="tgutter">TASKS</div>
     <div class="track"><div class="tcols" class:sliding={panActive}
          style="--cols:{renderedDays.length}; --visible:{visible}" style:transform={trackTransform}>
@@ -2272,9 +2277,11 @@
             {/if}
           {/each}
           {#if dayTasks.length > TASK_ROW_CAP}
-            <button class="tmore" aria-expanded={open}
+            <!-- Up to seven of these in a row, so each names its day to a
+                 screen reader; the band's one button needs no day. -->
+            <button class="tmore" type="button" aria-expanded={open}
                     onclick={() => toggleTasksOpen(dateKey(d.start_ms))}>
-              {open ? 'Show less' : `+${dayTasks.length - TASK_ROW_CAP} more`}
+              {open ? 'Show fewer' : `+${dayTasks.length - TASK_ROW_CAP} more`}<span class="vh"> on {dayName(d.start_ms)} {new Date(d.start_ms).getDate()}</span>
             </button>
           {/if}
           <!-- The chip in flight, drawn in the column it would land in. -->
@@ -2712,9 +2719,11 @@
      the edges of the meetings in its column. */
   .tcell { min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 0 3px; }
   /* #227: the band's own "+N more" look, a quiet line under the chips. */
-  .tmore { align-self: flex-start; font: inherit; font-size: 11px; color: var(--muted);
+  .tmore { align-self: flex-start; appearance: none; -webkit-appearance: none;
+           font: inherit; font-size: 11px; color: var(--muted);
            background: none; border: 0; padding: 0 2px; cursor: pointer; }
-  .tmore:hover { color: var(--text); text-decoration: underline; }
+  .tmore:hover, .tmore:focus-visible { color: var(--text); text-decoration: underline; }
+  .trow.expanded .track { max-height: 38vh; overflow-y: auto; }
   .tcell.drop { background: color-mix(in srgb, var(--accent) 7%, transparent);
                 box-shadow: inset 1px 0 0 0 color-mix(in srgb, var(--accent) 40%, transparent),
                             inset -1px 0 0 0 color-mix(in srgb, var(--accent) 40%, transparent); }
