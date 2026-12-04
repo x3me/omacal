@@ -93,6 +93,9 @@ pub struct CalDavClient {
     base: Url,
     username: String,
     password: String,
+    /// The server's Digest challenge, once a 401 has sent one (#235). Every
+    /// request after that signs itself with it rather than sending Basic.
+    digest: std::sync::Mutex<Option<crate::digest::Challenge>>,
 }
 
 /// The refusal a plain-http address on the public internet earns.
@@ -239,6 +242,25 @@ const CARD_NS: &str = r#"xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:cardd
 /// test can watch it fire without waiting minutes.
 const REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 2 } else { 120 });
+/// Same-host redirects `request` follows before giving the answer back.
+const MAX_REDIRECTS: u32 = 5;
+
+/// The redirect statuses `request` follows, as reqwest did: never a 300 or
+/// a 304 that happens to carry a `Location`.
+fn is_redirect(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+/// Whether the credentials may follow a redirect from `from` to `to`: the
+/// same host, held to the cleartext rule, and either the same scheme and
+/// port, or an upgrade from http to https. reqwest, which followed these
+/// before #235, dropped the credentials on any port change, so a downgrade to
+/// plain http or a hop to another port on the same host is not followed.
+fn may_follow(from: &Url, to: &Url) -> bool {
+    let same_door = to.scheme() == from.scheme() && to.port_or_known_default() == from.port_or_known_default();
+    let upgrade = from.scheme() == "http" && to.scheme() == "https";
+    to.host_str() == from.host_str() && https_or_private(to).is_ok() && (same_door || upgrade)
+}
 /// How long the connection itself may take.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -249,22 +271,17 @@ impl CalDavClient {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                // Same-host only: a redirect is the server's word, not the
-                // user's, and credentials ride on every request.
-                let same = attempt
-                    .previous()
-                    .last()
-                    .map(|prev| prev.host_str() == attempt.url().host_str())
-                    .unwrap_or(false);
-                if same && attempt.previous().len() <= 5 {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
+            // Redirects are followed by `request` itself, same host only, so
+            // each hop can be signed for its own path (#235).
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self { http, base, username: username.to_string(), password: password.to_string() })
+        Ok(Self {
+            http,
+            base,
+            username: username.to_string(),
+            password: password.to_string(),
+            digest: std::sync::Mutex::new(None),
+        })
     }
 
     /// The URL this client was built for.
@@ -292,19 +309,34 @@ impl CalDavClient {
         body: String,
         extra: &[(&str, &str)],
     ) -> Result<(StatusCode, String, Option<String>), CalDavError> {
-        let m = Method::from_bytes(method.as_bytes()).map_err(anyhow::Error::from)?;
-        let mut req = self
-            .http
-            .request(m, url.clone())
-            .basic_auth(&self.username, Some(&self.password))
-            .header("Content-Type", content_type);
-        if let Some(d) = depth {
-            req = req.header("Depth", d);
-        }
-        for (k, v) in extra {
-            req = req.header(*k, *v);
-        }
-        let resp = req.body(body).send().await.map_err(anyhow::Error::from)?;
+        let mut m = Method::from_bytes(method.as_bytes()).map_err(anyhow::Error::from)?;
+        let mut target = url.clone();
+        let mut body = body;
+        let mut hops = 0;
+        // Redirects are followed here, not by reqwest, so each hop is signed
+        // for its own path (#235): a Digest signature names the path, and
+        // one forwarded to another path is refused by a strict server. Same
+        // host only, five hops, and every hop held to the cleartext rule.
+        let resp = loop {
+            let resp = self.send_signed(&m, &target, depth, content_type, &body, extra).await?;
+            if is_redirect(resp.status()) && hops < MAX_REDIRECTS {
+                // UTF-8, not `to_str`: a principal can be `/principals/jörg/`.
+                let next = resp.headers().get(reqwest::header::LOCATION)
+                    .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                    .and_then(|loc| target.join(loc).ok());
+                if let Some(next) = next.filter(|n| may_follow(&target, n)) {
+                    // 303 asks for a GET of the new address, as reqwest did.
+                    if resp.status() == StatusCode::SEE_OTHER {
+                        m = Method::GET;
+                        body = String::new();
+                    }
+                    target = next;
+                    hops += 1;
+                    continue;
+                }
+            }
+            break resp;
+        };
         let status = resp.status();
         if status == StatusCode::UNAUTHORIZED {
             return Err(CalDavError::Unauthorized);
@@ -322,6 +354,74 @@ impl CalDavClient {
             .map(str::to_string);
         let text = resp.text().await.map_err(anyhow::Error::from)?;
         Ok((status, text, etag))
+    }
+
+    /// One request to one address: Basic, or signed with the Digest
+    /// challenge kept from earlier, and a 401's Digest challenge answered
+    /// once (#235). A signed request is answered again only when the server
+    /// moved to a new nonce (stale, or simply a fresh one); the same nonce
+    /// refused twice is the password.
+    async fn send_signed(
+        &self,
+        m: &Method,
+        url: &Url,
+        depth: Option<&str>,
+        content_type: &str,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<reqwest::Response, CalDavError> {
+        // The request target a Digest signature covers: path and query, as sent.
+        let uri = &url[url::Position::BeforePath..url::Position::AfterQuery];
+        let build = |authorization: Option<String>| {
+            let mut req = self.http.request(m.clone(), url.clone()).header("Content-Type", content_type);
+            req = match authorization {
+                Some(digest) => req.header(reqwest::header::AUTHORIZATION, digest),
+                None => req.basic_auth(&self.username, Some(&self.password)),
+            };
+            if let Some(d) = depth {
+                req = req.header("Depth", d);
+            }
+            for (k, v) in extra {
+                req = req.header(*k, *v);
+            }
+            req.body(body.to_string())
+        };
+        let signed = self.sign_with_kept(m.as_str(), uri);
+        let sent_nonce = signed.as_ref().map(|(_, nonce)| nonce.clone());
+        let resp = build(signed.map(|(auth, _)| auth)).send().await.map_err(anyhow::Error::from)?;
+        if resp.status() != StatusCode::UNAUTHORIZED {
+            return Ok(resp);
+        }
+        // Bytes, not `to_str`: that refuses anything past ASCII, and a realm
+        // can be "Baïkal".
+        let offered: Vec<String> = resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE).iter()
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .collect();
+        let Some(mut challenge) = crate::digest::Challenge::from_headers(offered.iter().map(String::as_str)) else {
+            return Ok(resp);
+        };
+        if sent_nonce.as_deref() == Some(challenge.nonce.as_str()) && !challenge.stale {
+            return Ok(resp);
+        }
+        let auth = challenge.authorization(&self.username, &self.password, m.as_str(), uri, &crate::digest::cnonce());
+        let retry = build(Some(auth)).send().await.map_err(anyhow::Error::from)?;
+        // Kept only once it worked: a Digest challenge from one endpoint that
+        // then refuses must not switch an account that works with Basic over
+        // to Digest for every request after it.
+        if retry.status() != StatusCode::UNAUTHORIZED {
+            *self.digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(challenge);
+        }
+        Ok(retry)
+    }
+
+    /// The Digest `Authorization` for one request, signed with the challenge
+    /// kept from earlier, and the nonce it used. `None` while the server has
+    /// asked for nothing but Basic.
+    fn sign_with_kept(&self, method: &str, uri: &str) -> Option<(String, String)> {
+        let mut kept = self.digest.lock().unwrap_or_else(|e| e.into_inner());
+        let challenge = kept.as_mut()?;
+        let auth = challenge.authorization(&self.username, &self.password, method, uri, &crate::digest::cnonce());
+        Some((auth, challenge.nonce.clone()))
     }
 
     async fn propfind(&self, url: &Url, depth: &str, body: String) -> Result<String, CalDavError> {
@@ -1177,6 +1277,224 @@ END:VCARD
         let err = client.ctag(&format!("{}/cal/shared/", server.uri())).await.unwrap_err();
         assert!(matches!(err, CalDavError::Forbidden), "{err:?}");
         assert!(!err.needs_reauth());
+    }
+
+    /// A Digest-only server, as Baïkal can be set (#235). It checks each
+    /// signature with its own MD5, apart from `digest.rs`, and answers a
+    /// wrong one with a fresh nonce, as SabreDAV does. `retire` makes it drop
+    /// its first nonce after one use and say so with `stale=true`.
+    struct DigestServer {
+        password: &'static str,
+        realm: &'static str,
+        nonce: std::sync::Mutex<u32>,
+        retire: bool,
+        used: std::sync::atomic::AtomicUsize,
+        /// The highest nonce count seen: one that does not go up is a replay.
+        last_nc: std::sync::atomic::AtomicU32,
+    }
+
+    impl wiremock::Respond for DigestServer {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            use md5::{Digest as _, Md5};
+            let hex = |s: String| Md5::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let mut nonce = self.nonce.lock().unwrap();
+            let challenge = |nonce: u32, stale: bool| ResponseTemplate::new(401).insert_header(
+                "WWW-Authenticate",
+                format!(r#"Digest realm="{}", qop="auth", algorithm=MD5, nonce="n{nonce}"{}"#, self.realm, if stale { ", stale=true" } else { "" }),
+            );
+            // Bytes, as a server reads them: the realm may be "Baïkal".
+            let auth = req.headers.get("authorization").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+            let Some(auth) = auth.as_deref().filter(|a| a.starts_with("Digest ")) else {
+                return challenge(*nonce, false);
+            };
+            let field = |k: &str| {
+                let at = auth.find(&format!("{k}="))? + k.len() + 1;
+                let rest = &auth[at..];
+                Some(match rest.strip_prefix('"') {
+                    Some(q) => q[..q.find('"')?].to_string(),
+                    None => rest.split(',').next()?.trim().to_string(),
+                })
+            };
+            let (Some(sent), Some(nc), Some(cnonce), Some(uri), Some(response)) =
+                (field("nonce"), field("nc"), field("cnonce"), field("uri"), field("response")) else {
+                return challenge(*nonce, false);
+            };
+            if sent != format!("n{nonce}") {
+                return challenge(*nonce, true);
+            }
+            let ha1 = hex(format!("user:{}:{}", self.realm, self.password));
+            let ha2 = hex(format!("{}:{uri}", req.method));
+            let count = u32::from_str_radix(&nc, 16).unwrap_or(0);
+            let replayed = count <= self.last_nc.fetch_max(count, std::sync::atomic::Ordering::SeqCst);
+            if uri != req.url.path() || replayed || response != hex(format!("{ha1}:{sent}:{nc}:{cnonce}:auth:{ha2}")) {
+                *nonce += 1;
+                self.last_nc.store(0, std::sync::atomic::Ordering::SeqCst);
+                return challenge(*nonce, false);
+            }
+            if self.retire && self.used.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                *nonce += 1;
+                self.last_nc.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+            ResponseTemplate::new(207).set_body_string(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:response><d:href>/dav.php/calendars/user/home/</d:href><d:propstat><d:prop><cs:getctag>ctag-1</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+            )
+        }
+    }
+
+    fn digest_responder(password: &'static str, realm: &'static str, retire: bool) -> DigestServer {
+        DigestServer { password, realm, nonce: std::sync::Mutex::new(1), retire, used: 0.into(), last_nc: 0.into() }
+    }
+
+    async fn digest_server(password: &'static str, retire: bool) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND"))
+            .respond_with(digest_responder(password, "BaikalDAV", retire))
+            .mount(&server).await;
+        server
+    }
+
+    fn authorizations(requests: &[wiremock::Request]) -> Vec<String> {
+        requests.iter()
+            .map(|r| r.headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").split(' ').next().unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// #235: Basic is answered with a Digest challenge, the request is signed
+    /// and sent again, and from then on every request signs itself up front.
+    #[tokio::test]
+    async fn a_digest_server_is_answered_and_then_signed_for_up_front() {
+        let server = digest_server("right", false).await;
+        let client = CalDavClient::new(&server.uri(), "user", "right").unwrap();
+        let url = format!("{}/dav.php/calendars/user/home/", server.uri());
+        assert_eq!(client.ctag(&url).await.unwrap().as_deref(), Some("ctag-1"));
+        assert_eq!(client.ctag(&url).await.unwrap().as_deref(), Some("ctag-1"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(authorizations(&requests), ["Basic", "Digest", "Digest"], "one challenge, then signed up front");
+        let third = requests[2].headers.get("authorization").unwrap().to_str().unwrap();
+        assert!(third.contains("nc=00000002"), "{third}");
+    }
+
+    /// A wrong password costs one retry, not a loop, and still reads as the
+    /// credentials problem it is.
+    #[tokio::test]
+    async fn a_wrong_password_on_a_digest_server_is_unauthorized_after_one_retry() {
+        let server = digest_server("right", false).await;
+        let client = CalDavClient::new(&server.uri(), "user", "wrong").unwrap();
+        let err = client.ctag(&format!("{}/dav.php/", server.uri())).await.unwrap_err();
+        assert!(matches!(err, CalDavError::Unauthorized), "{err:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// A server that retires a nonce says `stale=true`; the request is signed
+    /// again with the new one, once.
+    #[tokio::test]
+    async fn a_retired_nonce_is_renewed_and_the_request_goes_through() {
+        let server = digest_server("right", true).await;
+        let client = CalDavClient::new(&server.uri(), "user", "right").unwrap();
+        let url = format!("{}/dav.php/calendars/user/home/", server.uri());
+        assert!(client.ctag(&url).await.is_ok());
+        assert_eq!(client.ctag(&url).await.unwrap().as_deref(), Some("ctag-1"));
+        assert_eq!(authorizations(&server.received_requests().await.unwrap()), ["Basic", "Digest", "Digest", "Digest"]);
+    }
+
+    /// The usual Baïkal address: `/.well-known/caldav` redirects to
+    /// `/dav.php/`, which wants Digest. The signature names the path it is
+    /// sent to, not the one first asked for, and the realm keeps its accent.
+    #[tokio::test]
+    async fn a_redirect_into_a_digest_server_is_signed_for_where_it_lands() {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND")).and(path("/.well-known/caldav"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", "/dav.php/"))
+            .mount(&server).await;
+        Mock::given(method("PROPFIND")).and(path("/dav.php/"))
+            .respond_with(digest_responder("right", "Baïkal", false))
+            .mount(&server).await;
+        let client = CalDavClient::new(&server.uri(), "user", "right").unwrap();
+        let url = format!("{}/.well-known/caldav", server.uri());
+        assert_eq!(client.ctag(&url).await.unwrap().as_deref(), Some("ctag-1"));
+        assert_eq!(client.ctag(&url).await.unwrap().as_deref(), Some("ctag-1"));
+        let paths: Vec<String> = server.received_requests().await.unwrap().iter().map(|r| r.url.path().to_string()).collect();
+        assert_eq!(paths, ["/.well-known/caldav", "/dav.php/", "/dav.php/", "/.well-known/caldav", "/dav.php/"]);
+    }
+
+    /// A redirect to another host is not followed: the credentials stay with
+    /// the host the user named.
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_not_followed() {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", "https://elsewhere.example/dav/"))
+            .mount(&server).await;
+        let client = CalDavClient::new(&server.uri(), "user", "right").unwrap();
+        let err = client.ctag(&format!("{}/dav/", server.uri())).await.unwrap_err();
+        assert!(matches!(err, CalDavError::Http(StatusCode::MOVED_PERMANENTLY)), "{err:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Credentials follow a redirect to the same host on the same scheme and
+    /// port, or an upgrade to https; never a downgrade to plain http, another
+    /// port, or another host.
+    #[test]
+    fn a_redirect_is_followed_only_where_the_credentials_were_going() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(may_follow(&u("https://dav.example.org/.well-known/caldav"), &u("https://dav.example.org/dav.php/")));
+        assert!(may_follow(&u("http://nas.local/dav"), &u("https://nas.local/dav/")), "an upgrade");
+        assert!(!may_follow(&u("https://nas.local/dav"), &u("http://nas.local/dav/")), "a downgrade");
+        assert!(!may_follow(&u("http://localhost:5232/"), &u("http://localhost:9000/")), "another port");
+        assert!(!may_follow(&u("https://dav.example.org/"), &u("https://evil.example/")), "another host");
+        assert!(is_redirect(StatusCode::PERMANENT_REDIRECT) && !is_redirect(StatusCode::MULTIPLE_CHOICES) && !is_redirect(StatusCode::NOT_MODIFIED));
+    }
+
+    /// A redirect whose `Location` carries raw UTF-8 is followed, as reqwest
+    /// followed it: `/principals/jörg` to `/principals/jörg/`.
+    #[tokio::test]
+    async fn a_redirect_to_a_non_ascii_path_is_followed() {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND")).and(path("/principals/j%C3%B6rg"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", "/principals/jörg/"))
+            .mount(&server).await;
+        Mock::given(method("PROPFIND")).and(path("/principals/j%C3%B6rg/"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:response><d:href>/principals/j%C3%B6rg/</d:href><d:propstat><d:prop><cs:getctag>ctag-1</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#))
+            .mount(&server).await;
+        let client = CalDavClient::new(&server.uri(), "user", "right").unwrap();
+        assert_eq!(client.ctag(&format!("{}/principals/j%C3%B6rg", server.uri())).await.unwrap().as_deref(), Some("ctag-1"));
+    }
+
+    /// One endpoint offering a Digest challenge that then fails must not
+    /// switch an account that works with Basic over to Digest.
+    #[tokio::test]
+    async fn a_digest_endpoint_that_refuses_leaves_basic_in_place() {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND")).and(path("/card/"))
+            .respond_with(digest_responder("other", "Contacts", false))
+            .mount(&server).await;
+        Mock::given(method("PROPFIND")).and(path("/cal/"))
+            .respond_with(|req: &wiremock::Request| {
+                let basic = req.headers.get("authorization").and_then(|v| v.to_str().ok()).is_some_and(|a| a.starts_with("Basic "));
+                if basic {
+                    ResponseTemplate::new(207).set_body_string(r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:response><d:href>/cal/</d:href><d:propstat><d:prop><cs:getctag>ctag-1</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#)
+                } else {
+                    ResponseTemplate::new(401).insert_header("WWW-Authenticate", r#"Basic realm="cal""#)
+                }
+            })
+            .mount(&server).await;
+        let client = CalDavClient::new(&server.uri(), "user", "right").unwrap();
+        assert!(client.ctag(&format!("{}/cal/", server.uri())).await.is_ok());
+        assert!(matches!(client.ctag(&format!("{}/card/", server.uri())).await, Err(CalDavError::Unauthorized)));
+        assert!(client.ctag(&format!("{}/cal/", server.uri())).await.is_ok(), "still Basic");
+    }
+
+    /// A Basic server that refuses the password is asked once: no Digest
+    /// challenge, nothing to answer.
+    #[tokio::test]
+    async fn a_basic_refusal_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND"))
+            .respond_with(ResponseTemplate::new(401).insert_header("WWW-Authenticate", r#"Basic realm="x""#))
+            .mount(&server).await;
+        let client = CalDavClient::new(&server.uri(), "user", "wrong").unwrap();
+        assert!(matches!(client.ctag(&format!("{}/cal/", server.uri())).await, Err(CalDavError::Unauthorized)));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
