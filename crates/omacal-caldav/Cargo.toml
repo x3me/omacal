@@ -14,6 +14,10 @@ omacal-core = { version = "0.1.0", path = "../omacal-core" }
 reqwest = { version = "0.12", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"], default-features = false }
 roxmltree = "0.21"
 url = "2"
+# HTTP Digest login (#235). All three were already in the build.
+md-5 = "0.10"
+sha2 = "0.10"
+getrandom = "0.2"
 
 [dev-dependencies]
 wiremock = "0.6"

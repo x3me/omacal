@@ -14,6 +14,7 @@
 //! Fastmail, Radicale and friends work for free.
 
 pub mod client;
+mod digest;
 pub mod ics;
 pub mod vcard;
 
