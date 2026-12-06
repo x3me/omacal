@@ -67,7 +67,8 @@ pub fn focus_should_sync(demo: bool, last_sync_ms: Option<i64>, now_ms: i64) -> 
     should_sync(demo, last_sync_ms, now_ms, FOCUS_MIN_INTERVAL_MS)
 }
 
-/// What the UI is told when a sync fails.
+/// What the UI is told when a sync fails without naming a target (for
+/// instance, before any account was reached).
 ///
 /// Fixed text, deliberately: the underlying error is not safe to forward. A
 /// malformed `config.toml` makes `load_config` return a `toml` parse error
@@ -76,13 +77,84 @@ pub fn focus_should_sync(demo: bool, last_sync_ms: Option<i64>, now_ms: i64) -> 
 /// error that can include a request URL with a sync token in it. Neither
 /// belongs in a payload that crosses into the webview, so the detail stays in
 /// the local log and the user gets a sentence they can act on.
-pub const SYNC_FAILED_MESSAGE: &str =
-    "Sync failed — OmaCal could not reach Google. It will keep trying.";
+pub const SYNC_FAILED_MESSAGE: &str = "Sync failed. OmaCal will keep trying.";
 
-/// The `sync-failed` payload. Takes the error so that the omission is visible
-/// at the call site and deliberate here, rather than looking like an oversight.
-fn sync_failed_payload(_e: &anyhow::Error) -> serde_json::Value {
-    serde_json::json!({ "message": SYNC_FAILED_MESSAGE })
+/// The error [`crate::sync_all`] raises when one or more accounts or feeds
+/// failed (#237).
+///
+/// Its `Display` stays the count-only sentence from `sync_result` — that is
+/// what `sync_now` hands to `errors::user_facing`, which withholds it behind
+/// `OPAQUE`. Only [`sync_failed_payload`] downcasts this type to name the
+/// targets on the background banner, and only safe display labels (never raw
+/// errors or WebCal URLs) may enter `targets`.
+pub(crate) struct SyncFailed {
+    summary: String,
+    targets: Vec<String>,
+}
+
+impl SyncFailed {
+    pub(crate) fn new(summary: String, targets: Vec<String>) -> Self {
+        let mut deduped: Vec<String> = Vec::new();
+        for t in targets {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|seen| seen == trimmed) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        Self { summary, targets: deduped }
+    }
+
+    pub(crate) fn targets(&self) -> &[String] {
+        &self.targets
+    }
+}
+
+impl std::fmt::Debug for SyncFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncFailed")
+            .field("summary", &self.summary)
+            .field("target_count", &self.targets.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for SyncFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+impl std::error::Error for SyncFailed {}
+
+/// Formats the `sync-failed` banner sentence from deduplicated target labels:
+/// up to two named, then `and N more`.
+pub(crate) fn format_sync_failed(targets: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for t in targets {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !unique.contains(&trimmed) {
+            unique.push(trimmed);
+        }
+    }
+    match unique.as_slice() {
+        [] => SYNC_FAILED_MESSAGE.to_string(),
+        [a] => format!("Sync failed for {a}. OmaCal will keep trying."),
+        [a, b] => format!("Sync failed for {a} and {b}. OmaCal will keep trying."),
+        [a, b, rest @ ..] => {
+            format!("Sync failed for {a}, {b} and {} more. OmaCal will keep trying.", rest.len())
+        }
+    }
+}
+
+/// The `sync-failed` payload. Downcasts [`SyncFailed`] to name the failing
+/// accounts or subscriptions; every other error gets [`SYNC_FAILED_MESSAGE`]
+/// with its underlying text dropped.
+pub(crate) fn sync_failed_payload(e: &anyhow::Error) -> serde_json::Value {
+    let message = match e.downcast_ref::<SyncFailed>() {
+        Some(failed) => format_sync_failed(failed.targets()),
+        None => SYNC_FAILED_MESSAGE.to_string(),
+    };
+    serde_json::json!({ "message": message })
 }
 
 /// Runs one sync and reports the outcome to the UI. Shared by the ticker and
@@ -303,8 +375,53 @@ mod tests {
 
         assert!(!printed.contains(secret), "the error leaked into the UI payload: {printed}");
         assert!(!printed.contains("TOML"), "the raw error leaked into the UI payload: {printed}");
+        assert!(!printed.contains("Google"), "an untyped failure must not blame Google: {printed}");
         assert!(printed.contains("Sync failed"));
         assert_eq!(sync_failed_payload(&e), sync_failed_payload(&anyhow::anyhow!("anything else")));
+    }
+
+    #[test]
+    fn sync_failed_names_one_two_or_more_targets_and_deduplicates() {
+        let msg_of = |targets: Vec<&str>| {
+            let err: anyhow::Error = SyncFailed::new(
+                "failed".into(),
+                targets.into_iter().map(str::to_string).collect(),
+            )
+            .into();
+            sync_failed_payload(&err)["message"].as_str().unwrap().to_string()
+        };
+
+        assert_eq!(
+            msg_of(vec!["mragg (dav.example.org)"]),
+            "Sync failed for mragg (dav.example.org). OmaCal will keep trying."
+        );
+        assert_eq!(
+            msg_of(vec!["Google (me@gmail.com)", "Google (me@gmail.com)"]),
+            "Sync failed for Google (me@gmail.com). OmaCal will keep trying.",
+            "several calendars failing on one account name the account once"
+        );
+        assert_eq!(
+            msg_of(vec!["Google (me@gmail.com)", "mragg (dav.example.org)"]),
+            "Sync failed for Google (me@gmail.com) and mragg (dav.example.org). OmaCal will keep trying."
+        );
+        assert_eq!(
+            msg_of(vec![
+                "Google (me@gmail.com)",
+                "mragg (dav.example.org)",
+                "School Holidays",
+            ]),
+            "Sync failed for Google (me@gmail.com), mragg (dav.example.org) and 1 more. OmaCal will keep trying."
+        );
+        assert_eq!(
+            msg_of(vec![
+                "Google (me@gmail.com)",
+                "mragg (dav.example.org)",
+                "School Holidays",
+                "ana@uni.edu (sogo.uni.edu)",
+            ]),
+            "Sync failed for Google (me@gmail.com), mragg (dav.example.org) and 2 more. OmaCal will keep trying."
+        );
+        assert_eq!(msg_of(vec![]), SYNC_FAILED_MESSAGE);
     }
 
     #[tokio::test]

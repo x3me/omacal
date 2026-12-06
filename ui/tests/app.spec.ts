@@ -371,10 +371,10 @@ test.describe('App', () => {
 
     await page.evaluate(() =>
       window.__harness.emit('sync-failed', {
-        message: 'Sync failed — OmaCal could not reach Google. It will keep trying.',
+        message: 'Sync failed for mragg (dav.example.org). OmaCal will keep trying.',
       }),
     );
-    await expect(page.locator('.err')).toContainText('could not reach Google');
+    await expect(page.locator('.err')).toContainText('Sync failed for mragg (dav.example.org)');
   });
 
   test('partial sync refreshes Year while keeping the failed-account message visible', async ({ page }) => {

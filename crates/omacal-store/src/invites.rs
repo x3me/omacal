@@ -39,20 +39,110 @@ pub struct InviteCandidate {
     pub end_utc: i64,
 }
 
+/// How far ahead a recurring master is checked for a remaining occurrence
+/// (#238): ten calendar years (leap days included).
+const SERIES_HORIZON_MS: i64 = 10 * 366 * 24 * 3_600_000;
+
+/// Whether a recurring master still has at least one occurrence ending after
+/// `now_ms`, either from its own rule (excluding slots replaced by a cancelled
+/// or already-past exception) or from a non-cancelled exception row (#238).
+async fn series_has_future_occurrence(
+    pool: &SqlitePool,
+    row: &sqlx::sqlite::SqliteRow,
+    rule: &str,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    let calendar_id: i64 = row.get("calendar_id");
+    let master_gid: String = row.get("google_id");
+    let start_utc: i64 = row.get("start_utc");
+    let end_utc: i64 = row.get("end_utc");
+    let start_tz: String = row.get("start_tz");
+    let calendar_tz: String = row.get("timezone");
+    let is_all_day = row.get::<i64, _>("is_all_day") != 0;
+
+    let exceptions: Vec<(String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT status, end_utc, original_start_utc FROM events
+          WHERE calendar_id = ?1 AND recurring_event_id = ?2",
+    )
+    .bind(calendar_id)
+    .bind(&master_gid)
+    .fetch_all(pool)
+    .await?;
+
+    if exceptions
+        .iter()
+        .any(|(status, exc_end, _)| status != "cancelled" && *exc_end > now_ms)
+    {
+        return Ok(true);
+    }
+
+    let lines: Vec<String> = rule
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() {
+        return Ok(end_utc > now_ms);
+    }
+
+    // Every remaining exception either cancelled its slot or moved it to an
+    // instant `<= now_ms` (future non-cancelled ones already returned above),
+    // so none of their `original_start_utc` slots still happen after `now_ms`.
+    let overridden: std::collections::HashSet<i64> = exceptions
+        .iter()
+        .filter_map(|(_, _, orig)| *orig)
+        .collect();
+
+    // `+ 2` rather than `1`: `rrule`'s `after(now - duration)` inside `expand`
+    // is inclusive, so at the exact end of an occurrence (or in the first hour
+    // after midnight when an all-day master fell on a 25-hour fall-back day)
+    // the first generated date is the occurrence that just ended, which
+    // `expand`'s `end_ms > now_ms` filter then drops.
+    let limit = overridden.len().saturating_add(2).min(256) as u16;
+    let to_ms = now_ms.saturating_add(SERIES_HORIZON_MS);
+    let duration_ms = (end_utc - start_utc).max(0);
+
+    for tz in [start_tz.as_str(), calendar_tz.as_str(), "UTC"] {
+        let series = omacal_core::recur::Series {
+            dtstart_ms: start_utc,
+            dtstart_tz: tz,
+            duration_ms,
+            is_all_day,
+            recurrence: &lines,
+        };
+        match omacal_core::recur::expand(&series, now_ms, to_ms, limit) {
+            Ok(expanded) => {
+                return Ok(expanded.truncated
+                    || expanded
+                        .intervals
+                        .iter()
+                        .any(|iv| !overridden.contains(&iv.start_ms)));
+            }
+            Err(omacal_core::recur::RecurError::UnknownTimeZone(_)) => continue,
+            // A rule OmaCal cannot read keeps the invitation: hiding a request
+            // is worse than one row too many, and the row's x can hide it.
+            Err(_) => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
 /// The query both readers below share; `extra_clause` is the one line they
 /// differ by. "Invitation" means: the user's own attendee row says
 /// `needsAction`, on a non-cancelled master row (an exception inherits its
 /// series' answer — surfacing it separately would ring twice for one
-/// meeting), on a calendar that is still syncing. Past events are skipped —
-/// except that a recurring master outlives its first occurrence's end, so a
-/// rule keeps a series eligible on its own.
+/// meeting), on a calendar that is still syncing. Past events are skipped,
+/// including repeating series whose rule and exceptions have no occurrence
+/// left after `now_ms` (#238).
 async fn invites_where(
     pool: &SqlitePool,
     now_ms: i64,
     extra_clause: &str,
 ) -> anyhow::Result<Vec<InviteCandidate>> {
     let sql = format!(
-        "SELECT e.id, e.calendar_id, e.summary, e.start_utc, e.end_utc, e.is_all_day,
+        "SELECT e.id, e.calendar_id, e.google_id, e.summary, e.start_utc, e.end_utc,
+                e.start_tz, e.is_all_day, e.recurrence,
                 e.organizer_email, e.attendees_json,
                 c.timezone, c.selected, c.access_role, a.provider,
                 COALESCE(c.color_override, c.color_hex) AS color_hex
@@ -79,9 +169,14 @@ async fn invites_where(
     );
     let rows = sqlx::query(&sql).bind(now_ms).fetch_all(pool).await?;
 
-    Ok(rows
-        .iter()
-        .map(|row| InviteCandidate {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(rule) = row.get::<Option<String>, _>("recurrence") {
+            if !series_has_future_occurrence(pool, row, &rule, now_ms).await? {
+                continue;
+            }
+        }
+        out.push(InviteCandidate {
             event_id: row.get("id"),
             calendar_id: row.get("calendar_id"),
             summary: row.get("summary"),
@@ -98,8 +193,9 @@ async fn invites_where(
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default(),
             color_hex: row.get("color_hex"),
-        })
-        .collect())
+        });
+    }
+    Ok(out)
 }
 
 /// Every unanswered invitation not yet in `invite_notices`, oldest start
@@ -121,7 +217,31 @@ pub async fn pending_invites(
     pool: &SqlitePool,
     now_ms: i64,
 ) -> anyhow::Result<Vec<InviteCandidate>> {
-    invites_where(pool, now_ms, "AND c.selected = 1").await
+    invites_where(
+        pool,
+        now_ms,
+        "AND c.selected = 1 AND e.id NOT IN (SELECT event_id FROM dismissed_invites)",
+    )
+    .await
+}
+
+/// Hides one invitation from the tray without sending a reply (#238).
+/// Idempotent, and a no-op if the event was already deleted by sync.
+pub async fn dismiss_invite(
+    pool: &SqlitePool,
+    event_id: i64,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO dismissed_invites (event_id, dismissed_at_ms)
+         SELECT id, ?2 FROM events WHERE id = ?1
+         ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(event_id)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Syncing calendars whose backlog has not been seeded yet — each one's
@@ -454,5 +574,132 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((at, posted), (NOW, 0), "the first record stands");
+    }
+
+    /// #238: a repeating series whose `UNTIL` has passed or whose `COUNT` has
+    /// run out leaves both `pending_invites` and `unanswered_invites`, unless a
+    /// non-cancelled exception still ends after `now`; a series whose only
+    /// remaining occurrence was cancelled leaves too, while an active series
+    /// checked at the exact end of today's occurrence stays.
+    /// #238 review: a series whose rule OmaCal cannot read stays in the
+    /// tray rather than vanishing; the row's x can hide it.
+    #[tokio::test]
+    async fn a_series_with_an_unreadable_rule_stays_listed() {
+        let pool = seeded_pool().await;
+        let mut series = event("garbled", NOW - 400 * 24 * HOUR);
+        series.summary = Some("Garbled".into());
+        series.recurrence = Some("RRULE:FREQ=SOMETIMES;BYDAY=XX".into());
+        upsert_event(&pool, &series).await.unwrap();
+        let listed = pending_invites(&pool, NOW).await.unwrap();
+        assert!(listed.iter().any(|c| c.summary.as_deref() == Some("Garbled")), "kept, not hidden");
+    }
+
+    #[tokio::test]
+    async fn ended_repeating_series_leave_both_lists_unless_a_future_exception_remains() {
+        let pool = seeded_pool().await;
+        let day = 24 * HOUR;
+
+        // 1. Ended via UNTIL (the "this and following" split pattern in #238).
+        let mut ended_until = event("ended-until", NOW - 30 * day);
+        ended_until.recurrence = Some("RRULE:FREQ=WEEKLY;UNTIL=20260701T000000Z".into());
+        upsert_event(&pool, &ended_until).await.unwrap();
+
+        // 2. Ended via exhausted COUNT (3 daily occurrences a week ago).
+        let mut ended_count = event("ended-count", NOW - 7 * day);
+        ended_count.recurrence = Some("RRULE:FREQ=DAILY;COUNT=3".into());
+        upsert_event(&pool, &ended_count).await.unwrap();
+
+        // 3. COUNT=2 where the second (future) occurrence was cancelled.
+        let mut cancelled_tail = event("cancelled-tail", NOW - 6 * day);
+        cancelled_tail.recurrence = Some("RRULE:FREQ=WEEKLY;COUNT=2".into());
+        upsert_event(&pool, &cancelled_tail).await.unwrap();
+        let mut tombstone = event("cancelled-tail_exc", NOW + day);
+        tombstone.recurring_event_id = Some("cancelled-tail".into());
+        tombstone.original_start_utc = Some(NOW + day);
+        tombstone.status = "cancelled".into();
+        upsert_event(&pool, &tombstone).await.unwrap();
+
+        // 4. Exhausted COUNT whose last occurrence was moved to tomorrow.
+        let mut rescued = event("rescued", NOW - 10 * day);
+        rescued.recurrence = Some("RRULE:FREQ=DAILY;COUNT=2".into());
+        let rescued_id = upsert_event(&pool, &rescued).await.unwrap();
+        let mut moved_exc = event("rescued_exc", NOW + day);
+        moved_exc.recurring_event_id = Some("rescued".into());
+        moved_exc.original_start_utc = Some(NOW - 9 * day);
+        upsert_event(&pool, &moved_exc).await.unwrap();
+
+        // 5. Open weekly series checked at the exact instant today's 1h
+        // occurrence ended (`start = NOW - HOUR`, `end = NOW`).
+        let mut boundary_live = event("boundary-live", NOW - 7 * day - HOUR);
+        boundary_live.recurrence = Some("RRULE:FREQ=WEEKLY".into());
+        let live_id = upsert_event(&pool, &boundary_live).await.unwrap();
+
+        let pending_ids: Vec<i64> = pending_invites(&pool, NOW)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.event_id)
+            .collect();
+        let unanswered_ids: Vec<i64> = unanswered_invites(&pool, NOW)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.event_id)
+            .collect();
+
+        assert_eq!(pending_ids, vec![rescued_id, live_id]);
+        assert_eq!(unanswered_ids, vec![rescued_id, live_id]);
+    }
+
+    /// #238: dismissing an invitation hides it from `pending_invites`, survives
+    /// an in-place sync update, and cascades away on delete so a reused SQLite
+    /// rowid is never silenced.
+    #[tokio::test]
+    async fn dismissing_an_invitation_hides_it_and_cascades_on_delete() {
+        let pool = seeded_pool().await;
+        let id = upsert_event(&pool, &event("inv-dismiss", NOW + HOUR)).await.unwrap();
+        let keep_id = upsert_event(&pool, &event("inv-keep", NOW + 2 * HOUR)).await.unwrap();
+
+        dismiss_invite(&pool, id, NOW).await.unwrap();
+        dismiss_invite(&pool, id, NOW + 1).await.unwrap(); // idempotent
+        dismiss_invite(&pool, 999_999, NOW).await.unwrap(); // missing event is a no-op
+
+        let pending: Vec<i64> = pending_invites(&pool, NOW)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.event_id)
+            .collect();
+        assert_eq!(pending, vec![keep_id]);
+
+        // An in-place sync update keeps the rowid and its dismissal.
+        let mut updated = event("inv-dismiss", NOW + HOUR);
+        updated.summary = Some("Planning (updated)".into());
+        assert_eq!(upsert_event(&pool, &updated).await.unwrap(), id);
+        let pending_after_sync: Vec<i64> = pending_invites(&pool, NOW)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.event_id)
+            .collect();
+        assert_eq!(pending_after_sync, vec![keep_id]);
+
+        // Deleting the dismissed event cascades `dismissed_invites`, so a fresh
+        // event that reuses the freed rowid shows up in the tray.
+        crate::delete_event(&pool, 1, "inv-dismiss").await.unwrap();
+        crate::delete_event(&pool, 1, "inv-keep").await.unwrap();
+        let reused = upsert_event(&pool, &event("fresh-after-delete", NOW + 3 * HOUR)).await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dismissed_invites")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "ON DELETE CASCADE must remove the dismissal with the event");
+        let after_reuse: Vec<i64> = pending_invites(&pool, NOW)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.event_id)
+            .collect();
+        assert_eq!(after_reuse, vec![reused]);
     }
 }

@@ -157,24 +157,24 @@ export type Harness = {
   /** Releases the parked `get_settings` call, answering with the settings as
    *  the stub now holds them. */
   releaseSettings(): Promise<void>;
-  holdNextEventCall(cmd: 'event_detail' | 'refresh_event' | 'respond_to_event', id: number): void;
+  holdNextEventCall(cmd: EventCmd, id: number): void;
   /** Answer the parked call for this command and id, then let its `.then`
    *  chain — including `WeekGrid`'s own `detail = fresh` — actually run. */
   releaseEventCall(
-    cmd: 'event_detail' | 'refresh_event' | 'respond_to_event',
+    cmd: EventCmd,
     id: number,
     value: EventDetail,
   ): Promise<void>;
   /** Make the next call to this command for this exact id reject — what a
    *  `WeekGrid` spec uses to drive the load-failure-closes path
    *  (`event_detail`) without disturbing every other id's fixture. */
-  failNextEventCall(cmd: 'event_detail' | 'refresh_event' | 'respond_to_event', id: number, message: string): void;
+  failNextEventCall(cmd: EventCmd, id: number, message: string): void;
   /** Reject the *parked* call for this command and id — the counterpart to
    *  `releaseEventCall`, for proving a *late failure* for a superseded
    *  click does not close a popover that opened successfully after it.
    *  `failNextEventCall` alone cannot drive that: it rejects immediately,
    *  before a second click could ever land. */
-  rejectEventCall(cmd: 'event_detail' | 'refresh_event' | 'respond_to_event', id: number, message: string): Promise<void>;
+  rejectEventCall(cmd: EventCmd, id: number, message: string): Promise<void>;
   /** What the next `export_event` answers: a path, or `null` for a chooser
    *  the user dismissed. Set before the button is pressed. */
   exportAnswers(path: string | null): void;
@@ -257,7 +257,7 @@ let holdCalendarOnce: string | null = null;
 const parkedCalendar = new Map<string, CalendarDeferred>();
 
 type EventDeferred = { resolve: (d: EventDetail) => void; reject: (e: unknown) => void };
-type EventCmd = 'event_detail' | 'refresh_event' | 'respond_to_event';
+export type EventCmd = 'event_detail' | 'refresh_event' | 'respond_to_event' | 'dismiss_invite';
 
 // Keyed by `${cmd}:${id}`, not just `id`: a spec driving the after-paint
 // refresh needs to hold `refresh_event` for an id while `event_detail` for
@@ -1478,6 +1478,12 @@ export function installTauriStub(scenario: string): Harness {
       // that want rows mount the component with fixture props instead.
       case 'pending_invites':
         return structuredClone(responseData.invites ?? []);
+      case 'dismiss_invite': {
+        const held = heldOrFailed('dismiss_invite', args.eventId);
+        if (held) return held;
+        responseData.invites = (responseData.invites ?? []).filter((inv: { id: number }) => inv.id !== args.eventId);
+        return null;
+      }
       case 'declined_guests':
         return structuredClone(responseData.declines ?? []);
       // Recorded in `calls` like everything else; the row's disappearance is

@@ -25,8 +25,8 @@ pub use changes::{is_first_sync, forget_baseline_changes,
 pub use contacts::{known_contacts, replace_account_contacts, KnownContact, StoredContact};
 pub use declines::{declined_guests, dismiss_all_declines, dismiss_decline, DeclinedGuest};
 pub use invites::{
-    mark_invites_seeded, pending_invites, record_invite_notice, unanswered_invites,
-    unseeded_calendars, InviteCandidate,
+    dismiss_invite, mark_invites_seeded, pending_invites, record_invite_notice,
+    unanswered_invites, unseeded_calendars, InviteCandidate,
 };
 pub use reminders::{fired_keys, prune_fired, record_fired};
 pub use tasks::{

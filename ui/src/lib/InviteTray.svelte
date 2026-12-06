@@ -10,7 +10,7 @@
   import { calendarInk } from './calendars';
   import {
     dismissAllChangeNotices, dismissAllDeclineNotices,
-    dismissChangeNotice, dismissDeclineNotice,
+    dismissChangeNotice, dismissDeclineNotice, dismissInvite,
     type ChangeNotice, type DeclineNotice, type PendingInvite,
   } from './invites';
 
@@ -35,15 +35,21 @@
   /** Whether the panel hangs from the badge's left edge instead of its
    *  right — decided from real geometry at each open; see the onclick. */
   let alignLeft = $state(false);
+  /** The room the panel has from where it hangs, in px: measured on open, so
+   *  the width cap is the space actually left, not the window's width. */
+  let room = $state<number | null>(null);
   /** In-flight row actions lock only their own controls.
    *  Reassigned, never mutated: a `$state` array notifies on assignment. */
   let busyIds = $state<number[]>([]);
   let answeredIds = $state<number[]>([]);
+  let ackedInvites = $state<number[]>([]);
   const shownInvites = $derived(invites.filter(inv =>
-    !pendingResponse(inv.id, inv.start_ms) && !answeredIds.includes(inv.id)));
+    !pendingResponse(inv.id, inv.start_ms) && !answeredIds.includes(inv.id) && !ackedInvites.includes(inv.id)));
   $effect(() => {
     const remaining = answeredIds.filter(id => invites.some(inv => inv.id === id));
     if (remaining.length !== answeredIds.length) answeredIds = remaining;
+    const stillAcked = ackedInvites.filter(id => invites.some(inv => inv.id === id));
+    if (stillAcked.length !== ackedInvites.length) ackedInvites = stillAcked;
   });
   // Only local acknowledgment failures live here; RSVP failures have one
   // shared record, also readable after this tray closes.
@@ -86,6 +92,17 @@
         : `${dateWords(inv.start_date)} – ${dateWords(inv.end_date)} · All day`;
     }
     return `${day(inv.start_ms)} · ${hhmm(inv.start_ms)} – ${hhmm(inv.end_ms)}`;
+  }
+
+  async function acknowledgeInvite(inv: PendingInvite) {
+    ackedInvites = [...ackedInvites, inv.id];
+    dismissError(inv.id);
+    try {
+      await dismissInvite(inv.id);
+      ondismissed();
+    } catch {
+      ackedInvites = ackedInvites.filter((id) => id !== inv.id);
+    }
   }
 
   /** Declines already ×-ed this session, hidden immediately — the write is
@@ -243,6 +260,11 @@
           // the screen (seen live, 2026-08-19). 428 = the panel's max
           // width plus its margin.
           alignLeft = el.getBoundingClientRect().right < 428;
+          // Capped to the space left from where it hangs, not the window's
+          // width: hanging from a badge 27px in, a full-width cap ran the
+          // panel off a tiled window once its rows grew (the x, #238).
+          const anchor = (el.closest('.wrap') ?? el).getBoundingClientRect();
+          room = Math.floor(alignLeft ? window.innerWidth - anchor.left - 8 : anchor.right - 8);
           el.focus();
         }
       }}
@@ -250,7 +272,8 @@
 
     {#if open}
       <button class="scrim" aria-label="Close invitations" onclick={() => (open = false)}></button>
-      <div class="panel" class:alignleft={alignLeft} role="group" aria-label="Pending invitations" data-overlay>
+      <div class="panel" class:alignleft={alignLeft} role="group" aria-label="Pending invitations" data-overlay
+           style:--room={room === null ? null : `${room}px`}>
         {#each shownInvites as inv (inv.id)}
           <div class="row" data-testid="invite-row">
             <span class="tick" style:background={calendarInk(inv.color)}></span>
@@ -276,6 +299,14 @@
                    buttons that could only fail. -->
               <span class="meta">answer at your provider</span>
             {/if}
+            <button
+              class="ack"
+              type="button"
+              aria-label="Dismiss invitation to {inv.title ?? '(no title)'}"
+              title="Got it"
+              disabled={busyIds.includes(inv.id)}
+              onclick={() => acknowledgeInvite(inv)}
+            >×</button>
           </div>
         {/each}
 
@@ -390,9 +421,12 @@
            color: var(--text); }
   .badge:hover { background: color-mix(in srgb, var(--accent) 28%, transparent); }
   .scrim { position: fixed; inset: 0; background: none; border: 0; cursor: default; z-index: 40; }
+  /* border-box: the width caps below are the panel's whole width, padding
+     and border included, so `--room` is exactly the space it may take. */
   .panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 41;
-           min-width: min(340px, calc(100vw - 16px));
-           max-width: min(420px, calc(100vw - 16px));
+           box-sizing: border-box;
+           min-width: min(340px, calc(100vw - 16px), var(--room, 100vw));
+           max-width: min(420px, calc(100vw - 16px), var(--room, 100vw));
            max-height: 60vh; overflow-y: auto;
            display: flex; flex-direction: column; gap: 2px;
            background: var(--surface); border: 1px solid var(--hairline);

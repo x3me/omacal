@@ -6477,6 +6477,21 @@ test.describe('Header invitation tray', () => {
     expect(box.width).toBeGreaterThan(300);
   });
 
+  /** #238 review: the × made rows wider, and on Linux's wider fonts the
+   *  panel reached its cap. That cap assumed the panel starts at the
+   *  window's edge, so hanging from a badge 27px in, it ran 10px off a tiled
+   *  window. Wide text here stands in for those fonts. */
+  test('the panel stays on screen in a tiled window even when its rows are wide', async ({ page }) => {
+    await page.setViewportSize({ width: 420, height: 700 });
+    await page.goto(show('Header', 'with-invites'));
+    // Rows wider than the window, as Linux's fonts made them in CI.
+    await page.addStyleTag({ content: '[role="group"][aria-label="Pending invitations"] .row { min-width: 440px; }' });
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    const box = (await page.getByRole('group', { name: 'Pending invitations' }).boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(421);
+  });
+
   test('a failed answer stays on its row instead of vanishing', async ({ page }) => {
     await page.goto(show('Header', 'with-invites'));
     await page.evaluate(() =>
@@ -6490,6 +6505,37 @@ test.describe('Header invitation tray', () => {
     await expect(row).toContainText('could not reach Google right now.');
     await expect(row.getByRole('button', { name: 'No' })).toBeEnabled();
     expect(await page.evaluate(() => (window as any).__inviteAnswers)).toBe(0);
+  });
+
+  test('× hides an invitation locally without sending a reply, and restores on failure', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+
+    const rows = page.getByTestId('invite-row');
+    await expect(rows.nth(0).getByRole('button', { name: 'Dismiss invitation to NVP sync meeting' }))
+      .toHaveAttribute('title', 'Got it');
+    await expect(rows.nth(1).getByRole('button', { name: 'Dismiss invitation to Team offsite' }))
+      .toHaveAttribute('title', 'Got it');
+
+    // A failed write restores the row rather than pretending it was hidden.
+    await page.evaluate(() =>
+      window.__harness.failNextEventCall('dismiss_invite', 901, 'db busy'));
+    await rows.nth(0).getByRole('button', { name: 'Dismiss invitation to NVP sync meeting' }).click();
+    await expect(rows).toHaveCount(2);
+    expect(await page.evaluate(() => (window as any).__inviteAnswers)).toBe(0);
+
+    // Succeeding hides immediately, updates the badge, notifies App, and never
+    // sends an RSVP to the organizer.
+    await rows.nth(0).getByRole('button', { name: 'Dismiss invitation to NVP sync meeting' }).click();
+    await expect(page.getByTestId('invite-row')).toHaveCount(1);
+    await expect(page.getByRole('button', { name: '1 pending invitation' })).toHaveText('✉ 1');
+    const dismissCalls = await page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: { cmd: string }) => c.cmd === 'dismiss_invite').map((c: { args: unknown }) => c.args));
+    expect(dismissCalls).toEqual([{ eventId: 901 }, { eventId: 901 }]);
+    const rsvpCalls = await page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: { cmd: string }) => c.cmd === 'respond_to_event').length);
+    expect(rsvpCalls).toBe(0);
+    await expect.poll(() => page.evaluate(() => (window as any).__inviteAnswers)).toBe(1);
   });
 });
 
