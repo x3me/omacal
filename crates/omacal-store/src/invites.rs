@@ -120,7 +120,9 @@ async fn series_has_future_occurrence(
                         .any(|iv| !overridden.contains(&iv.start_ms)));
             }
             Err(omacal_core::recur::RecurError::UnknownTimeZone(_)) => continue,
-            Err(_) => return Ok(false),
+            // A rule OmaCal cannot read keeps the invitation: hiding a request
+            // is worse than one row too many, and the row's x can hide it.
+            Err(_) => return Ok(true),
         }
     }
     Ok(false)
@@ -579,6 +581,19 @@ mod tests {
     /// non-cancelled exception still ends after `now`; a series whose only
     /// remaining occurrence was cancelled leaves too, while an active series
     /// checked at the exact end of today's occurrence stays.
+    /// #238 review: a series whose rule OmaCal cannot read stays in the
+    /// tray rather than vanishing; the row's x can hide it.
+    #[tokio::test]
+    async fn a_series_with_an_unreadable_rule_stays_listed() {
+        let pool = seeded_pool().await;
+        let mut series = event("garbled", NOW - 400 * 24 * HOUR);
+        series.summary = Some("Garbled".into());
+        series.recurrence = Some("RRULE:FREQ=SOMETIMES;BYDAY=XX".into());
+        upsert_event(&pool, &series).await.unwrap();
+        let listed = pending_invites(&pool, NOW).await.unwrap();
+        assert!(listed.iter().any(|c| c.summary.as_deref() == Some("Garbled")), "kept, not hidden");
+    }
+
     #[tokio::test]
     async fn ended_repeating_series_leave_both_lists_unless_a_future_exception_remains() {
         let pool = seeded_pool().await;
