@@ -85,8 +85,9 @@ pub(crate) async fn sync_account(pool: &SqlitePool, account_id: i64) -> (u64, Ve
         .flatten()
         .flatten()
         .unwrap_or_else(|| format!("webcal:{account_id}"));
-    let cals: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, google_id FROM calendars WHERE account_id = ?1 AND sync_enabled = 1 ORDER BY id",
+    let cals: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, google_id, COALESCE(label_override, summary) FROM calendars
+          WHERE account_id = ?1 AND sync_enabled = 1 ORDER BY id",
     )
     .bind(account_id)
     .fetch_all(pool)
@@ -95,32 +96,42 @@ pub(crate) async fn sync_account(pool: &SqlitePool, account_id: i64) -> (u64, Ve
 
     let mut total = 0u64;
     let mut failed = Vec::new();
-    for (cal_id, feed_url) in cals {
+    for (cal_id, feed_url, cal_name) in cals {
         match omacal_sync::webcal_feed::sync_webcal_calendar(pool, cal_id, &feed_url)
             .await
         {
             Ok(out) => total += (out.upserted + out.deleted) as u64,
             Err(e) => {
-                // **The host and the row id, never the address.** For a
+                // **The name and the host, never the address.** For a
                 // subscription the URL is frequently the credential itself —
                 // a private calendar's "secret address in iCal format" grants
-                // read access to anyone holding it — and the failure message
-                // the user reads says "see the application log", which is how
-                // that address would end up pasted into a bug report. Google
-                // logs a calendar id and CalDAV an email; neither is a secret.
-                // The host still says which subscription it was. `%e` is safe:
-                // `fetch_feed` strips the URL out of every transport error.
+                // read access to anyone holding it — so neither the log nor
+                // the `sync-failed` banner (#237) may carry it, even if an
+                // older row or a user put a URL into the name column.
                 let host = omacal_sync::webcal_feed::default_name_for(&feed_url);
-                tracing::warn!(account = %account_name, calendar_id = cal_id, %host, %e,
+                let label = failure_label(&cal_name, &account_name, &feed_url);
+                tracing::warn!(subscription = %label, calendar_id = cal_id, %host, %e,
                                "subscribed feed sync failed");
-                // Counted, not shown, today (`sync_result` reads `.len()`) — but
-                // a label that is the credential would become a leak the day
-                // these are displayed, so it carries the host as well.
-                failed.push(format!("{account_name} / {host}"));
+                failed.push(label);
             }
         }
     }
     (total, failed)
+}
+
+/// How the `sync-failed` banner names a WebCal subscription (#237): its
+/// display name (or `label_override`), falling back to the host if the stored
+/// name is blank or looks like a URL (`://` / `webcal:`).
+pub(crate) fn failure_label(cal_name: &str, account_name: &str, feed_url: &str) -> String {
+    let is_url_or_key = |s: &str| {
+        s.is_empty() || s.contains("://") || s.to_ascii_lowercase().starts_with("webcal:")
+    };
+    [cal_name, account_name]
+        .into_iter()
+        .map(str::trim)
+        .find(|s| !is_url_or_key(s))
+        .map(str::to_string)
+        .unwrap_or_else(|| omacal_sync::webcal_feed::default_name_for(feed_url))
 }
 
 /// Test seam for the name fallback (kept free of Tauri state).
@@ -133,7 +144,9 @@ pub(crate) fn webcal_subscription_fallback_name(feed_url: &str, name: Option<&st
 
 #[cfg(test)]
 mod tests {
-    use super::webcal_subscription_fallback_name;
+    use super::{failure_label, sync_account, webcal_subscription_fallback_name};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn a_blank_name_falls_back_to_the_host() {
@@ -144,6 +157,42 @@ mod tests {
         assert_eq!(
             webcal_subscription_fallback_name("https://cal.example.com/x.ics", Some("Team")),
             "Team"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_subscription_names_itself_by_title_and_never_by_its_secret_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let pool = omacal_store::connect_memory().await.unwrap();
+        let secret_url = format!("{}/ical/secret-token-999/basic.ics", server.uri());
+        let (named_acct, _) = omacal_store::ensure_webcal_subscription(
+            &pool, &secret_url, "School Holidays", "UTC", 0,
+        )
+        .await
+        .unwrap();
+        let (_, failed) = sync_account(&pool, named_acct).await;
+        assert_eq!(failed, vec!["School Holidays".to_string()]);
+        assert!(!failed[0].contains("secret-token-999") && !failed[0].contains("://"));
+
+        // Even if a legacy row or user stored the URL itself in `summary` and
+        // `email`, `failure_label` strips it down to the host alone.
+        let url_as_name = format!("{}/ical/another-secret/basic.ics", server.uri());
+        let (raw_acct, _) = omacal_store::ensure_webcal_subscription(
+            &pool, &url_as_name, &url_as_name, "UTC", 0,
+        )
+        .await
+        .unwrap();
+        let (_, failed_raw) = sync_account(&pool, raw_acct).await;
+        assert_eq!(failed_raw, vec!["127.0.0.1".to_string()]);
+        assert!(!failed_raw[0].contains("another-secret") && !failed_raw[0].contains("://"));
+        assert_eq!(
+            failure_label("webcal://example.com/secret.ics", "webcal:4", "https://feeds.example.com/secret.ics"),
+            "feeds.example.com"
         );
     }
 }

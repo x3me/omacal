@@ -1022,6 +1022,31 @@ fn sync_result(total: u64, failed: &[String]) -> anyhow::Result<u64> {
     Ok(total)
 }
 
+/// Banner labels for failing Google entries from [`sync_accounts`], each
+/// either `"{email}"` or `"{email} / {calendar_id}"`.
+fn google_failure_labels(failed: &[String]) -> Vec<String> {
+    failed
+        .iter()
+        .map(|entry| {
+            let email = entry.split(" / ").next().unwrap_or(entry).trim();
+            format!("Google ({email})")
+        })
+        .collect()
+}
+
+/// Keeps [`sync_result`]'s count-only `Display` intact for `sync_now` /
+/// `errors::user_facing`, while attaching `banner_targets` for the
+/// `sync-failed` event banner (#237).
+fn sync_outcome(
+    total: u64,
+    failed: &[String],
+    banner_targets: Vec<String>,
+) -> anyhow::Result<u64> {
+    sync_result(total, failed).map_err(|e| {
+        sync_loop::SyncFailed::new(e.to_string(), banner_targets).into()
+    })
+}
+
 /// The window the app keeps synced.
 ///
 /// Extracted so the year views and the sync loop cannot disagree about where
@@ -1157,6 +1182,7 @@ pub(crate) async fn sync_all(state: &AppState) -> anyhow::Result<u64> {
 
     let mut total = 0u64;
     let mut failed: Vec<String> = Vec::new();
+    let mut banner_targets: Vec<String> = Vec::new();
     let mut dead: Vec<String> = Vec::new();
 
     // `load_config` moved inside the Google branch: a CalDAV-only install
@@ -1174,6 +1200,7 @@ pub(crate) async fn sync_all(state: &AppState) -> anyhow::Result<u64> {
         )
         .await;
         total += t;
+        banner_targets.extend(google_failure_labels(&f));
         failed.extend(f);
         dead.extend(d);
     }
@@ -1182,6 +1209,7 @@ pub(crate) async fn sync_all(state: &AppState) -> anyhow::Result<u64> {
         let (t, f) =
             webcal_subscription::sync_account(pool, *account_id).await;
         total += t;
+        banner_targets.extend(f.iter().cloned());
         failed.extend(f);
     }
 
@@ -1197,6 +1225,11 @@ pub(crate) async fn sync_all(state: &AppState) -> anyhow::Result<u64> {
                 Err(e) => {
                     tracing::warn!(account = %email, %e, "no usable CalDAV credentials");
                     failed.push(email.clone());
+                    banner_targets.push(caldav_account::failure_label(
+                        email,
+                        username.as_deref(),
+                        server_url.as_deref(),
+                    ));
                     continue;
                 }
             };
@@ -1212,6 +1245,11 @@ pub(crate) async fn sync_all(state: &AppState) -> anyhow::Result<u64> {
             Err(e) => {
                 tracing::warn!(account = %email, %e, "CalDAV sync failed");
                 failed.push(email.clone());
+                banner_targets.push(caldav_account::failure_label(
+                    email,
+                    username.as_deref(),
+                    server_url.as_deref(),
+                ));
             }
         }
     }
@@ -1220,7 +1258,7 @@ pub(crate) async fn sync_all(state: &AppState) -> anyhow::Result<u64> {
         state.reauth.lock().expect("reauth mark poisoned").extend(dead);
     }
 
-    sync_result(total, &failed)
+    sync_outcome(total, &failed, banner_targets)
 }
 
 /// Refreshes the access token and syncs every calendar of every account, or,
@@ -2914,6 +2952,45 @@ mod tests {
         let shown = crate::errors::user_facing(&e);
         assert_ne!(shown, text, "the failure must not be shown verbatim");
         assert!(!shown.contains("someone@example.com"), "{shown}");
+    }
+
+    /// #237: the typed error `sync_all` returns keeps `sync_result`'s
+    /// count-only Display (so `sync_now` -> `errors::user_facing` stays
+    /// opaque), while `sync_failed_payload` downcasts it to name the failing
+    /// Google, CalDAV and WebCal targets on the background banner.
+    #[test]
+    fn sync_outcome_names_targets_on_the_banner_and_stays_opaque_to_user_facing() {
+        let google_raw = vec![
+            "me@gmail.com / primary".to_string(),
+            "me@gmail.com / team".to_string(),
+        ];
+        let mut banner = google_failure_labels(&google_raw);
+        banner.push(caldav_account::failure_label(
+            "mragg",
+            Some("mragg"),
+            Some("https://dav.example.org:8443/dav.php/"),
+        ));
+        banner.push("School Holidays".to_string());
+
+        let mut raw = google_raw;
+        raw.push("mragg".to_string());
+        raw.push("School Holidays".to_string());
+
+        let err = sync_outcome(3, &raw, banner).unwrap_err();
+        let display = err.to_string();
+        assert_eq!(display, "4 of this sync's targets failed; see the log");
+        assert!(!display.contains("me@gmail.com") && !display.contains("mragg"));
+
+        let shown = crate::errors::user_facing(&err);
+        assert_eq!(shown, "Sync failed. See the application log for details.");
+
+        let payload = crate::sync_loop::sync_failed_payload(&err);
+        assert_eq!(
+            payload["message"],
+            "Sync failed for Google (me@gmail.com), mragg (dav.example.org) and 1 more. OmaCal will keep trying."
+        );
+
+        assert_eq!(sync_outcome(5, &[], vec![]).unwrap(), 5);
     }
 
     #[tokio::test]

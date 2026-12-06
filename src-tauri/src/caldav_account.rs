@@ -195,6 +195,28 @@ pub(crate) fn client_for(
     CalDavClient::new(base, login, &password)
 }
 
+/// How the `sync-failed` banner names a CalDAV account (#237): its address or
+/// login name plus the server host, never the full URL or any userinfo.
+pub(crate) fn failure_label(
+    email: &str,
+    username: Option<&str>,
+    server_url: Option<&str>,
+) -> String {
+    let who = [Some(email), username]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.contains("://"))
+        .unwrap_or("CalDAV");
+    let host = server_url
+        .and_then(|u| reqwest::Url::parse(u.trim()).ok())
+        .and_then(|u| u.host_str().map(str::to_string));
+    match host {
+        Some(h) if !who.eq_ignore_ascii_case(&h) => format!("{who} ({h})"),
+        _ => who.to_string(),
+    }
+}
+
 /// The client (and collection URL) behind one CalDAV calendar, with the
 /// read-only refusal every write path shares. Errors when the calendar does
 /// not belong to a CalDAV account at all.
@@ -512,5 +534,22 @@ END:VCALENDAR&#13;
         let tasks: Vec<String> = sqlx::query_scalar("SELECT summary FROM tasks")
             .fetch_all(&pool).await.unwrap();
         assert_eq!(tasks, vec!["Water the plants".to_string()], "the open list still synced");
+    }
+
+    #[test]
+    fn a_caldav_failure_label_names_the_account_and_server_host_never_the_url() {
+        assert_eq!(
+            failure_label("mragg", Some("mragg"), Some("https://dav.example.org:8443/dav.php/")),
+            "mragg (dav.example.org)"
+        );
+        assert_eq!(
+            failure_label("ana@uni.edu", None, Some("https://sogo.uni.edu/SOGo/dav/")),
+            "ana@uni.edu (sogo.uni.edu)"
+        );
+        assert_eq!(
+            failure_label("  ", Some("mragg"), Some("https://user:secret@dav.example.org/dav.php/")),
+            "mragg (dav.example.org)"
+        );
+        assert_eq!(failure_label("ana@uni.edu", None, None), "ana@uni.edu");
     }
 }
