@@ -259,6 +259,18 @@ pub(crate) async fn pending_invites(
         .map_err(|e| crate::errors::user_facing(&e))
 }
 
+/// The × on an invitation row (#238): hides the invitation locally, sending
+/// nothing to the organizer.
+#[tauri::command]
+pub(crate) async fn dismiss_invite(
+    state: tauri::State<'_, crate::AppState>,
+    event_id: i64,
+) -> Result<(), String> {
+    omacal_store::dismiss_invite(&state.pool, event_id, crate::now_ms())
+        .await
+        .map_err(|e| crate::errors::user_facing(&e))
+}
+
 /// One guest who declined one of the user's own meetings — the organizer's
 /// side of the tray, in-app only by request (2026-08-18): no toast, no
 /// widget, just the row and its ×. Shape mirrors [`PendingInvite`], plus the
@@ -739,6 +751,12 @@ mod tests {
         assert_eq!(r.title.as_deref(), Some("NVP sync meeting"));
         assert!(r.can_respond, "a writable Google invite carries the buttons");
         assert_eq!(r.start_date, None, "timed events carry no dates");
+
+        omacal_store::dismiss_invite(&pool, id, NOW).await.unwrap();
+        assert!(
+            pending_invites_impl(&pool, false, NOW).await.unwrap().is_empty(),
+            "dismissing an invitation hides it from pending_invites_impl"
+        );
     }
 
     /// The gates the popover applies, applied here too: demo mode and

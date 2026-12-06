@@ -6491,6 +6491,37 @@ test.describe('Header invitation tray', () => {
     await expect(row.getByRole('button', { name: 'No' })).toBeEnabled();
     expect(await page.evaluate(() => (window as any).__inviteAnswers)).toBe(0);
   });
+
+  test('× hides an invitation locally without sending a reply, and restores on failure', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+
+    const rows = page.getByTestId('invite-row');
+    await expect(rows.nth(0).getByRole('button', { name: 'Dismiss invitation to NVP sync meeting' }))
+      .toHaveAttribute('title', 'Got it');
+    await expect(rows.nth(1).getByRole('button', { name: 'Dismiss invitation to Team offsite' }))
+      .toHaveAttribute('title', 'Got it');
+
+    // A failed write restores the row rather than pretending it was hidden.
+    await page.evaluate(() =>
+      window.__harness.failNextEventCall('dismiss_invite', 901, 'db busy'));
+    await rows.nth(0).getByRole('button', { name: 'Dismiss invitation to NVP sync meeting' }).click();
+    await expect(rows).toHaveCount(2);
+    expect(await page.evaluate(() => (window as any).__inviteAnswers)).toBe(0);
+
+    // Succeeding hides immediately, updates the badge, notifies App, and never
+    // sends an RSVP to the organizer.
+    await rows.nth(0).getByRole('button', { name: 'Dismiss invitation to NVP sync meeting' }).click();
+    await expect(page.getByTestId('invite-row')).toHaveCount(1);
+    await expect(page.getByRole('button', { name: '1 pending invitation' })).toHaveText('✉ 1');
+    const dismissCalls = await page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: { cmd: string }) => c.cmd === 'dismiss_invite').map((c: { args: unknown }) => c.args));
+    expect(dismissCalls).toEqual([{ eventId: 901 }, { eventId: 901 }]);
+    const rsvpCalls = await page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: { cmd: string }) => c.cmd === 'respond_to_event').length);
+    expect(rsvpCalls).toBe(0);
+    await expect.poll(() => page.evaluate(() => (window as any).__inviteAnswers)).toBe(1);
+  });
 });
 
 test.describe('WeekGrid: zooming the hours', () => {

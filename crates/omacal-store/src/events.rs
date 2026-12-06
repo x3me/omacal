@@ -1982,7 +1982,7 @@ mod tests {
         let fresh = crate::connect_memory().await.unwrap();
         let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success")
             .fetch_one(&fresh).await.unwrap();
-        assert_eq!(versions, 20);
+        assert_eq!(versions, 21);
     }
 
 }

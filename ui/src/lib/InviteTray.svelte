@@ -10,7 +10,7 @@
   import { calendarInk } from './calendars';
   import {
     dismissAllChangeNotices, dismissAllDeclineNotices,
-    dismissChangeNotice, dismissDeclineNotice,
+    dismissChangeNotice, dismissDeclineNotice, dismissInvite,
     type ChangeNotice, type DeclineNotice, type PendingInvite,
   } from './invites';
 
@@ -39,11 +39,14 @@
    *  Reassigned, never mutated: a `$state` array notifies on assignment. */
   let busyIds = $state<number[]>([]);
   let answeredIds = $state<number[]>([]);
+  let ackedInvites = $state<number[]>([]);
   const shownInvites = $derived(invites.filter(inv =>
-    !pendingResponse(inv.id, inv.start_ms) && !answeredIds.includes(inv.id)));
+    !pendingResponse(inv.id, inv.start_ms) && !answeredIds.includes(inv.id) && !ackedInvites.includes(inv.id)));
   $effect(() => {
     const remaining = answeredIds.filter(id => invites.some(inv => inv.id === id));
     if (remaining.length !== answeredIds.length) answeredIds = remaining;
+    const stillAcked = ackedInvites.filter(id => invites.some(inv => inv.id === id));
+    if (stillAcked.length !== ackedInvites.length) ackedInvites = stillAcked;
   });
   // Only local acknowledgment failures live here; RSVP failures have one
   // shared record, also readable after this tray closes.
@@ -86,6 +89,17 @@
         : `${dateWords(inv.start_date)} – ${dateWords(inv.end_date)} · All day`;
     }
     return `${day(inv.start_ms)} · ${hhmm(inv.start_ms)} – ${hhmm(inv.end_ms)}`;
+  }
+
+  async function acknowledgeInvite(inv: PendingInvite) {
+    ackedInvites = [...ackedInvites, inv.id];
+    dismissError(inv.id);
+    try {
+      await dismissInvite(inv.id);
+      ondismissed();
+    } catch {
+      ackedInvites = ackedInvites.filter((id) => id !== inv.id);
+    }
   }
 
   /** Declines already ×-ed this session, hidden immediately — the write is
@@ -276,6 +290,14 @@
                    buttons that could only fail. -->
               <span class="meta">answer at your provider</span>
             {/if}
+            <button
+              class="ack"
+              type="button"
+              aria-label="Dismiss invitation to {inv.title ?? '(no title)'}"
+              title="Got it"
+              disabled={busyIds.includes(inv.id)}
+              onclick={() => acknowledgeInvite(inv)}
+            >×</button>
           </div>
         {/each}
 

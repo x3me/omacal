@@ -1942,6 +1942,7 @@ pub fn run() {
             export::export_event,
             import::pick_ics_file,
             invites::pending_invites,
+            invites::dismiss_invite,
             invites::declined_guests,
             invites::dismiss_decline_notice,
             invites::dismiss_all_decline_notices,

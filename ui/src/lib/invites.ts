@@ -30,6 +30,9 @@ export type PendingInvite = {
 
 export const pendingInvites = () => invoke<PendingInvite[]>('pending_invites');
 
+export const dismissInvite = (eventId: number) =>
+  invoke<void>('dismiss_invite', { eventId });
+
 /**
  * One guest who declined one of the user's own meetings — the organizer's
  * side of the tray, requested in-app only (no toast, no widget). Same date

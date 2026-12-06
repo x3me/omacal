@@ -59,18 +59,24 @@ for (const surface of ['tray', 'popover'] as const) test(`a saved ${surface} rep
   await expect(block(page, 'Standup')).toHaveClass([/declined/, /declined/]);
 });
 
-for (const kind of ['decline', 'all declines', 'change', 'all changes']) test(`dismissing ${kind} refreshes locally without a full sync`, async ({page}) => {
+for (const kind of ['invitation', 'decline', 'all declines', 'change', 'all changes']) test(`dismissing ${kind} refreshes locally without a full sync`, async ({page}) => {
   await open(page);
-  const f = FIXTURES.Header[kind.includes('decline') ? 'with-declines' : 'with-changes'] as any;
-  await page.evaluate(async data => { window.__harness.setResponseData(data); await window.__harness.emit('sync-finished', null); }, {invites: [], declines: f.declines, changes: f.changes ?? []});
-  await page.getByRole('button', {name: /decline/}).click();
+  if (kind !== 'invitation') {
+    const f = FIXTURES.Header[kind.includes('decline') ? 'with-declines' : 'with-changes'] as any;
+    await page.evaluate(async data => { window.__harness.setResponseData(data); await window.__harness.emit('sync-finished', null); }, {invites: [], declines: f.declines, changes: f.changes ?? []});
+    await page.getByRole('button', {name: /decline/}).click();
+  } else {
+    await page.getByRole('button', {name: /pending invitation/}).click();
+  }
   const before = await calls(page, 'get_week');
-  const cmd = kind === 'decline' ? 'dismiss_decline_notice' : kind === 'all declines' ? 'dismiss_all_decline_notices' : kind === 'change' ? 'dismiss_change_notice' : 'dismiss_all_change_notices';
-  const label = kind === 'decline' ? 'Dismiss decline by Victor' : kind === 'all declines' ? 'Dismiss all' : kind === 'change' ? 'Dismiss reschedule of NVP sync' : 'Dismiss all';
+  const cmd = kind === 'invitation' ? 'dismiss_invite' : kind === 'decline' ? 'dismiss_decline_notice' : kind === 'all declines' ? 'dismiss_all_decline_notices' : kind === 'change' ? 'dismiss_change_notice' : 'dismiss_all_change_notices';
+  const label = kind === 'invitation' ? 'Dismiss invitation to Standup' : kind === 'decline' ? 'Dismiss decline by Victor' : kind === 'all declines' ? 'Dismiss all' : kind === 'change' ? 'Dismiss reschedule of NVP sync' : 'Dismiss all';
   await page.getByRole('button', {name: label, exact: true}).first().click();
   await expect.poll(() => calls(page, cmd)).toBe(1);
   await expect.poll(() => calls(page, 'get_week')).toBeGreaterThan(before);
+  expect(await calls(page, 'respond_to_event')).toBe(0);
   expect(await calls(page, 'sync_now')).toBe(0);
+  if (kind === 'invitation') await expect(page.getByRole('button', {name: '1 pending invitation'})).toBeVisible();
 });
 
 test('saving and failure feedback never move the calendar or its open popover', async ({page}) => {
