@@ -6477,6 +6477,21 @@ test.describe('Header invitation tray', () => {
     expect(box.width).toBeGreaterThan(300);
   });
 
+  /** #238 review: the × made rows wider, and on Linux's wider fonts the
+   *  panel reached its cap. That cap assumed the panel starts at the
+   *  window's edge, so hanging from a badge 27px in, it ran 10px off a tiled
+   *  window. Wide text here stands in for those fonts. */
+  test('the panel stays on screen in a tiled window even when its rows are wide', async ({ page }) => {
+    await page.setViewportSize({ width: 420, height: 700 });
+    await page.goto(show('Header', 'with-invites'));
+    // Rows wider than the window, as Linux's fonts made them in CI.
+    await page.addStyleTag({ content: '[role="group"][aria-label="Pending invitations"] .row { min-width: 440px; }' });
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    const box = (await page.getByRole('group', { name: 'Pending invitations' }).boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(421);
+  });
+
   test('a failed answer stays on its row instead of vanishing', async ({ page }) => {
     await page.goto(show('Header', 'with-invites'));
     await page.evaluate(() =>
