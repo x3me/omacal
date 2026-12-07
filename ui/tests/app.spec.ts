@@ -849,6 +849,27 @@ test.describe('App', () => {
   // momentum tail is not a second one; and the same guard that mutes the
   // keyboard mutes the wheel.
   test.describe('the wheel pages Month and Year, one period at a time', () => {
+    test('four quick trackpad strokes advance two months and return to the start', async ({ page }) => {
+      await page.clock.install({ time: APP_NOW });
+      await page.goto(app('connected'));
+      await expect(page.locator('.vswitch button')).toHaveCount(5);
+      await page.keyboard.press('3');
+      await expect(page.locator('h1')).toHaveText('January 2024');
+      await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 500);
+
+      const row = page.locator('.mrow').first();
+      for (const [direction, title] of [
+        [1, 'February 2024'], [1, 'March 2024'], [-1, 'February 2024'], [-1, 'January 2024'],
+      ] as const) {
+        for (const travel of [5, 12, 20, 17, 7, 3]) {
+          await row.dispatchEvent('wheel', { deltaY: direction * travel, cancelable: true });
+          await page.clock.runFor(12);
+        }
+        await page.clock.runFor(70);
+        await expect(page.locator('h1')).toHaveText(title);
+      }
+    });
+
     test('a notch pages the Month view forward, and its tail does not', async ({ page }) => {
       await page.goto(app('connected'));
       await expect(page.locator('.vswitch button')).toHaveCount(5);
