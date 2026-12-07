@@ -168,8 +168,8 @@ modules:
       - install -Dm644 ${FLATPAK_ID}.metainfo.xml /app/share/metainfo/${FLATPAK_ID}.metainfo.xml
     sources:
       - type: file
-        url: https://github.com/x3me/omacal/releases/download/v6.14.0/omacal_6.14.0_amd64.deb
-        sha256: 695a3a79335d6e85170d1baffb9f1b56481c69c80fa44cb9cc7fe4591a71fba0
+        url: https://github.com/x3me/omacal/releases/download/v6.15.0/omacal_6.15.0_amd64.deb
+        sha256: 9d2cbda062c48cd36b44b3f2ffd57775c1d9275b5ab232180ce1a1388066b19b
         dest-filename: omacal.deb
         # flatpak-external-data-checker reads this and opens the version-bump
         # pull request by itself once the app is on Flathub. Until then,
