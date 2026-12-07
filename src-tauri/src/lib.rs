@@ -1486,7 +1486,19 @@ fn dispatch_notification_action(handle: &tauri::AppHandle, action: notify::Actio
         notify::Action::AcceptInvite { event_id, start_ms } => {
             let app = handle.clone();
             tauri::async_runtime::spawn(async move {
-                invites::accept_from_notification(app, event_id, start_ms).await;
+                invites::respond_from_notification(
+                    app,
+                    event_id,
+                    start_ms,
+                    notify::InviteResponse::Accept,
+                )
+                .await;
+            });
+        }
+        notify::Action::RespondInvite { event_id, start_ms, response } => {
+            let app = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                invites::respond_from_notification(app, event_id, start_ms, response).await;
             });
         }
         notify::Action::Join(uri) => {

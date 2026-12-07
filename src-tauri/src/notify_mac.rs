@@ -48,8 +48,8 @@ use objc2_user_notifications::{
 };
 
 use crate::notify::{
-    action_for_un, un_category, un_payload, Action, Notification, Notifier, NotifyError,
-    UN_CATEGORY_JOIN, UN_CATEGORY_REMINDER,
+    action_for_un, un_category, un_payload, Action, InviteResponse, Notification, Notifier,
+    NotifyError, UN_CATEGORY_INVITE, UN_CATEGORY_JOIN, UN_CATEGORY_REMINDER,
 };
 
 /// What the delegate needs at click time: the dispatcher, the same `Arc` the
@@ -191,7 +191,28 @@ impl UnNotifier {
             &no_intents,
             UNNotificationCategoryOptions::empty(),
         );
-        center.setNotificationCategories(&NSSet::from_retained_slice(&[with_join, plain]));
+        // Three actions without `Foreground` fold into Notification Center's
+        // "Options" dropdown (Accept / Decline / Maybe) and answer in the
+        // background; clicking the notification body itself sends
+        // `UNNotificationDefaultActionIdentifier`, which opens OmaCal on the
+        // invitation instead of answering it.
+        let invite_actions: Vec<Retained<UNNotificationAction>> = InviteResponse::ALL
+            .into_iter()
+            .map(|r| {
+                UNNotificationAction::actionWithIdentifier_title_options(
+                    &NSString::from_str(r.key()),
+                    &NSString::from_str(r.title()),
+                    UNNotificationActionOptions::empty(),
+                )
+            })
+            .collect();
+        let invite = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+            &NSString::from_str(UN_CATEGORY_INVITE),
+            &NSArray::from_retained_slice(&invite_actions),
+            &no_intents,
+            UNNotificationCategoryOptions::empty(),
+        );
+        center.setNotificationCategories(&NSSet::from_retained_slice(&[with_join, plain, invite]));
 
         // The delegate — the centre holds it *weak*, so the forget below is
         // its retention: one app-lifetime object, leaked on purpose, exactly
