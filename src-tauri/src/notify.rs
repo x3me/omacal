@@ -936,4 +936,20 @@ mod tests {
         let rsvp_payload = un_payload(12, &rsvp_only);
         assert_eq!(action_for_un(&rsvp_payload, UN_DEFAULT_ACTION), None);
     }
+
+    /// Tauri 2 merges `src-tauri/Info.plist` into the macOS `.app` bundle, and
+    /// `NSUserNotificationAlertStyle = alert` is how a fresh install defaults
+    /// to persistent notifications rather than auto-fading banners.
+    #[test]
+    fn macos_info_plist_defaults_notifications_to_alerts() {
+        let plist = include_str!("../Info.plist");
+        let after_key = plist
+            .split_once("<key>NSUserNotificationAlertStyle</key>")
+            .map(|(_, rest)| rest.trim_start())
+            .expect("NSUserNotificationAlertStyle key missing from src-tauri/Info.plist");
+        assert!(
+            after_key.starts_with("<string>alert</string>"),
+            "expected <string>alert</string> immediately after NSUserNotificationAlertStyle, got: {after_key}"
+        );
+    }
 }

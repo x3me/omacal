@@ -2018,6 +2018,7 @@ pub fn run() {
             menubar::menubar_feed,
             menubar::menubar_action,
             settings::open_date_format_guide,
+            settings::open_notification_settings,
             settings::open_project_link,
             events::event_detail,
             events::respond_to_event,

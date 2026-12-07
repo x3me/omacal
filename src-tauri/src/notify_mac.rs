@@ -5,9 +5,10 @@
 //! (spec §2.4) was to ship best-effort banners through
 //! `tauri-plugin-notification` and be honest about it. The signed, notarized
 //! `.dmg` dissolved the premise, so macOS now gets what Omarchy has had all
-//! along: Join and Snooze as real buttons, and a click that lands the app on
-//! the occurrence — through the same [`Action`] dispatch, resolved by the
-//! same tested table (`action_for_un` normalises Apple's identifiers into
+//! along: Join and Snooze on reminders, Accept / Decline / Maybe under Options
+//! on answerable invitations, and a body click that lands the app on the
+//! occurrence — through the same [`Action`] dispatch, resolved by the same
+//! tested table (`action_for_un` normalises Apple's identifiers into
 //! `action_for_key`'s keys).
 //!
 //! Two platform shapes worth naming, because they drove the design:
@@ -24,13 +25,16 @@
 //! delegate. That also buys replacement-for-free: a re-fired reminder for the
 //! same occurrence replaces its stale predecessor instead of stacking.
 //!
-//! What this deliberately does not do: sticky. The invitation toast's
-//! stay-until-answered urgency is a D-Bus concept; macOS decides banner
-//! versus persistent alert per app in System Settings, and fighting that
-//! would need the time-sensitive entitlement for a behaviour the user can
-//! set themselves. The invite still arrives, still accepts on click, and
-//! still has the in-app tray behind it — the inbox was always the backstop
-//! for a missed toast.
+//! What this deliberately does not do per post: `Notification::sticky`. D-Bus
+//! urgency and `Timeout::Never` have no per-notification counterpart in
+//! `UNUserNotificationCenter` (short of the restricted time-sensitive
+//! entitlement), because macOS decides temporary banner versus persistent
+//! alert once per app. Instead, `src-tauri/Info.plist` declares
+//! `NSUserNotificationAlertStyle = alert` so new installs default to persistent
+//! Alerts for OmaCal, and Settings → Notifications points existing installs —
+//! whose preference macOS has already recorded — at `System Settings >
+//! Notifications` to choose Alerts. The in-app invitation tray remains the
+//! backstop for anything dismissed or missed.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
