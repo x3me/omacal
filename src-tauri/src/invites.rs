@@ -6,18 +6,20 @@
 //! (`omacal-store/src/invites.rs`), so an announcement here means an
 //! invitation that arrived while omacal was watching.
 //!
-//! The notification's click is the acceptance — [`crate::notify::Action`]
-//! documents why it is one action and not three — and the click lands back
-//! here in [`accept_from_notification`], which runs the same write path as
-//! the popover's Yes button and then says out loud whether it worked: the
-//! notification is gone by then, and silence would leave "did that count?"
-//! hanging on a write to somebody's real calendar.
+//! On Linux, the notification's click is the acceptance — [`crate::notify::Action`]
+//! documents why it is one action and not three there. On macOS, Notification
+//! Center shows Accept / Decline / Maybe under Options while a plain body
+//! click opens OmaCal on the invitation without answering. Either way, an
+//! answer lands back here in [`respond_from_notification`], which runs the
+//! same write path as the tray and popover RSVP buttons and then says out loud
+//! whether it worked: the notification is gone by then, and silence would
+//! leave "did that count?" hanging on a write to somebody's real calendar.
 
 use omacal_store::InviteCandidate;
 use sqlx::SqlitePool;
 use tauri::{Emitter, Manager};
 
-use crate::notify::{Action, Notification, Notifier};
+use crate::notify::{Action, InviteResponse, Notification, Notifier};
 
 /// What one pass did — how many notifications went out, how many backlog
 /// rows were swallowed silently.
@@ -62,11 +64,51 @@ pub(crate) fn offers_accept(c: &InviteCandidate) -> bool {
 /// The "Click to accept" line appears only when the click actually does that:
 /// an action-less announcement (CalDAV, a read-only calendar, macOS's
 /// button-less transport) must not instruct anyone to click.
+/// Which notification transport an invitation card is being dressed for.
+///
+/// Kept as a value rather than scattered `cfg!` tests so both platforms'
+/// action lists and body copy are exercised on every host — CI runs on Linux,
+/// while macOS has a completely different click contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InvitePlatform {
+    Linux,
+    Macos,
+    Other,
+}
+
+impl InvitePlatform {
+    pub(crate) const fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "macos") {
+            Self::Macos
+        } else {
+            Self::Other
+        }
+    }
+}
+
 pub(crate) fn invite_notification_with_format(
     c: &InviteCandidate,
     display_tz: &str,
     time_format: crate::settings::TimeFormat,
     date_format: crate::settings::DateFormat,
+) -> Notification {
+    invite_notification_for_platform(
+        c,
+        display_tz,
+        time_format,
+        date_format,
+        InvitePlatform::current(),
+    )
+}
+
+pub(crate) fn invite_notification_for_platform(
+    c: &InviteCandidate,
+    display_tz: &str,
+    time_format: crate::settings::TimeFormat,
+    date_format: crate::settings::DateFormat,
+    platform: InvitePlatform,
 ) -> Notification {
     let when = if c.is_all_day {
         format!("{} · All day", date_in_words(c.start_utc, &c.calendar_timezone, date_format))
@@ -84,20 +126,47 @@ pub(crate) fn invite_notification_with_format(
         body.push_str(org);
     }
 
-    let actions = if offers_accept(c) && cfg!(target_os = "linux") {
-        vec![Action::AcceptInvite { event_id: c.event_id, start_ms: c.start_utc }]
-    } else {
-        Vec::new()
+    let can_accept = offers_accept(c);
+    let actions = match (platform, can_accept) {
+        (InvitePlatform::Linux, true) => {
+            vec![Action::AcceptInvite { event_id: c.event_id, start_ms: c.start_utc }]
+        }
+        (InvitePlatform::Macos, true) => vec![
+            Action::RespondInvite {
+                event_id: c.event_id,
+                start_ms: c.start_utc,
+                response: InviteResponse::Accept,
+            },
+            Action::RespondInvite {
+                event_id: c.event_id,
+                start_ms: c.start_utc,
+                response: InviteResponse::Decline,
+            },
+            Action::RespondInvite {
+                event_id: c.event_id,
+                start_ms: c.start_utc,
+                response: InviteResponse::Maybe,
+            },
+            Action::OpenEvent {
+                event_id: c.event_id,
+                start_ms: c.start_utc,
+                end_ms: c.end_utc,
+            },
+        ],
+        (_, false) | (InvitePlatform::Other, _) => Vec::new(),
     };
     // A sticky card with no visible control needs its ways out spelled on
     // the card itself — "how do you dismiss it?" was the first question the
     // sticky toast earned in the field (2026-08-17). Omarchy's shell draws
     // no buttons and no close cross; the body line is the one surface this
-    // app owns there.
-    if !actions.is_empty() {
-        body.push_str("\nClick to accept · right-click to dismiss");
-    } else if cfg!(target_os = "linux") {
-        body.push_str("\nRight-click to dismiss");
+    // app owns there. macOS renders its own close button and Options menu,
+    // and its body click opens OmaCal rather than accepting.
+    if platform == InvitePlatform::Linux {
+        if can_accept {
+            body.push_str("\nClick to accept · right-click to dismiss");
+        } else {
+            body.push_str("\nRight-click to dismiss");
+        }
     }
 
     Notification {
@@ -497,45 +566,79 @@ pub(crate) async fn after_sync(app: &tauri::AppHandle) {
     }
 }
 
-/// The clicked notification, landing: accept the invitation for the whole
-/// series, then say how it went — as another notification, because the app
-/// may well not be on screen (that is what notifications are for).
+/// What [`respond_from_notification`] posts back after the RSVP write returns.
 ///
-/// The write is the popover's own path, `respond_to_event_impl`, demo gate
-/// and all. On success the UI is nudged the same two ways a popover answer
-/// nudges it (`sync-finished` reloads the grid; the widget feed refreshes),
-/// so an open window shows the ring change without waiting a sync interval.
-pub(crate) async fn accept_from_notification(app: tauri::AppHandle, event_id: i64, start_ms: i64) {
+/// Pure so the confirmation and sticky-failure shapes are directly testable
+/// for all three answers without a running Tauri handle.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn response_toast(
+    response: InviteResponse,
+    outcome: Result<Option<&str>, &str>,
+) -> Notification {
+    match outcome {
+        Ok(title) => Notification {
+            title: title
+                .filter(|t| !t.is_empty())
+                .unwrap_or(crate::notify::NO_TITLE)
+                .to_string(),
+            body: response.confirmed_body().into(),
+            actions: Vec::new(),
+            // A confirmation is read once; expiring is its job done.
+            sticky: false,
+        },
+        Err(e) => Notification {
+            title: response.failed_title().into(),
+            // `respond_to_event_impl` errors are already user-facing text.
+            body: format!("{e} Open OmaCal to answer."),
+            actions: Vec::new(),
+            // A failure asks the user to do something; it must not
+            // evaporate before it is read.
+            sticky: true,
+        },
+    }
+}
+
+/// The clicked notification action, landing: answer the invitation for the
+/// whole series (`scope = "all"`), then say how it went — as another
+/// notification, because the app may well not be on screen (that is what
+/// notifications are for).
+///
+/// The write is the tray and popover's own path, `respond_to_event_impl`
+/// (`sendUpdates = "all"`, demo gate and all). On success every surface is
+/// nudged (`sync-finished` reloads the grid and the in-app invitation tray;
+/// `refresh_menu_surfaces` updates the upcoming feed, the system tray/menu
+/// bar, and the Omarchy widget).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) async fn respond_from_notification(
+    app: tauri::AppHandle,
+    event_id: i64,
+    start_ms: i64,
+    response: InviteResponse,
+) {
     let outcome = {
         let state = app.state::<crate::AppState>();
-        crate::events::respond_to_event_impl(&state, event_id, "accepted", "all", start_ms).await
+        crate::events::respond_to_event_impl(&state, event_id, response.wire(), "all", start_ms)
+            .await
     };
 
     let Some(notifier) = app.try_state::<crate::NotifierHandle>() else { return };
     match outcome {
         Ok(detail) => {
-            let _ = notifier.0.post(&Notification {
-                title: detail.title.filter(|t| !t.is_empty()).unwrap_or_else(|| crate::notify::NO_TITLE.into()),
-                body: "Invitation accepted".into(),
-                actions: Vec::new(),
-                // A confirmation is read once; expiring is its job done.
-                sticky: false,
-            });
+            let _ = notifier
+                .0
+                .post(&response_toast(response, Ok(detail.title.as_deref())));
             let state = app.state::<crate::AppState>();
             let _ = app.emit("sync-finished", serde_json::json!({ "upserted": 1 }));
-            crate::upcoming::refresh_soon(state.pool.clone(), state.demo);
+            crate::settings::refresh_menu_surfaces(&app, &state).await;
         }
         Err(e) => {
-            tracing::warn!(event_id, error = %e, "accepting from a notification failed");
-            let _ = notifier.0.post(&Notification {
-                title: "Could not accept the invitation".into(),
-                // `respond_to_event_impl` errors are already user-facing text.
-                body: format!("{e} Open OmaCal to answer."),
-                actions: Vec::new(),
-                // A failure asks the user to do something; it must not
-                // evaporate before it is read.
-                sticky: true,
-            });
+            tracing::warn!(
+                event_id,
+                response = response.wire(),
+                error = %e,
+                "answering from a notification failed"
+            );
+            let _ = notifier.0.post(&response_toast(response, Err(&e)));
         }
     }
 }
@@ -840,17 +943,26 @@ mod tests {
         assert!(invite_notification(&caldav, SOFIA).sticky, "no click, still worth seeing");
     }
 
-    /// The click is offered — and instructed — only where it can act.
-    ///
-    /// Two rules, and only the first is the same on every platform: *who*
-    /// may answer (a Google event the user is a guest on and may write) is
-    /// `offers_accept`; *whether a click exists* is the transport's, and
-    /// only Linux's notification daemon carries one (`cfg!` in
-    /// `invite_notification_with_format`). This test asserted Linux's card
-    /// on every OS and failed on every Mac that ran it; CI is Linux-only, so
-    /// nothing said so.
+    fn invite_notification_on(
+        c: &InviteCandidate,
+        tz: &str,
+        platform: InvitePlatform,
+    ) -> Notification {
+        invite_notification_for_platform(
+            c,
+            tz,
+            crate::settings::TimeFormat::H24,
+            crate::settings::DateFormat::Locale,
+            platform,
+        )
+    }
+
+    /// Linux keeps its exact click-to-accept card: one `AcceptInvite` action
+    /// on `"default"`, `"Click to accept · right-click to dismiss"` on
+    /// answerable Google invitations, and `"Right-click to dismiss"` with no
+    /// actions on CalDAV / read-only / non-guest announcements.
     #[test]
-    fn the_accepting_click_exists_only_for_an_answerable_google_event() {
+    fn linux_invitation_keeps_its_single_click_accept_and_dismiss_hint() {
         let mut caldav = candidate();
         caldav.provider = "caldav".into();
         let mut reader = candidate();
@@ -863,24 +975,129 @@ mod tests {
         assert!(!offers_accept(&reader));
         assert!(!offers_accept(&not_a_guest));
         for c in [&caldav, &reader, &not_a_guest] {
-            let n = invite_notification(c, SOFIA);
+            let n = invite_notification_on(c, SOFIA, InvitePlatform::Linux);
             assert!(n.actions.is_empty());
-            assert!(!n.body.contains("Click to accept"), "must not instruct a click that does nothing");
+            assert!(
+                !n.body.contains("Click to accept"),
+                "must not instruct a click that does nothing"
+            );
+            assert!(n.body.ends_with("\nRight-click to dismiss"), "{}", n.body);
         }
 
-        let n = invite_notification(&candidate(), SOFIA);
-        if cfg!(target_os = "linux") {
-            assert_eq!(
-                n.actions,
-                vec![Action::AcceptInvite { event_id: 7, start_ms: NOW + HOUR }]
-            );
-            assert!(n.body.ends_with("Click to accept · right-click to dismiss"), "{}", n.body);
-            // Sticky with no click of its own still spells its way out.
-            let n = invite_notification(&caldav, SOFIA);
-            assert!(n.body.ends_with("Right-click to dismiss"), "{}", n.body);
-        } else {
-            assert!(n.actions.is_empty(), "macOS's transport has no click to offer");
+        let n = invite_notification_on(&candidate(), SOFIA, InvitePlatform::Linux);
+        assert_eq!(
+            n.actions,
+            vec![Action::AcceptInvite { event_id: 7, start_ms: NOW + HOUR }]
+        );
+        assert!(
+            n.body.ends_with("\nClick to accept · right-click to dismiss"),
+            "{}",
+            n.body
+        );
+    }
+
+    /// macOS offers Accept / Decline / Maybe under Options for answerable
+    /// Google invitations, opens OmaCal on a plain body click rather than
+    /// answering, drops the `"Click to accept"` body line, and leaves CalDAV /
+    /// read-only invitations without buttons.
+    #[test]
+    fn macos_invitation_offers_options_opens_on_body_click_and_drops_click_copy() {
+        let mut caldav = candidate();
+        caldav.provider = "caldav".into();
+        let mut reader = candidate();
+        reader.access_role = "reader".into();
+        let mut not_a_guest = candidate();
+        not_a_guest.attendees.clear();
+
+        for c in [&caldav, &reader, &not_a_guest] {
+            let n = invite_notification_on(c, SOFIA, InvitePlatform::Macos);
+            assert!(n.actions.is_empty());
+            assert_eq!(crate::notify::un_category(&n.actions), "");
             assert!(!n.body.to_lowercase().contains("click"), "{}", n.body);
+        }
+
+        let n = invite_notification_on(&candidate(), SOFIA, InvitePlatform::Macos);
+        assert_eq!(n.body, "Mon, Aug 10 · 13:00 · from ana@x.com");
+        assert!(!n.body.to_lowercase().contains("click"), "{}", n.body);
+        assert_eq!(
+            crate::notify::un_category(&n.actions),
+            crate::notify::UN_CATEGORY_INVITE
+        );
+
+        let payload = crate::notify::un_payload(5, &n.actions);
+        assert_eq!(
+            crate::notify::action_for_un(&payload, "accept"),
+            Some(Action::RespondInvite {
+                event_id: 7,
+                start_ms: NOW + HOUR,
+                response: InviteResponse::Accept,
+            })
+        );
+        assert_eq!(
+            crate::notify::action_for_un(&payload, "decline"),
+            Some(Action::RespondInvite {
+                event_id: 7,
+                start_ms: NOW + HOUR,
+                response: InviteResponse::Decline,
+            })
+        );
+        assert_eq!(
+            crate::notify::action_for_un(&payload, "maybe"),
+            Some(Action::RespondInvite {
+                event_id: 7,
+                start_ms: NOW + HOUR,
+                response: InviteResponse::Maybe,
+            })
+        );
+        assert_eq!(
+            crate::notify::action_for_un(&payload, crate::notify::UN_DEFAULT_ACTION),
+            Some(Action::OpenEvent {
+                event_id: 7,
+                start_ms: NOW + HOUR,
+                end_ms: NOW + 2 * HOUR,
+            }),
+            "a plain click on the macOS notification body opens OmaCal and never answers"
+        );
+
+        // `invite_notification_with_format` routes to the host platform's shape.
+        let host = invite_notification(&candidate(), SOFIA);
+        let expected_platform = if cfg!(target_os = "linux") {
+            InvitePlatform::Linux
+        } else if cfg!(target_os = "macos") {
+            InvitePlatform::Macos
+        } else {
+            InvitePlatform::Other
+        };
+        assert_eq!(host, invite_notification_on(&candidate(), SOFIA, expected_platform));
+    }
+
+    /// Every notification RSVP outcome surfaces the same way the Linux click
+    /// path surfaces it: a transient confirmation on success, and a sticky
+    /// error toast telling the user to open OmaCal when the write fails.
+    #[test]
+    fn response_toast_confirms_softly_and_sticks_on_failure_for_every_answer() {
+        for (resp, confirmed, failed_title) in [
+            (InviteResponse::Accept, "Invitation accepted", "Could not accept the invitation"),
+            (InviteResponse::Decline, "Invitation declined", "Could not decline the invitation"),
+            (InviteResponse::Maybe, "Marked as maybe", "Could not answer the invitation"),
+        ] {
+            let ok = response_toast(resp, Ok(Some("NVP sync meeting")));
+            assert_eq!(ok.title, "NVP sync meeting");
+            assert_eq!(ok.body, confirmed);
+            assert!(!ok.sticky);
+            assert!(ok.actions.is_empty());
+
+            let untitled = response_toast(resp, Ok(Some("")));
+            assert_eq!(untitled.title, "(no title)");
+
+            let err = response_toast(resp, Err("Could not reach Google Calendar right now."));
+            assert_eq!(err.title, failed_title);
+            assert_eq!(
+                err.body,
+                "Could not reach Google Calendar right now. Open OmaCal to answer."
+            );
+            assert!(err.sticky);
+            assert!(err.actions.is_empty());
         }
     }
 }

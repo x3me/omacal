@@ -5,9 +5,10 @@
 //! (spec §2.4) was to ship best-effort banners through
 //! `tauri-plugin-notification` and be honest about it. The signed, notarized
 //! `.dmg` dissolved the premise, so macOS now gets what Omarchy has had all
-//! along: Join and Snooze as real buttons, and a click that lands the app on
-//! the occurrence — through the same [`Action`] dispatch, resolved by the
-//! same tested table (`action_for_un` normalises Apple's identifiers into
+//! along: Join and Snooze on reminders, Accept / Decline / Maybe under Options
+//! on answerable invitations, and a body click that lands the app on the
+//! occurrence — through the same [`Action`] dispatch, resolved by the same
+//! tested table (`action_for_un` normalises Apple's identifiers into
 //! `action_for_key`'s keys).
 //!
 //! Two platform shapes worth naming, because they drove the design:
@@ -24,13 +25,16 @@
 //! delegate. That also buys replacement-for-free: a re-fired reminder for the
 //! same occurrence replaces its stale predecessor instead of stacking.
 //!
-//! What this deliberately does not do: sticky. The invitation toast's
-//! stay-until-answered urgency is a D-Bus concept; macOS decides banner
-//! versus persistent alert per app in System Settings, and fighting that
-//! would need the time-sensitive entitlement for a behaviour the user can
-//! set themselves. The invite still arrives, still accepts on click, and
-//! still has the in-app tray behind it — the inbox was always the backstop
-//! for a missed toast.
+//! What this deliberately does not do per post: `Notification::sticky`. D-Bus
+//! urgency and `Timeout::Never` have no per-notification counterpart in
+//! `UNUserNotificationCenter` (short of the restricted time-sensitive
+//! entitlement), because macOS decides temporary banner versus persistent
+//! alert once per app. Instead, `src-tauri/Info.plist` declares
+//! `NSUserNotificationAlertStyle = alert` so new installs default to persistent
+//! Alerts for OmaCal, and Settings → Notifications points existing installs —
+//! whose preference macOS has already recorded — at `System Settings >
+//! Notifications` to choose Alerts. The in-app invitation tray remains the
+//! backstop for anything dismissed or missed.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -48,8 +52,8 @@ use objc2_user_notifications::{
 };
 
 use crate::notify::{
-    action_for_un, un_category, un_payload, Action, Notification, Notifier, NotifyError,
-    UN_CATEGORY_JOIN, UN_CATEGORY_REMINDER,
+    action_for_un, un_category, un_payload, Action, InviteResponse, Notification, Notifier,
+    NotifyError, UN_CATEGORY_INVITE, UN_CATEGORY_JOIN, UN_CATEGORY_REMINDER,
 };
 
 /// What the delegate needs at click time: the dispatcher, the same `Arc` the
@@ -191,7 +195,28 @@ impl UnNotifier {
             &no_intents,
             UNNotificationCategoryOptions::empty(),
         );
-        center.setNotificationCategories(&NSSet::from_retained_slice(&[with_join, plain]));
+        // Three actions without `Foreground` fold into Notification Center's
+        // "Options" dropdown (Accept / Decline / Maybe) and answer in the
+        // background; clicking the notification body itself sends
+        // `UNNotificationDefaultActionIdentifier`, which opens OmaCal on the
+        // invitation instead of answering it.
+        let invite_actions: Vec<Retained<UNNotificationAction>> = InviteResponse::ALL
+            .into_iter()
+            .map(|r| {
+                UNNotificationAction::actionWithIdentifier_title_options(
+                    &NSString::from_str(r.key()),
+                    &NSString::from_str(r.title()),
+                    UNNotificationActionOptions::empty(),
+                )
+            })
+            .collect();
+        let invite = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+            &NSString::from_str(UN_CATEGORY_INVITE),
+            &NSArray::from_retained_slice(&invite_actions),
+            &no_intents,
+            UNNotificationCategoryOptions::empty(),
+        );
+        center.setNotificationCategories(&NSSet::from_retained_slice(&[with_join, plain, invite]));
 
         // The delegate — the centre holds it *weak*, so the forget below is
         // its retention: one app-lifetime object, leaked on purpose, exactly

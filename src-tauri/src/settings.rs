@@ -1572,6 +1572,12 @@ pub fn open_date_format_guide() -> Result<(), String> {
         .map_err(|e| crate::errors::user_facing(&e.into()))
 }
 
+#[tauri::command]
+pub fn open_notification_settings() -> Result<(), String> {
+    crate::browser::open_macos_notification_settings()
+        .map_err(|e| crate::errors::user_facing(&e.into()))
+}
+
 /// The two addresses the About pane offers, resolved here rather than in the
 /// webview.
 ///

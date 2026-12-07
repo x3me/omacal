@@ -2106,6 +2106,29 @@ test.describe('Header', () => {
     await expect(modal.getByLabel('Keep reminders on screen until dismissed')).toHaveCount(0);
   });
 
+  test('Notifications points macOS installs at System Settings Alerts and stays hidden off macOS', async ({ page }) => {
+    await page.goto(show('Header', 'connected'));
+    const linuxModal = await openSettings(page, 'Notifications');
+    await expect(linuxModal.getByLabel('Keep reminders on screen until dismissed')).toBeVisible();
+    await expect(linuxModal.getByTestId('macos-notifications-hint')).toHaveCount(0);
+    await expect(linuxModal).not.toContainText('System Settings > Notifications');
+
+    await page.evaluate(() => sessionStorage.setItem('omacal-stub-settings', JSON.stringify({ desktop: 'macos' })));
+    await page.goto(show('Header', 'connected'));
+    const macModal = await openSettings(page, 'Notifications');
+    const hint = macModal.getByTestId('macos-notifications-hint');
+    await expect(hint).toBeVisible();
+    await expect(hint).toContainText(
+      'To keep notifications on screen until you act, choose Alerts for OmaCal in System Settings > Notifications.',
+    );
+
+    await hint.getByRole('button', { name: 'Open', exact: true }).click();
+    const calls = await page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: { cmd: string }) => c.cmd === 'open_notification_settings').length,
+    );
+    expect(calls).toBe(1);
+  });
+
   test('Notifications says when the fallback speaks, and when it never does', async ({ page }) => {
     // The tab used to promise "no policy of omacal's own"; the fallback is
     // exactly such a policy, adopted deliberately (fallback spec §1), so the

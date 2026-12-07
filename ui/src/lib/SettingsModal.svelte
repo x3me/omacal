@@ -1066,6 +1066,12 @@
     aboutNote = null;
     void invoke('open_project_link', { link }).catch(e => { aboutNote = String(e); });
   };
+  const openNotificationSettings = () => {
+    note = null;
+    void invoke('open_notification_settings').catch((e) => {
+      note = { text: String(e), kind: 'error' };
+    });
+  };
 
   let panelEl: HTMLDivElement | undefined = $state();
   let preferredHeight = $state<number | null>(null);
@@ -2323,7 +2329,9 @@
       </p>
       <!-- #150. Not on macOS: Notification Center takes no "stay" request
            from an app; whether a toast lingers is the user's alert style for
-           OmaCal in System Settings, so a checkbox here would move nothing. -->
+           OmaCal in System Settings, so a checkbox here would move nothing.
+           New installs default to Alerts via Info.plist; existing installs get
+           pointed straight at the pane that controls it. -->
       {#if settings?.desktop !== 'macos'}
         <label class="check">
           <input
@@ -2339,6 +2347,14 @@
           rather than fading after a few seconds. Do not disturb still holds
           them back.
         </p>
+      {:else}
+        <div class="alert-style-hint" data-testid="macos-notifications-hint">
+          <p class="hint">
+            To keep notifications on screen until you act, choose Alerts for
+            OmaCal in System Settings &gt; Notifications.
+          </p>
+          <button type="button" onclick={openNotificationSettings}>Open</button>
+        </div>
       {/if}
       <!-- What fires is still each event's own Google reminders — with one
            addition this tab owns (fallback spec §1): when a timed event
@@ -2524,7 +2540,13 @@
   .row.wide { align-self: stretch; }
   .pane-content > .hint + .row, .pane-content > .hint + .check { margin-top: 8px; }
   .pane-content > .section-start, .pane-content > .hint + .section-start { margin-top: 24px; }
-  .pane-content > .row, .pane-content > .check, .pane-content > .hint, .appearance-section { flex-shrink: 0; }
+  .pane-content > .row, .pane-content > .check, .pane-content > .hint, .pane-content > .alert-style-hint, .appearance-section { flex-shrink: 0; }
+  .alert-style-hint { align-self: stretch; display: flex; align-items: center;
+                      justify-content: space-between; gap: 12px; }
+  .alert-style-hint .hint { flex: 1; }
+  .alert-style-hint button { flex: none; }
+  .alert-style-hint button:hover { color: var(--text); }
+  .alert-style-hint button:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
   .lab { font-size: 10.5px; color: var(--muted); letter-spacing: .05em; }
   .inline { display: flex; align-items: center; gap: 6px; }
   .unit { font-size: 12px; color: var(--muted); }

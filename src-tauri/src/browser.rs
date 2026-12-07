@@ -293,9 +293,56 @@ fn open_external_with(url: &str, open: &dyn Fn(&str) -> std::io::Result<()>) -> 
     open(url)
 }
 
+/// macOS System Settings' Notifications pane (`NotificationsSettings.appex`
+/// declares `CFBundleIdentifier = com.apple.Notifications-Settings.extension`
+/// with `allowsXAppleSystemPreferencesURLScheme = true`).
+pub(crate) const MACOS_NOTIFICATION_SETTINGS_URI: &str =
+    "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+
+/// Opens macOS's System Settings → Notifications pane.
+///
+/// Kept separate from [`open_external`] so the web-only guard on untrusted
+/// event URLs never admits `x-apple.systempreferences:`.
+pub(crate) fn open_macos_notification_settings() -> std::io::Result<()> {
+    open_macos_notification_settings_with(cfg!(target_os = "macos"), &open_one)
+}
+
+fn open_macos_notification_settings_with(
+    macos: bool,
+    open: &dyn Fn(&str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if !macos {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "macOS notification settings are only available on macOS",
+        ));
+    }
+    open(MACOS_NOTIFICATION_SETTINGS_URI)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_settings_uri_opens_only_on_macos() {
+        let opened = std::cell::RefCell::new(Vec::<String>::new());
+        let record = |u: &str| {
+            opened.borrow_mut().push(u.to_string());
+            Ok(())
+        };
+
+        assert!(open_macos_notification_settings_with(false, &record).is_err());
+        assert!(opened.borrow().is_empty());
+
+        open_macos_notification_settings_with(true, &record).unwrap();
+        assert_eq!(
+            opened.borrow().as_slice(),
+            [MACOS_NOTIFICATION_SETTINGS_URI]
+        );
+        // And `open_external` itself still refuses that scheme if handed it as a link.
+        assert!(open_external_with(MACOS_NOTIFICATION_SETTINGS_URI, &record).is_err());
+    }
 
     /// A browser started from here does not inherit the display zone OmaCal
     /// exported for itself (Settings → display time zone sets `TZ` and

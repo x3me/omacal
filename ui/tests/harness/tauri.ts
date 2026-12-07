@@ -1317,6 +1317,7 @@ export function installTauriStub(scenario: string): Harness {
         return { ...settings };
       }
       case 'open_date_format_guide': return null;
+      case 'open_notification_settings': return null;
       // The backend resolves the address; the stub only records which was asked for.
       case 'open_project_link': return null;
       // `settings::set_setting`, played: one case, keyed as the backend's

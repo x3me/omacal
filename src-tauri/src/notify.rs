@@ -46,6 +46,69 @@ pub(crate) struct Notification {
 /// request identifier at post ([`un_payload`]) and deserialize out of it at
 /// click ([`action_for_un`]), so the payload format is this enum's own derive
 /// — one representation, no hand-rolled second one to drift.
+/// The three answers an invitation notification can send on macOS (and that
+/// [`Action::AcceptInvite`] shares its confirmation/failure path with).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum InviteResponse {
+    Accept,
+    Decline,
+    Maybe,
+}
+
+impl InviteResponse {
+    /// Declaration order for macOS's `UNNotificationCategory`: 3+ actions fold
+    /// into Notification Center's "Options" menu in this order.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const ALL: [Self; 3] = [Self::Accept, Self::Decline, Self::Maybe];
+
+    /// The action identifier registered with Notification Center and matched
+    /// in [`action_for_key`]. Never `"default"`, so a plain body click cannot
+    /// answer an invitation on macOS.
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::Maybe => "maybe",
+        }
+    }
+
+    /// The button label shown in Notification Center's Options dropdown.
+    pub(crate) const fn title(self) -> &'static str {
+        match self {
+            Self::Accept => "Accept",
+            Self::Decline => "Decline",
+            Self::Maybe => "Maybe",
+        }
+    }
+
+    /// Google Calendar's `responseStatus` spelling (`respond_to_event_impl`).
+    pub(crate) const fn wire(self) -> &'static str {
+        match self {
+            Self::Accept => "accepted",
+            Self::Decline => "declined",
+            Self::Maybe => "tentative",
+        }
+    }
+
+    /// The short confirmation body posted once the RSVP lands.
+    pub(crate) const fn confirmed_body(self) -> &'static str {
+        match self {
+            Self::Accept => "Invitation accepted",
+            Self::Decline => "Invitation declined",
+            Self::Maybe => "Marked as maybe",
+        }
+    }
+
+    /// The sticky failure title posted when the RSVP cannot be saved.
+    pub(crate) const fn failed_title(self) -> &'static str {
+        match self {
+            Self::Accept => "Could not accept the invitation",
+            Self::Decline => "Could not decline the invitation",
+            Self::Maybe => "Could not answer the invitation",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Action {
     /// Open the occurrence's conferencing link. Carries the URI, so nothing
@@ -75,6 +138,12 @@ pub(crate) enum Action {
     /// re-read; scope `all` never resolves an instance, so any occurrence
     /// anchor satisfies `respond_to_event_impl`.
     AcceptInvite { event_id: i64, start_ms: i64 },
+    /// Answer the invitation with Accept, Decline or Maybe (`scope = "all"`).
+    ///
+    /// Used on macOS, where Notification Center renders three category actions
+    /// under "Options" while a plain body click (`UN_DEFAULT_ACTION` →
+    /// `"default"`) maps to [`Action::OpenEvent`] instead of answering.
+    RespondInvite { event_id: i64, start_ms: i64, response: InviteResponse },
     /// Show the app on this occurrence — a reminder's `default`, the click
     /// itself. Until this existed, left-clicking a plain reminder on
     /// Omarchy did nothing at all: the shell invokes only `default`, and
@@ -119,6 +188,9 @@ pub(crate) fn action_for_key(actions: &[Action], key: &str) -> Option<Action> {
                 (Action::Join(_), "join")
                     | (Action::Snooze5m { .. }, "snooze")
                     | (Action::AcceptInvite { .. }, "default")
+                    | (Action::RespondInvite { response: InviteResponse::Accept, .. }, "accept")
+                    | (Action::RespondInvite { response: InviteResponse::Decline, .. }, "decline")
+                    | (Action::RespondInvite { response: InviteResponse::Maybe, .. }, "maybe")
                     | (Action::OpenEvent { .. }, "default")
                     | (Action::OpenTask { .. }, "default")
             )
@@ -282,19 +354,23 @@ pub(crate) fn notification_for(d: &Due, tz: &str) -> Notification {
 /// — there is no per-notification button list the way the D-Bus builder takes
 /// one. So the button layouts this app can produce are enumerated here as
 /// categories, and [`un_category`] picks one per notification.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) const UN_CATEGORY_JOIN: &str = "omacal.reminder.join";
 /// A reminder with no conferencing link: Snooze alone.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) const UN_CATEGORY_REMINDER: &str = "omacal.reminder";
+/// An answerable invitation on macOS: Accept / Decline / Maybe under Options.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const UN_CATEGORY_INVITE: &str = "omacal.invite";
 
 /// Which registered category a notification's actions call for — `""` for
-/// none (the invitation toast and the plain announcements: their click is
-/// their whole interface, and a considered Maybe/No stays in the popover,
-/// exactly the Linux shape).
+/// none (plain announcements, unanswerable invitations, or Linux's
+/// click-only `AcceptInvite` shape).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn un_category(actions: &[Action]) -> &'static str {
-    if actions.iter().any(|a| matches!(a, Action::Join(_))) {
+    if actions.iter().any(|a| matches!(a, Action::RespondInvite { .. })) {
+        UN_CATEGORY_INVITE
+    } else if actions.iter().any(|a| matches!(a, Action::Join(_))) {
         UN_CATEGORY_JOIN
     } else if actions.iter().any(|a| matches!(a, Action::Snooze5m { .. })) {
         UN_CATEGORY_REMINDER
@@ -437,6 +513,9 @@ impl Notifier for DbusNotifier {
                 Action::Join(_) => builder.action("join", "Join"),
                 Action::Snooze5m { .. } => builder.action("snooze", "Snooze 5m"),
                 Action::AcceptInvite { .. } => builder.action("default", "Accept"),
+                Action::RespondInvite { response, .. } => {
+                    builder.action(response.key(), response.title())
+                }
                 Action::OpenEvent { .. } => builder.action("default", "Open"),
                 Action::OpenTask { .. } => builder.action("default", "Open"),
             };
@@ -759,12 +838,118 @@ mod tests {
             notification_for(&due(Some("Standup"), None, Some("https://meet/x")), SOFIA).actions;
         let without =
             notification_for(&due(Some("Coffee"), None, None), SOFIA).actions;
+        let macos_invite = [
+            Action::RespondInvite {
+                event_id: 7,
+                start_ms: T0900Z,
+                response: InviteResponse::Accept,
+            },
+            Action::RespondInvite {
+                event_id: 7,
+                start_ms: T0900Z,
+                response: InviteResponse::Decline,
+            },
+            Action::RespondInvite {
+                event_id: 7,
+                start_ms: T0900Z,
+                response: InviteResponse::Maybe,
+            },
+            Action::OpenEvent {
+                event_id: 7,
+                start_ms: T0900Z,
+                end_ms: T0900Z + HOUR,
+            },
+        ];
         assert_eq!(un_category(&with_join), UN_CATEGORY_JOIN);
         assert_eq!(un_category(&without), UN_CATEGORY_REMINDER);
+        assert_eq!(un_category(&macos_invite), UN_CATEGORY_INVITE);
+        assert_eq!(un_category(&[]), "");
         assert_eq!(
             un_category(&[Action::AcceptInvite { event_id: 7, start_ms: T0900Z }]),
             "",
-            "the invitation toast keeps its click as its whole interface"
+            "Linux's click-only invitation action carries no macOS category"
+        );
+    }
+
+    /// macOS invitation round trip: the Options dropdown's `accept`, `decline`
+    /// and `maybe` identifiers each resolve to their own Google RSVP status,
+    /// while a plain click on the notification body (`UN_DEFAULT_ACTION`) opens
+    /// OmaCal on the event and never answers the invitation.
+    #[test]
+    fn macos_invite_actions_resolve_each_answer_and_body_click_never_answers() {
+        assert_eq!(
+            InviteResponse::ALL.map(|r| (r.key(), r.title(), r.wire())),
+            [
+                ("accept", "Accept", "accepted"),
+                ("decline", "Decline", "declined"),
+                ("maybe", "Maybe", "tentative"),
+            ]
+        );
+
+        let rsvp_only = [
+            Action::RespondInvite {
+                event_id: 7,
+                start_ms: T0900Z,
+                response: InviteResponse::Accept,
+            },
+            Action::RespondInvite {
+                event_id: 7,
+                start_ms: T0900Z,
+                response: InviteResponse::Decline,
+            },
+            Action::RespondInvite {
+                event_id: 7,
+                start_ms: T0900Z,
+                response: InviteResponse::Maybe,
+            },
+        ];
+        let mut full = rsvp_only.to_vec();
+        let open = Action::OpenEvent {
+            event_id: 7,
+            start_ms: T0900Z,
+            end_ms: T0900Z + HOUR,
+        };
+        full.push(open.clone());
+
+        let payload = un_payload(11, &full);
+        for expected in &rsvp_only {
+            let Action::RespondInvite { response, .. } = expected else {
+                unreachable!();
+            };
+            assert_eq!(
+                action_for_un(&payload, response.key()),
+                Some(expected.clone()),
+                "Options button '{}' must resolve to {:?}",
+                response.key(),
+                response
+            );
+        }
+        assert_eq!(
+            action_for_un(&payload, UN_DEFAULT_ACTION),
+            Some(open),
+            "plain body click on macOS opens OmaCal instead of answering"
+        );
+        assert_eq!(action_for_un(&payload, UN_DISMISS_ACTION), None);
+
+        // Defence in depth: even without an OpenEvent fallback in the list,
+        // `UN_DEFAULT_ACTION` ("default") never matches any RespondInvite.
+        let rsvp_payload = un_payload(12, &rsvp_only);
+        assert_eq!(action_for_un(&rsvp_payload, UN_DEFAULT_ACTION), None);
+    }
+
+    /// Tauri 2 merges `src-tauri/Info.plist` into the macOS `.app` bundle, and
+    /// `NSUserNotificationAlertStyle = alert` is how a fresh install defaults
+    /// to persistent notifications rather than auto-fading banners.
+    #[test]
+    fn macos_info_plist_defaults_notifications_to_alerts() {
+        let plist = include_str!("../Info.plist");
+        let after_key = plist
+            .split_once("<key>NSUserNotificationAlertStyle</key>")
+            .map(|(_, rest)| rest.trim_start())
+            .expect("NSUserNotificationAlertStyle key missing from src-tauri/Info.plist");
+        assert!(
+            after_key.starts_with("<string>alert</string>"),
+            "expected <string>alert</string> immediately after NSUserNotificationAlertStyle, got: {after_key}"
         );
     }
 }
