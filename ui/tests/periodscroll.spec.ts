@@ -53,6 +53,52 @@ test.describe('the wheel page accumulator', () => {
     expect(fresh.page).toBe(1);
   });
 
+  test('consecutive trackpad strokes each page, even at a quick cadence', () => {
+    let a = newAccumulator();
+    const pages: number[] = [];
+    for (const [start, sign] of [[0, 1], [144, 1], [288, -1], [432, -1]]) {
+      for (const [i, travel] of [5, 12, 20, 17, 7, 3].entries()) {
+        const r = wheelPage(a, sign * travel, start + i * 12);
+        a = r.acc;
+        if (r.page) pages.push(r.page);
+      }
+    }
+    expect(pages).toEqual([1, 1, -1, -1]);
+  });
+
+  test('a firm reversal can page back immediately during momentum', () => {
+    let a = wheelPage(newAccumulator(), 80, 0).acc;
+    const pages: number[] = [];
+    for (const [i, dy] of [22, 14, 8, -4, -18, -32].entries()) {
+      const r = wheelPage(a, dy, 12 + i * 12);
+      a = r.acc;
+      if (r.page) pages.push(r.page);
+    }
+    expect(pages).toEqual([-1]);
+  });
+
+  test('a reversal spread over several frames still reaches the threshold', () => {
+    let a = wheelPage(newAccumulator(), 80, 0).acc;
+    const pages = [];
+    for (let t = 12; t <= 84; t += 12) {
+      const r = wheelPage(a, -8, t);
+      a = r.acc;
+      if (r.page) pages.push(r.page);
+    }
+    expect(pages).toEqual([-1]);
+  });
+
+  test('a fresh push can interrupt fading momentum in the same direction', () => {
+    let a = wheelPage(newAccumulator(), 60, 0).acc;
+    const pages = [];
+    for (const [i, dy] of [30, 15, 7, 3, 12, 25, 30].entries()) {
+      const r = wheelPage(a, dy, 12 + i * 12);
+      a = r.acc;
+      if (r.page) pages.push(r.page);
+    }
+    expect(pages).toEqual([1]);
+  });
+
   test('a long momentum tail pages exactly once', () => {
     // The review's pin (2026-10-08): a touchpad emits for a second or more
     // after the hand leaves, and a fixed lock lapses mid-tail and pages again.
