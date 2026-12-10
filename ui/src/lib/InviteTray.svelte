@@ -11,10 +11,10 @@
   import {
     dismissAllChangeNotices, dismissAllDeclineNotices,
     dismissChangeNotice, dismissDeclineNotice, dismissInvite,
-    type ChangeNotice, type DeclineNotice, type PendingInvite,
+    type ChangeNotice, type DeclineNotice, type PendingInvite, type TrayJump,
   } from './invites';
 
-  let { invites, declines = [], changes = [], onanswered, ondismissed = () => {} }: {
+  let { invites, declines = [], changes = [], onanswered, ondismissed = () => {}, onjump }: {
     /** `App`'s list, with queued/saved answers hidden until the refetch
      *  confirms them. Failed answers return without changing this prop. */
     invites: PendingInvite[];
@@ -29,6 +29,10 @@
     onanswered: () => void;
     /** A notice was dismissed locally. App only refetches lists and the grid. */
     ondismissed?: () => void;
+    /** A row's title and date were clicked: take the calendar to that day
+     *  (and open the event, when there is one) so the user can see what
+     *  else is on it before answering. Absent, rows are plain text. */
+    onjump?: (to: TrayJump) => void;
   } = $props();
 
   let open = $state(false);
@@ -225,6 +229,29 @@
     }
   }
 
+  /** The tray closes as it jumps — it is a scrim over the very grid the
+   *  user asked to look at. Nothing is answered or dismissed: looking is not
+   *  dealing with it, so the row is still here when they come back. */
+  function jump(to: TrayJump) {
+    open = false;
+    onjump?.(to);
+  }
+  const inviteJump = (inv: PendingInvite): TrayJump => ({
+    eventId: inv.id, startMs: inv.start_ms, endMs: inv.end_ms,
+    allDayDate: inv.is_all_day ? inv.start_date : null,
+  });
+  const declineJump = (d: DeclineNotice): TrayJump => ({
+    eventId: null, startMs: d.start_ms, endMs: d.end_ms,
+    allDayDate: d.is_all_day ? d.start_date : null,
+  });
+  /** A move lands on its *new* slot — the one the user is being asked
+   *  about — and a cancellation on the slot it vacated, the only one it has. */
+  const changeJump = (c: ChangeNotice): TrayJump => c.kind === 'moved' && c.new_start_ms !== null
+    ? { eventId: c.event_id, startMs: c.new_start_ms, endMs: c.new_end_ms ?? c.new_start_ms,
+        allDayDate: c.is_all_day ? c.new_start_date : null }
+    : { eventId: null, startMs: c.old_start_ms, endMs: c.old_end_ms ?? c.old_start_ms,
+        allDayDate: c.is_all_day ? c.old_start_date : null };
+
   escapeCloses(() => open, () => (open = false));
 </script>
 
@@ -278,11 +305,15 @@
           <div class="row" data-testid="invite-row">
             <span class="tick" style:background={calendarInk(inv.color)}></span>
             <div class="text">
-              <span class="title">{inv.title ?? '(no title)'}</span>
-              <span class="meta">{when(inv)}</span>
-              {#if inv.organizer_email}
-                <span class="meta">from {inv.organizer_email}</span>
-              {/if}
+              <button class="open" type="button" disabled={!onjump}
+                      title="Show on the calendar" aria-label="Show {inv.title ?? '(no title)'} on the calendar"
+                      onclick={() => jump(inviteJump(inv))}>
+                <span class="title">{inv.title ?? '(no title)'}</span>
+                <span class="meta">{when(inv)}</span>
+                {#if inv.organizer_email}
+                  <span class="meta">from {inv.organizer_email}</span>
+                {/if}
+              </button>
               {#if errorFor(inv.id)}
                 <span class="rowerr" role="alert">{errorFor(inv.id)} <button aria-label="Dismiss response error" onclick={() => dismissError(inv.id)}>×</button></span>
               {/if}
@@ -325,9 +356,13 @@
           <div class="row" data-testid="decline-row">
             <span class="tick" style:background={calendarInk(d.color)}></span>
             <div class="text">
-              <span class="title">{d.display_name ?? d.email} declined</span>
-              <span class="meta">{d.title ?? '(no title)'}</span>
-              <span class="meta">{when(d)}</span>
+              <button class="open" type="button" disabled={!onjump}
+                      title="Show on the calendar" aria-label="Show {d.title ?? '(no title)'} on the calendar"
+                      onclick={() => jump(declineJump(d))}>
+                <span class="title">{d.display_name ?? d.email} declined</span>
+                <span class="meta">{d.title ?? '(no title)'}</span>
+                <span class="meta">{when(d)}</span>
+              </button>
             </div>
             <button
               class="ack"
@@ -350,14 +385,18 @@
           <div class="row" data-testid="moved-row">
             <span class="tick" style:background={calendarInk(c.color)}></span>
             <div class="text">
-              <span class="title">{c.title ?? '(no title)'}</span>
-              <span class="meta">
-                {slot(c.old_start_date, c.old_start_ms, c.is_all_day)}
-                &nbsp;→&nbsp;
-                {#if c.new_start_ms !== null}
-                  {slot(c.new_start_date, c.new_start_ms, c.is_all_day)}{#if !c.is_all_day && c.new_end_ms !== null}&nbsp;– {hhmm(c.new_end_ms)}{/if}
-                {/if}
-              </span>
+              <button class="open" type="button" disabled={!onjump}
+                      title="Show on the calendar" aria-label="Show {c.title ?? '(no title)'} on the calendar"
+                      onclick={() => jump(changeJump(c))}>
+                <span class="title">{c.title ?? '(no title)'}</span>
+                <span class="meta">
+                  {slot(c.old_start_date, c.old_start_ms, c.is_all_day)}
+                  &nbsp;→&nbsp;
+                  {#if c.new_start_ms !== null}
+                    {slot(c.new_start_date, c.new_start_ms, c.is_all_day)}{#if !c.is_all_day && c.new_end_ms !== null}&nbsp;– {hhmm(c.new_end_ms)}{/if}
+                  {/if}
+                </span>
+              </button>
               {#if c.event_id !== null && errorFor(c.event_id, changeStart(c))}
                 <span class="rowerr" role="alert">{errorFor(c.event_id, changeStart(c))} <button aria-label="Dismiss response error" onclick={() => dismissError(c.event_id!, changeStart(c))}>×</button></span>
               {/if}
@@ -395,8 +434,12 @@
           <div class="row" data-testid="cancelled-row">
             <span class="tick" style:background={calendarInk(c.color)}></span>
             <div class="text">
-              <span class="title">{c.title ?? '(no title)'}</span>
-              <span class="meta">was {slot(c.old_start_date, c.old_start_ms, c.is_all_day)}</span>
+              <button class="open" type="button" disabled={!onjump}
+                      title="Show on the calendar" aria-label="Show {c.title ?? '(no title)'} on the calendar"
+                      onclick={() => jump(changeJump(c))}>
+                <span class="title">{c.title ?? '(no title)'}</span>
+                <span class="meta">was {slot(c.old_start_date, c.old_start_ms, c.is_all_day)}</span>
+              </button>
             </div>
             <button
               class="ack"
@@ -438,6 +481,13 @@
   .row:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
   .tick { width: 3px; align-self: stretch; border-radius: 1.5px; flex: none; }
   .text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+  /* The row's words as one target: unstyled, so the row reads exactly as it
+     did, with only the pointer and the row's own hover saying "clickable".
+     Disabled (no host to jump in) it is plain text again. */
+  .open { all: unset; display: flex; flex-direction: column; gap: 1px;
+          min-width: 0; cursor: pointer; border-radius: 4px; }
+  .open:disabled { cursor: default; }
+  .open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .title { font-size: 12.5px; font-weight: 600; overflow: hidden;
            text-overflow: ellipsis; white-space: nowrap; }
   .meta { font-size: 11px; color: var(--muted); overflow: hidden;
