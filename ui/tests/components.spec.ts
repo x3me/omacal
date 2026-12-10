@@ -7285,10 +7285,11 @@ test.describe('Header invitation tray: a row jumps to its date', () => {
     ]);
   });
 
-  test('the RSVP buttons answer without jumping', async ({ page }) => {
+  test('Yes and × answer or dismiss without jumping', async ({ page }) => {
     await page.goto(show('Header', 'with-invites'));
     await page.getByRole('button', { name: '2 pending invitations' }).click();
     await page.getByTestId('invite-row').nth(0).getByRole('button', { name: 'Yes', exact: true }).click();
+    await page.getByRole('button', { name: 'Dismiss invitation to Team offsite' }).click();
     expect(await jumps(page)).toEqual([]);
   });
 

@@ -31,8 +31,8 @@
     ondismissed?: () => void;
     /** A row's title and date were clicked: take the calendar to that day
      *  (and open the event, when there is one) so the user can see what
-     *  else is on it before answering. Absent, rows are plain text. */
-    onjump?: (to: TrayJump) => void;
+     *  else is on it before answering. */
+    onjump: (to: TrayJump) => void;
   } = $props();
 
   let open = $state(false);
@@ -234,7 +234,7 @@
    *  dealing with it, so the row is still here when they come back. */
   function jump(to: TrayJump) {
     open = false;
-    onjump?.(to);
+    onjump(to);
   }
   const inviteJump = (inv: PendingInvite): TrayJump => ({
     eventId: inv.id, startMs: inv.start_ms, endMs: inv.end_ms,
@@ -305,7 +305,7 @@
           <div class="row" data-testid="invite-row">
             <span class="tick" style:background={calendarInk(inv.color)}></span>
             <div class="text">
-              <button class="open" type="button" disabled={!onjump}
+              <button class="open" type="button"
                       title="Show on the calendar" aria-label="Show {inv.title ?? '(no title)'} on the calendar"
                       onclick={() => jump(inviteJump(inv))}>
                 <span class="title">{inv.title ?? '(no title)'}</span>
@@ -356,7 +356,7 @@
           <div class="row" data-testid="decline-row">
             <span class="tick" style:background={calendarInk(d.color)}></span>
             <div class="text">
-              <button class="open" type="button" disabled={!onjump}
+              <button class="open" type="button"
                       title="Show on the calendar" aria-label="Show {d.title ?? '(no title)'} on the calendar"
                       onclick={() => jump(declineJump(d))}>
                 <span class="title">{d.display_name ?? d.email} declined</span>
@@ -385,7 +385,7 @@
           <div class="row" data-testid="moved-row">
             <span class="tick" style:background={calendarInk(c.color)}></span>
             <div class="text">
-              <button class="open" type="button" disabled={!onjump}
+              <button class="open" type="button"
                       title="Show on the calendar" aria-label="Show {c.title ?? '(no title)'} on the calendar"
                       onclick={() => jump(changeJump(c))}>
                 <span class="title">{c.title ?? '(no title)'}</span>
@@ -434,7 +434,7 @@
           <div class="row" data-testid="cancelled-row">
             <span class="tick" style:background={calendarInk(c.color)}></span>
             <div class="text">
-              <button class="open" type="button" disabled={!onjump}
+              <button class="open" type="button"
                       title="Show on the calendar" aria-label="Show {c.title ?? '(no title)'} on the calendar"
                       onclick={() => jump(changeJump(c))}>
                 <span class="title">{c.title ?? '(no title)'}</span>
@@ -482,11 +482,9 @@
   .tick { width: 3px; align-self: stretch; border-radius: 1.5px; flex: none; }
   .text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
   /* The row's words as one target: unstyled, so the row reads exactly as it
-     did, with only the pointer and the row's own hover saying "clickable".
-     Disabled (no host to jump in) it is plain text again. */
+     did, with only the pointer and the row's own hover saying "clickable". */
   .open { all: unset; display: flex; flex-direction: column; gap: 1px;
           min-width: 0; cursor: pointer; border-radius: 4px; }
-  .open:disabled { cursor: default; }
   .open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .title { font-size: 12.5px; font-weight: 600; overflow: hidden;
            text-overflow: ellipsis; white-space: nowrap; }

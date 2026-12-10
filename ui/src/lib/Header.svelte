@@ -27,7 +27,7 @@
     groups = [], onapplygroup = () => {}, onsavegroups = async () => {},
     onPrev, onNext, onToday, onQuickAdd, onSearch, onSignIn, onSync, oncalendarchange, ontasks,
     onWhatsNew, onRestart, onUpdate,
-    invites = [], declines = [], changes = [], oninvitesanswered = () => {}, oninvitesdismissed = () => {}, oninvitejump,
+    invites = [], declines = [], changes = [], oninvitesanswered = () => {}, oninvitesdismissed = () => {}, oninvitejump = () => {},
     settingsOpen = $bindable(false),
     open = $bindable(false),
   }: {
