@@ -39,6 +39,20 @@ export const dismissInvite = (eventId: number) =>
  * conventions as `PendingInvite`; `calendar_id`/`gid`/`email` are the stable
  * ids the × records its acknowledgement under.
  */
+/** Where a tray row takes the calendar when clicked: the row's own date,
+ *  and its event's popover when there is an event left to open. `eventId`
+ *  is null for a decline (the notice names a guest, not a local row) and for
+ *  a cancellation (the event is gone); those land on the date alone.
+ *  `allDayDate` is the calendar-zone `yyyy-mm-dd` for all-day rows, so the
+ *  jump lands on the day the row says rather than whichever day the instant
+ *  falls on here — the same rule search results follow. */
+export type TrayJump = {
+  eventId: number | null;
+  startMs: number;
+  endMs: number;
+  allDayDate: string | null;
+};
+
 export type DeclineNotice = {
   calendar_id: number;
   gid: string;

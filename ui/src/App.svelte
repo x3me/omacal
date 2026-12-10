@@ -33,7 +33,7 @@
   import { setTaskCompleted, updateTask } from './lib/tasks';
   import { refreshTasks, setTaskRows, taskListRows, taskRows } from './lib/taskstore.svelte';
   import { isIcs } from './lib/importics';
-  import { changedMeetings, declinedGuests, pendingInvites } from './lib/invites';
+  import { changedMeetings, declinedGuests, pendingInvites, type TrayJump } from './lib/invites';
   import { calendarColor, getCalendars, offerableCalendarId, setCalendarSelected, type Calendar } from './lib/calendars';
   import { applyCalendarGroup, groupIndexForCode, saveCalendarGroups, type CalendarGroup } from './lib/calendargroups';
   import {
@@ -1718,19 +1718,34 @@
    */
   async function goToHit(hit: { eventId: number; startMs: number; endMs: number; allDayDate?: string | null }) {
     searchOpen = false;
+    goToDate(hit.startMs, hit.allDayDate);
+    await openOccurrence(hit.eventId, hit.startMs, hit.endMs, keyboardAnchor());
+  }
+
+  /** Moves every view to the day of `startMs`, in the view the user is
+   *  already in — search's jump, shared with the invitation tray's. */
+  function goToDate(startMs: number, allDayDate?: string | null) {
     // An all-day hit lands on its own date (its calendar's, from the
     // backend), not on whichever day its instant falls in this zone.
-    const civil = hit.allDayDate?.split('-').map(Number);
-    anchorMs = civil ? new Date(civil[0], civil[1] - 1, civil[2]).getTime() : dayStart(hit.startMs);
+    const civil = allDayDate?.split('-').map(Number);
+    anchorMs = civil ? new Date(civil[0], civil[1] - 1, civil[2]).getTime() : dayStart(startMs);
     // The jump lands on the hit itself: a week panned off its alignment, or
     // a Year view on another year, kept its old offset and could show a
     // window without the hit's day in it.
     weekPanDays = 0;
-    const hitYear = new Date(hit.startMs).getFullYear();
+    const hitYear = new Date(startMs).getFullYear();
     yearNum = Math.min(Math.max(hitYear, YEAR_MIN), YEAR_MAX);
     const thisYear = new Date().getFullYear();
     if (hitYear >= thisYear && hitYear <= thisYear + 1) bigYearNum = hitYear;
-    await openOccurrence(hit.eventId, hit.startMs, hit.endMs, keyboardAnchor());
+  }
+
+  /** An invitation-tray row was clicked: the calendar goes to its day so
+   *  the user can see what else is on it, and the event's popover opens
+   *  when there is an event to open — a decline names a guest, not a local
+   *  row, and a cancelled meeting is gone, so those land on the day alone. */
+  async function goToTrayRow(to: TrayJump) {
+    if (to.eventId === null) { goToDate(to.startMs, to.allDayDate); return; }
+    await goToHit({ eventId: to.eventId, startMs: to.startMs, endMs: to.endMs, allDayDate: to.allDayDate });
   }
 
   /** A search result, of whichever kind. An event moves the calendar and opens
@@ -2799,6 +2814,7 @@
     {syncing}
     oninvitesanswered={refreshAfterResponse}
     oninvitesdismissed={refreshAfterDismissal}
+    oninvitejump={(to) => { void goToTrayRow(to); }}
     onpick={pick}
     bind:open={pickerOpen}
   />

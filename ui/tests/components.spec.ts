@@ -7254,3 +7254,72 @@ test.describe('the ICS import panel', () => {
     await expect(p.getByRole('button', { name: 'Done' })).toBeVisible();
   });
 });
+
+test.describe('Header invitation tray: a row jumps to its date', () => {
+  const jumps = (page: Page) => page.evaluate(() => (window as any).__inviteJumps);
+  const tray = (page: Page) => page.getByRole('group', { name: 'Pending invitations' });
+  const H = 3_600_000;
+
+  test('an invitation hands App its event and start, closes the tray, and answers nothing', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show NVP sync meeting on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 901, startMs: MON + 34 * H, endMs: MON + 35 * H, allDayDate: null },
+    ]);
+    await expect(tray(page)).toHaveCount(0);
+    // Looking is not dealing with it: no RSVP, no dismissal, and the badge
+    // still counts both.
+    const cmds = await page.evaluate(() => window.__harness.calls.map(c => c.cmd));
+    expect(cmds).not.toContain('respond_to_event');
+    expect(cmds).not.toContain('dismiss_invite');
+    await expect(page.getByRole('button', { name: '2 pending invitations' })).toBeVisible();
+  });
+
+  test('an all-day invitation lands on its calendar-zone day, not its instant', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show Team offsite on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 902, startMs: MON + 24 * H, endMs: MON + 96 * H, allDayDate: '2024-01-30' },
+    ]);
+  });
+
+  test('Yes and × answer or dismiss without jumping', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByTestId('invite-row').nth(0).getByRole('button', { name: 'Yes', exact: true }).click();
+    await page.getByRole('button', { name: 'Dismiss invitation to Team offsite' }).click();
+    expect(await jumps(page)).toEqual([]);
+  });
+
+  test('a decline lands on the meeting\'s day with no event to open', async ({ page }) => {
+    await page.goto(show('Header', 'with-declines'));
+    await page.getByRole('button', { name: '1 pending invitation, 2 declines' }).click();
+    await page.getByRole('button', { name: 'Show Weekly ops on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: null, startMs: MON + 58 * H, endMs: MON + 59 * H, allDayDate: null },
+    ]);
+  });
+
+  test('a reschedule lands on its new slot, the one being asked about', async ({ page }) => {
+    await page.goto(show('Header', 'with-changes'));
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show NVP sync on the calendar' }).click();
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show Offsite on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 71, startMs: MON + 58 * H, endMs: MON + 59 * H, allDayDate: null },
+      { eventId: 72, startMs: MON + 96 * H, endMs: MON + 120 * H, allDayDate: '2024-02-02' },
+    ]);
+  });
+
+  test('a cancellation lands on the slot it vacated, with nothing to open', async ({ page }) => {
+    await page.goto(show('Header', 'with-changes'));
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show Retro on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: null, startMs: MON + 80 * H, endMs: MON + 81 * H, allDayDate: null },
+    ]);
+  });
+});

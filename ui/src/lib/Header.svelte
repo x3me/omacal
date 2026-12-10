@@ -14,7 +14,7 @@
   import { pendingChangeCount } from './pending.svelte';
   import SettingsModal from './SettingsModal.svelte';
   import ViewSwitcher, { type View } from './ViewSwitcher.svelte';
-  import type { ChangeNotice, DeclineNotice, PendingInvite } from './invites';
+  import type { ChangeNotice, DeclineNotice, PendingInvite, TrayJump } from './invites';
 
   let {
     status, anchorMs, weekStartMs, weekStartsToday = false, weekDays = 7,
@@ -27,7 +27,7 @@
     groups = [], onapplygroup = () => {}, onsavegroups = async () => {},
     onPrev, onNext, onToday, onQuickAdd, onSearch, onSignIn, onSync, oncalendarchange, ontasks,
     onWhatsNew, onRestart, onUpdate,
-    invites = [], declines = [], changes = [], oninvitesanswered = () => {}, oninvitesdismissed = () => {},
+    invites = [], declines = [], changes = [], oninvitesanswered = () => {}, oninvitesdismissed = () => {}, oninvitejump = () => {},
     settingsOpen = $bindable(false),
     open = $bindable(false),
   }: {
@@ -112,6 +112,8 @@
     oninvitesanswered?: () => void;
     /** A local notice dismissal needs a refetch, not a provider sync. */
     oninvitesdismissed?: () => void;
+    /** A tray row was clicked: App moves the calendar to its date. */
+    oninvitejump?: (to: TrayJump) => void;
     /** Opens the latest release's page — the update notice's one action.
      *  Passed in like every other invoke, so this component stays free of
      *  Tauri imports. */
@@ -412,7 +414,7 @@
     <!-- Before the sync light: the one header element that asks for an
          action, so it sits where the eye already checks state. Renders
          nothing at inbox-zero — see InviteTray. -->
-    <InviteTray {invites} {declines} {changes} onanswered={oninvitesanswered} ondismissed={oninvitesdismissed} />
+    <InviteTray {invites} {declines} {changes} onanswered={oninvitesanswered} ondismissed={oninvitesdismissed} onjump={oninvitejump} />
 
     <!-- **Spec §2: a light, not a sentence.** `is this stale?` is a question
          answered by glancing, so the state stays in the header while the words
