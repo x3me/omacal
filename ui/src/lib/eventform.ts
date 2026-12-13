@@ -1711,8 +1711,10 @@ const ORDINAL_WORDS: Record<string, string> = {
 };
 
 /** The parts this function claims to understand. A rule carrying anything else
- *  is shown verbatim instead — see `ruleInWords`. */
-const KNOWN_PARTS = new Set(['FREQ', 'INTERVAL', 'BYDAY', 'COUNT', 'UNTIL']);
+ *  is shown verbatim instead — see `ruleInWords`. `WKST` is validated and
+ *  omitted from the English summary so `RRULE:FREQ=WEEKLY;WKST=MO` reads as
+ *  "Weekly" instead of raw iCalendar text. */
+const KNOWN_PARTS = new Set(['FREQ', 'INTERVAL', 'BYDAY', 'COUNT', 'UNTIL', 'WKST']);
 
 /** `MO` → `Monday`, `-1FR` → `the last Friday`. `null` when it is neither. */
 function dayInWords(token: string): string | null {
@@ -1765,6 +1767,11 @@ function rruleBodyInWords(body: string, dateFormat: DateFormat): string | null {
 
   const freq = FREQ_WORDS[(parts.get('FREQ') ?? '').toUpperCase()];
   if (!freq) return null;
+
+  const wkst = parts.get('WKST');
+  if (wkst !== undefined && !Object.prototype.hasOwnProperty.call(DAY_WORDS, wkst.toUpperCase())) {
+    return null;
+  }
 
   const interval = Number(parts.get('INTERVAL') ?? '1');
   if (!Number.isInteger(interval) || interval < 1) return null;

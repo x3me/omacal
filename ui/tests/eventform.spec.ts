@@ -272,6 +272,22 @@ test.describe('ruleInWords', () => {
     expect(ruleInWords('RRULE:FREQ=WEEKLY;UNTIL=20261231')).toBe('Weekly, until Dec 31, 2026');
   });
 
+  test('accepts WKST and omits it from the words while rejecting malformed WKST values', () => {
+    expect(ruleInWords('RRULE:FREQ=WEEKLY;WKST=MO')).toBe('Weekly');
+    expect(ruleInWords('RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH;WKST=su'))
+      .toBe('Every 2 weeks on Tuesday and Thursday');
+
+    for (const bad of [
+      'RRULE:FREQ=WEEKLY;WKST=FOO',
+      'RRULE:FREQ=WEEKLY;WKST=1MO',
+      'RRULE:FREQ=WEEKLY;WKST=',
+      'RRULE:FREQ=WEEKLY;WKST=constructor',
+      'RRULE:FREQ=WEEKLY;WKST=MO;WKST=SU',
+    ]) {
+      expect(ruleInWords(bad), bad).toBe(bad);
+    }
+  });
+
   test('shows a rule carrying a part it does not model verbatim', () => {
     // Never a partial description: "Monthly" for a rule that also carries
     // BYMONTHDAY and BYSETPOS tells the user the rule is simpler than it is,
