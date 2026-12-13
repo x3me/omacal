@@ -6646,11 +6646,11 @@ mod tests {
 
         assert_eq!(
             body["start"],
-            serde_json::json!({ "date": "2026-01-05" }),
+            serde_json::json!({ "date": "2026-01-05", "dateTime": null, "timeZone": null }),
             "the master became all-day on the clicked occurrence's date rather than its \
              own, which drops every occurrence before it: {body}"
         );
-        assert_eq!(body["end"], serde_json::json!({ "date": "2026-01-06" }), "{body}");
+        assert_eq!(body["end"], serde_json::json!({ "date": "2026-01-06", "dateTime": null, "timeZone": null }), "{body}");
     }
 
     /// The same toggle from a browser a day ahead of the event's own zone — the
@@ -6696,11 +6696,11 @@ mod tests {
 
         assert_eq!(
             body["start"],
-            serde_json::json!({ "date": "2026-01-06" }),
+            serde_json::json!({ "date": "2026-01-06", "dateTime": null, "timeZone": null }),
             "bounded: one day off the master's own date. Not 2026-08-11, which is the \
              form's value sent verbatim and would drop seven months of occurrences: {body}"
         );
-        assert_eq!(body["end"], serde_json::json!({ "date": "2026-01-07" }), "{body}");
+        assert_eq!(body["end"], serde_json::json!({ "date": "2026-01-07", "dateTime": null, "timeZone": null }), "{body}");
     }
 
     /// A scope this command does not implement must be refused rather than
