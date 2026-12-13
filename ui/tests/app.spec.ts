@@ -749,6 +749,20 @@ test.describe('App', () => {
     await expect(page.locator('h1')).toHaveText('January 2024');
   });
 
+  /** An all-day hit's year is its own date's, not its instant's. New Year's
+   *  Day on a calendar east of here is stored at 22:00 UTC on 31 December,
+   *  and Year view landed on the year before (the jump took the year from
+   *  that instant while the day came from the date). */
+  test('a search jump in Year view lands on an all-day hit\'s own year', async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('4');
+    await expect(page.locator('.ygrid')).toHaveAttribute('data-year', '2024');
+    await page.keyboard.press('/');
+    await page.getByLabel('Search events and tasks').fill('new year');
+    await page.getByRole('dialog', { name: 'Search' }).getByRole('listitem').first().click();
+    await expect(page.locator('.ygrid')).toHaveAttribute('data-year', '2025');
+  });
+
   test('the anchor date reaches Year view too, but never Big Year', async ({ page }) => {
     // Spec §5 says "every switch", and Year is a switch. `yearNum` is its own
     // counter seeded from the real clock, so Year used to open on the current

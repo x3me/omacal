@@ -1037,6 +1037,12 @@ const SEARCHABLE = [
     eventId: 9_901, title: 'Valentines dinner',
     startMs: Date.UTC(2024, 1, 13, 11), endMs: Date.UTC(2024, 1, 14, 11), allDayDate: '2024-02-14',
   },
+  // New Year's Day on a Sofia calendar: its midnight is 22:00 UTC on 31
+  // December, the year before, so a year read off `startMs` in UTC is 2024.
+  {
+    eventId: 9_902, title: 'New Year party',
+    startMs: Date.UTC(2024, 11, 31, 22), endMs: Date.UTC(2025, 0, 1, 22), allDayDate: '2025-01-01',
+  },
 ];
 
 export function installTauriStub(scenario: string): Harness {

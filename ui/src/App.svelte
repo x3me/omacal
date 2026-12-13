@@ -1727,7 +1727,9 @@
     // a Year view on another year, kept its old offset and could show a
     // window without the hit's day in it.
     weekPanDays = 0;
-    const hitYear = new Date(hit.startMs).getFullYear();
+    // The year of the day the jump lands on: an all-day hit on a calendar
+    // east of here is stored the evening before, a year early on 1 January.
+    const hitYear = new Date(anchorMs).getFullYear();
     yearNum = Math.min(Math.max(hitYear, YEAR_MIN), YEAR_MAX);
     const thisYear = new Date().getFullYear();
     if (hitYear >= thisYear && hitYear <= thisYear + 1) bigYearNum = hitYear;
