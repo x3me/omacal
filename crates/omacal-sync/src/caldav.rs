@@ -491,13 +491,43 @@ pub async fn sync_caldav_calendar(
             }
         }
         // One transaction for the list: one commit instead of one per task,
-        // and a list replaced whole or not at all.
-        let mut tx = pool.begin().await.map_err(anyhow::Error::from)?;
+        // and a list replaced whole or not at all. The same guard as the
+        // events above: a list whose sync was switched off while this fetch
+        // ran writes nothing.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(anyhow::Error::from)?;
+        let enabled: Option<i64> =
+            sqlx::query_scalar("SELECT sync_enabled FROM calendars WHERE id = ?1")
+                .bind(calendar_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(anyhow::Error::from)?;
+        if enabled != Some(1) {
+            tx.rollback().await.map_err(anyhow::Error::from)?;
+            return Ok(outcome);
+        }
         for row in &rows {
             omacal_store::upsert_task(&mut *tx, row).await?;
             outcome.upserted += 1;
         }
         let deleted = omacal_store::delete_tasks_not_in(&mut *tx, calendar_id, &keep).await? as usize;
+        // A tasks-only collection records its ctag here, in the same commit
+        // as its tasks, so neither can land without the other. The event
+        // branch above did it for mixed collections.
+        if !supports_events {
+            sqlx::query(
+                "INSERT INTO sync_state (calendar_id, sync_token, window_start, window_end)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (calendar_id) DO UPDATE SET sync_token = excluded.sync_token,
+                     window_start = excluded.window_start, window_end = excluded.window_end",
+            )
+            .bind(calendar_id)
+            .bind(&ctag)
+            .bind(window_start_ms)
+            .bind(window_end_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(anyhow::Error::from)?;
+        }
         tx.commit().await.map_err(anyhow::Error::from)?;
         outcome.deleted += deleted;
         outcome.skipped += skipped;
@@ -514,24 +544,6 @@ pub async fn sync_caldav_calendar(
             deleted,
             "task list fetched"
         );
-
-        // A tasks-only collection still needs its ctag recorded — the event
-        // branch above did it for mixed collections.
-        if !supports_events {
-            sqlx::query(
-                "INSERT INTO sync_state (calendar_id, sync_token, window_start, window_end)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (calendar_id) DO UPDATE SET sync_token = excluded.sync_token,
-                     window_start = excluded.window_start, window_end = excluded.window_end",
-            )
-            .bind(calendar_id)
-            .bind(&ctag)
-            .bind(window_start_ms)
-            .bind(window_end_ms)
-            .execute(pool)
-            .await
-            .map_err(anyhow::Error::from)?;
-        }
     }
 
     Ok(outcome)
@@ -957,6 +969,47 @@ mod tests {
         assert_eq!(out.skipped, 2, "the unreadable resource and the UID-less task are counted");
         let rows = omacal_store::tasks_for_ui(&pool, 0).await.unwrap();
         assert_eq!(rows.iter().map(|r| r.task.uid.as_str()).collect::<Vec<_>>(), vec!["t-1"]);
+    }
+
+    /// A task list whose sync was switched off while its fetch ran writes
+    /// nothing: no tasks and no ctag, the same guard the events take. The
+    /// list here is off from the start, which is what the guard sees.
+    #[tokio::test]
+    async fn a_task_list_switched_off_mid_sync_writes_nothing() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let ms = |body: &str| format!(r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">{body}</d:multistatus>"#);
+        Mock::given(method("PROPFIND"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(ms(
+                "<d:response><d:href>/tasks/</d:href><d:propstat><d:prop><cs:getctag>c1</cs:getctag></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")))
+            .mount(&server).await;
+        Mock::given(method("REPORT"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(ms(
+                "<d:response><d:href>/tasks/a.ics</d:href><d:propstat><d:prop><d:getetag>\"1\"</d:getetag>\
+                 <c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:t-1\r\nSUMMARY:Call the bank\r\nEND:VTODO\r\nEND:VCALENDAR\r\n</c:calendar-data>\
+                 </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")))
+            .mount(&server).await;
+
+        let pool = omacal_store::connect_memory().await.unwrap();
+        sqlx::query("INSERT INTO accounts (google_sub, email, created_at) VALUES ('s','e@x',0)")
+            .execute(&pool).await.unwrap();
+        let list = format!("{}/tasks/", server.uri());
+        sqlx::query(
+            "INSERT INTO calendars (account_id, google_id, summary, timezone, access_role,
+                                    supports_events, supports_tasks, sync_enabled)
+             VALUES (1, ?1, 'Chores', 'UTC', 'owner', 0, 1, 0)",
+        )
+        .bind(&list).execute(&pool).await.unwrap();
+
+        let client = omacal_caldav::CalDavClient::new(&server.uri(), "u", "p").unwrap();
+        let out = sync_caldav_calendar(&pool, &client, 1, &list, false, true, 0, 0, 0).await.unwrap();
+        assert_eq!(out.upserted, 0);
+        let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks").fetch_one(&pool).await.unwrap();
+        let cursor: i64 = sqlx::query_scalar("SELECT count(*) FROM sync_state").fetch_one(&pool).await.unwrap();
+        assert_eq!((tasks, cursor), (0, 0), "no tasks and no ctag for a list that is off");
     }
 
     /// The collection-refresh tests' server: the discovery walk of

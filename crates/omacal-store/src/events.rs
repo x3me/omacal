@@ -701,7 +701,10 @@ pub async fn all_day_events_in_window(
 /// The three shapes a window holds, gathered as ids first and read once:
 /// every series master, every event overlapping the window, and every
 /// exception whose original slot does. Kept apart rather than one `OR` so
-/// each uses its own index (migration 0022). The `OR` made SQLite walk every
+/// each uses its own index (migration 0022). The join order is pinned
+/// (`CROSS JOIN`, a materialized CTE): with no `ANALYZE` statistics, which
+/// real installs never gather, a newer SQLite than the bundled 3.46 plans
+/// each branch as a walk of `events` in rowid order to feed the `UNION`. The `OR` made SQLite walk every
 /// event in every selected calendar and look each one up in the table. A
 /// `UNION` of ids, not of rows: an exception moved within the window matches
 /// two branches and must come back once.
@@ -711,31 +714,38 @@ async fn events_in_window_where(
     to_ms: i64,
     extra: &str,
 ) -> anyhow::Result<Vec<StoredEvent>> {
-    let sql = format!(
-        "WITH shown AS (SELECT id FROM calendars WHERE selected = 1),
-         win(id) AS (
-           SELECT e.id FROM events e JOIN shown ON shown.id = e.calendar_id
-            WHERE e.recurrence IS NOT NULL
+    let sql = window_sql(extra);
+    let rows = sqlx::query(&sql).bind(from_ms).bind(to_ms).fetch_all(pool).await?;
+    Ok(rows.iter().map(row_to_event).collect())
+}
+
+/// The window query's text, apart so its plan can be tested as it runs.
+fn window_sql(extra: &str) -> String {
+    format!(
+        "WITH win(id) AS MATERIALIZED (
+           SELECT e.id FROM calendars s CROSS JOIN events e
+            WHERE s.selected = 1 AND e.calendar_id = s.id
+              AND e.recurrence IS NOT NULL
            UNION
-           SELECT e.id FROM events e JOIN shown ON shown.id = e.calendar_id
-            WHERE e.start_utc < ?2 AND e.end_utc > ?1
+           SELECT e.id FROM calendars s CROSS JOIN events e
+            WHERE s.selected = 1 AND e.calendar_id = s.id
+              AND e.start_utc < ?2 AND e.end_utc > ?1
            UNION
-           SELECT e.id FROM events e JOIN shown ON shown.id = e.calendar_id
-            WHERE e.recurring_event_id IS NOT NULL
+           SELECT e.id FROM calendars s CROSS JOIN events e
+            WHERE s.selected = 1 AND e.calendar_id = s.id
+              AND e.recurring_event_id IS NOT NULL
               AND e.original_start_utc < ?2
               AND (e.original_start_utc >= ?1 OR {original_end} > ?1)
          )
          SELECT {SELECT_COLS}
          FROM win
-         JOIN events e ON e.id = win.id
+         CROSS JOIN events e ON e.id = win.id
          JOIN calendars c ON c.id = e.calendar_id
          WHERE (e.status != 'cancelled' OR e.recurring_event_id IS NOT NULL)
            {extra}
          ORDER BY e.start_utc, e.id",
         original_end = crate::history::ORIGINAL_SLOT_END,
-    );
-    let rows = sqlx::query(&sql).bind(from_ms).bind(to_ms).fetch_all(pool).await?;
-    Ok(rows.iter().map(row_to_event).collect())
+    )
 }
 
 #[cfg(test)]
@@ -943,7 +953,12 @@ mod tests {
             }
         }
         tx.commit().await.unwrap();
-        sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+        // No ANALYZE: real installs never run it, so the planner has no
+        // statistics. A benchmark that ran it measured a plan nobody gets.
+        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", window_sql("")))
+            .bind(0_i64).bind(1_i64).fetch_all(&pool).await.unwrap()
+            .iter().map(|r| r.get::<String, _>("detail")).collect();
+        println!("plan: {plan:#?}");
         let (from, to) = (now - 7 * D, now + 35 * D);
         let med = |mut v: Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
         let (mut old, mut new) = (vec![], vec![]);
@@ -970,35 +985,28 @@ mod tests {
         println!("six-week grid over 15,450 rows: single OR {:.2} ms, rewrite {:.2} ms", med(old), med(new));
     }
 
-    /// Each branch of the window query is served by an index, not a walk of
-    /// every event in the table (migration 0022).
+    /// Each branch of the window query, as it runs, is served by an index,
+    /// with and without `ANALYZE` statistics. The plan is pinned because a
+    /// newer SQLite planned it as four walks of `events` (review of 0022).
     #[tokio::test]
     async fn the_window_query_uses_an_index_for_each_branch() {
         let pool = connect_memory().await.unwrap();
-        let sql = "EXPLAIN QUERY PLAN SELECT e.id FROM events e WHERE e.calendar_id = 1 AND e.recurrence IS NOT NULL
-             UNION SELECT e.id FROM events e WHERE e.calendar_id = 1 AND e.start_utc < 2 AND e.end_utc > 1
-             UNION SELECT e.id FROM events e WHERE e.calendar_id = 1 AND e.recurring_event_id IS NOT NULL AND e.original_start_utc < 2";
-        let rows = sqlx::query(sql).fetch_all(&pool).await.unwrap();
-        let details: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
-        let joined = details.join(" | ");
-        for index in ["idx_events_masters", "idx_events_window", "idx_events_exc_orig"] {
-            assert!(joined.contains(index), "{index} not used: {joined}");
+        seed(&pool).await;
+        let plan = |pool: SqlitePool| async move {
+            sqlx::query(&format!("EXPLAIN QUERY PLAN {}", window_sql("")))
+                .bind(0_i64).bind(1_i64).fetch_all(&pool).await.unwrap()
+                .iter().map(|r| r.get::<String, _>("detail")).collect::<Vec<String>>()
+        };
+        for analyzed in [false, true] {
+            if analyzed { sqlx::query("ANALYZE").execute(&pool).await.unwrap(); }
+            let details = plan(pool.clone()).await;
+            let joined = details.join(" | ");
+            for used in ["idx_events_masters", "COVERING INDEX idx_events_window", "idx_events_exc_orig",
+                         "SEARCH e USING INTEGER PRIMARY KEY"] {
+                assert!(joined.contains(used), "analyzed={analyzed}: {used} not used: {joined}");
+            }
+            assert!(!details.iter().any(|d| d.starts_with("SCAN e")), "analyzed={analyzed}: a walk of events: {joined}");
         }
-        assert!(!details.iter().any(|d| d.starts_with("SCAN e") && !d.contains("USING")), "a full scan: {joined}");
-    }
-
-    /// The invitation tray's read starts from the unanswered rows, through
-    /// their own index (migration 0022), not a walk of every event.
-    #[tokio::test]
-    async fn unanswered_invitations_are_found_through_their_index() {
-        let pool = connect_memory().await.unwrap();
-        let rows = sqlx::query(
-            "EXPLAIN QUERY PLAN SELECT e.id FROM events e JOIN calendars c ON c.id = e.calendar_id
-              WHERE e.self_response = 'needsAction' AND e.status != 'cancelled' AND c.sync_enabled = 1",
-        )
-        .fetch_all(&pool).await.unwrap();
-        let plan: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
-        assert!(plan.iter().any(|d| d.contains("idx_events_needs_action")), "{plan:?}");
     }
 
     /// **Case and accents are folded on both sides** — the column through

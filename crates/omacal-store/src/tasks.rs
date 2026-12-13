@@ -121,22 +121,17 @@ pub async fn delete_tasks_not_in<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    // SQLite has no array binds; build the placeholder list. `keep` is a
-    // task list's worth of uids, not unbounded user input.
-    let placeholders: Vec<String> = (0..keep.len()).map(|i| format!("?{}", i + 2)).collect();
-    let sql = if keep.is_empty() {
-        "DELETE FROM tasks WHERE calendar_id = ?1".to_string()
-    } else {
-        format!(
-            "DELETE FROM tasks WHERE calendar_id = ?1 AND uid NOT IN ({})",
-            placeholders.join(", ")
-        )
-    };
-    let mut q = sqlx::query(&sql).bind(calendar_id);
-    for uid in keep {
-        q = q.bind(uid);
-    }
-    Ok(q.execute(exec).await?.rows_affected())
+    // The kept uids as one JSON array, not one placeholder each: SQLite
+    // caps a statement's variables, and a long archive of tasks can pass it.
+    Ok(sqlx::query(
+        "DELETE FROM tasks WHERE calendar_id = ?1
+           AND uid NOT IN (SELECT value FROM json_each(?2))",
+    )
+    .bind(calendar_id)
+    .bind(sqlx::types::Json(keep))
+    .execute(exec)
+    .await?
+    .rows_affected())
 }
 
 /// Every task the UI shows: from selected, task-capable calendars — open

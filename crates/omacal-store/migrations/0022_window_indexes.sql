@@ -15,6 +15,8 @@ CREATE INDEX idx_events_masters ON events (calendar_id)
 CREATE INDEX idx_events_exc_orig ON events (calendar_id, original_start_utc)
   WHERE recurring_event_id IS NOT NULL;
 
--- Unanswered invitations, for the tray and the announcement pass.
-CREATE INDEX idx_events_needs_action ON events (calendar_id, end_utc)
-  WHERE self_response = 'needsAction';
+-- Unanswered invitations, for the tray and the announcement pass: masters
+-- and one-offs that are not cancelled, the rows `invites_where` can list.
+-- `end_utc` and `recurrence` let it drop past one-offs inside the index.
+CREATE INDEX idx_events_needs_action ON events (calendar_id, end_utc, recurrence)
+  WHERE self_response = 'needsAction' AND status != 'cancelled' AND recurring_event_id IS NULL;
