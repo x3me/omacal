@@ -42,3 +42,36 @@ export function isMachineAddress(email: string): boolean {
   if (at < 0) return false;
   return MACHINE_DOMAINS.has(email.slice(at + 1).trim().toLowerCase());
 }
+
+/**
+ * The human organizer address worth showing or marking in a guest list, or
+ * `null` when none is stated or Google minted a calendar/room address.
+ */
+export function humanOrganizerEmail(organizerEmail: string | null | undefined): string | null {
+  const trimmed = organizerEmail?.trim();
+  if (!trimmed || isMachineAddress(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * True when `guestEmail` names the event's human organizer (case-insensitive).
+ */
+export function isOrganizerGuest(
+  guestEmail: string,
+  organizerEmail: string | null | undefined,
+): boolean {
+  const org = humanOrganizerEmail(organizerEmail);
+  return org !== null && guestEmail.trim().toLowerCase() === org.toLowerCase();
+}
+
+/**
+ * Suffix appended to a guest row's name or address, matching Apple Calendar:
+ * `' (you, organizer)'` when both apply, `' (you)'` or `' (organizer)'` when
+ * one does, and `''` otherwise.
+ */
+export function guestRoleSuffix(isSelf: boolean, isOrganizer: boolean): string {
+  if (isSelf && isOrganizer) return ' (you, organizer)';
+  if (isSelf) return ' (you)';
+  if (isOrganizer) return ' (organizer)';
+  return '';
+}

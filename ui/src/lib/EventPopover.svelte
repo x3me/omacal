@@ -13,7 +13,7 @@
   import { placePopover, type Rect } from './position';
   import { descriptionSegments } from './sanitize';
   import { occurrenceDate, ruleInWords } from './eventform';
-  import { isMachineAddress } from './organizer';
+  import { guestRoleSuffix, humanOrganizerEmail, isOrganizerGuest } from './organizer';
   import { leftOutByYourNo } from './owndecline';
   import { respondToEvent, type Attendee, type EventDetail } from './eventdetail';
   import { pendingResponse, responsePending, responseFailure, dismissResponseFailure, showResponseFailuresHere } from './responses.svelte';
@@ -399,6 +399,12 @@
   const shownAttendees = $derived((freshAttendees ?? detail.attendees).map(a =>
     a.is_self && queuedResponse && responsePending(detail.id, occurrenceStartMs)
       ? { ...a, response_status: queuedResponse } : a));
+  const organizerEmail = $derived(humanOrganizerEmail(detail.organizer_email));
+  const extraOrganizer = $derived(
+    organizerEmail && !shownAttendees.some((a) => isOrganizerGuest(a.email, organizerEmail))
+      ? organizerEmail
+      : null,
+  );
   const responseError = $derived(responseFailure(detail.id, occurrenceStartMs));
   $effect(() => showResponseFailuresHere(responseError ? [responseError.key] : []));
 
@@ -595,11 +601,26 @@
   aria-label={detail.title ?? '(no title)'}
   style="top:{pos.top}px; left:{pos.left}px"
 >
-  <h2 aria-label={detail.title ?? '(no title)'}><button type="button" class="copyfield"
-      aria-label="Copy title" data-copy-label="title"
-      data-copy-value={detail.title ?? '(no title)'}
-      onclick={() => copyField(detail.title ?? '(no title)', 'title')}
-      >{detail.title ?? '(no title)'}</button></h2>
+  <div class="titlerow">
+    <h2 aria-label={detail.title ?? '(no title)'}><button type="button" class="copyfield"
+        aria-label="Copy title" data-copy-label="title"
+        data-copy-value={detail.title ?? '(no title)'}
+        onclick={() => copyField(detail.title ?? '(no title)', 'title')}
+        >{detail.title ?? '(no title)'}</button></h2>
+    {#if eventCalendar && !(copies.length > 1 && onchoosecopy)}
+      <button
+        type="button"
+        class="caldot"
+        aria-label={eventCalendar.summary}
+        title={eventCalendar.summary}
+        data-copy-label="calendar name"
+        data-copy-value={eventCalendar.summary}
+        onclick={() => copyField(eventCalendar.summary, 'calendar name')}
+      >
+        <i class="dot" style="background:{calendarInk(eventCalendar.color_hex)}"></i>
+      </button>
+    {/if}
+  </div>
   <p class="when"><button type="button" class="copyfield" aria-label="Copy date and time"
      data-copy-label="date and time"
      data-copy-value={whenLine} onclick={() => copyField(whenLine, 'date and time')}
@@ -652,25 +673,7 @@
               onclick={() => copyField(joinUrl!, 'meeting link')}>Copy link</button>
     </div>
   {/if}
-  <!-- Suppressed for the addresses Google mints for shared calendars and
-       meeting rooms: "Organized by" followed by forty hex characters is worse
-       than nothing, and there is no name to fall back to — `EventDetail`
-       carries no `organizer.displayName`. See `organizer.ts`. -->
-  {#if detail.organizer_email && !isMachineAddress(detail.organizer_email)}
-    <p class="organizer"><button type="button" class="copyfield" aria-label="Copy organizer email"
-       data-copy-label="organizer email" data-copy-value={detail.organizer_email}
-       onclick={() => copyField(detail.organizer_email!, 'organizer email')}
-       >Organized by {detail.organizer_email}</button></p>
-  {/if}
-  {#if eventCalendar && !(copies.length > 1 && onchoosecopy)}
-    <p class="calendar"><i class="dot" style="background:{calendarInk(eventCalendar.color_hex)}"></i><button
-       type="button" class="copyfield" aria-label="Copy calendar name"
-       data-copy-label="calendar name" data-copy-value={eventCalendar.summary}
-       onclick={() => copyField(eventCalendar.summary, 'calendar name')}
-       >{eventCalendar.summary}</button></p>
-  {/if}
-
-  {#if shownAttendees.length}
+  {#if shownAttendees.length || extraOrganizer}
     {@const declined = shownAttendees.filter((a) => a.response_status === 'declined' && !a.is_self)}
     {@const others = shownAttendees.filter((a) => !a.is_self)}
     <!-- The tally, above the list, and only when somebody has said no: the
@@ -686,7 +689,20 @@
       </p>
     {/if}
     <div class="guests">
+      {#if extraOrganizer}
+        <button
+          type="button"
+          class="guest copyfield organizer-only"
+          data-copy-label="organizer email"
+          data-copy-value={extraOrganizer}
+          aria-label="Copy organizer email"
+          onclick={() => copyField(extraOrganizer, 'organizer email')}
+        >
+          <span class="who">{extraOrganizer} (organizer)</span>
+        </button>
+      {/if}
       {#each shownAttendees as a}
+        {@const suffix = guestRoleSuffix(a.is_self, isOrganizerGuest(a.email, organizerEmail))}
         <!-- `title` says the word on hover: a tilde in a 13px ring was read as
              "no idea what that is" (Omarchy, 2026-08-10), and the sighted had
              no equivalent of `.sr` to fall back on. -->
@@ -707,7 +723,7 @@
                only reinforces: answered is full strength, everything else is
                muted. `aria-hidden` because the word follows it in `.sr`. -->
           <i class="mark" aria-hidden="true">{MARK[a.response_status] ?? MARK.needsAction}</i>
-          <span class="who">{a.display_name ?? a.email}{a.is_self ? ' (you)' : ''}</span>
+          <span class="who">{a.display_name ?? a.email}{suffix}</span>
           <span class="sr">{STATUS_WORD[a.response_status] ?? STATUS_WORD.needsAction}</span>
         </button>
       {/each}
@@ -846,7 +862,17 @@
     outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px;
   }
 
-  h2 { font-size: 14px; font-weight: 600; margin: 0 0 4px; letter-spacing: -.01em; }
+  .titlerow { display: flex; align-items: flex-start; justify-content: space-between;
+              gap: 8px; margin: 0 0 4px; }
+  .titlerow h2 { flex: 1; min-width: 0; font-size: 14px; font-weight: 600;
+                 margin: 0; padding: 2px 0; letter-spacing: -.01em; }
+  .caldot { flex: none; display: inline-flex; align-items: center; justify-content: center;
+            width: 24px; height: 24px; padding: 0; cursor: pointer;
+            background: color-mix(in srgb, var(--text) 5%, transparent);
+            border: 1px solid var(--hairline); border-radius: 6px; }
+  .caldot .dot { width: 11px; height: 11px; border-radius: 50%; }
+  .caldot:hover { border-color: var(--muted); }
+  .caldot:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
   .when { color: var(--muted); font-size: 11px; margin: 0 0 8px; }
 
   /* `pre-wrap` on the text alone: on the whole block it also kept the line
@@ -864,9 +890,7 @@
   .copydesc:hover { color: var(--text); }
   .desc a { color: var(--accent); }
 
-  .loc, .organizer, .calendar { color: var(--muted); font-size: 11px; margin: 0 0 4px; }
-  .calendar { display: flex; align-items: center; gap: 6px; }
-  .calendar .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .loc { color: var(--muted); font-size: 11px; margin: 0 0 4px; }
   .conference-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
                         margin: 0 0 8px; }
   .conf { display: inline-block; color: var(--accent); font-size: 11px;

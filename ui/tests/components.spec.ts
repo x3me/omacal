@@ -2680,10 +2680,11 @@ test.describe('EventPopover', () => {
     // fixed label "Join video call" (its long URI never leaves the `href`),
     // and `.who` clips itself with an ellipsis so its own overflow never
     // reaches the panel.
-    for (const sel of ['h2', '.loc', '.organizer']) {
+    for (const sel of ['h2', '.loc']) {
       await expect(pop.locator(sel), sel).toBeVisible();
       await expect(pop.locator(sel), sel).toContainText(UNBREAKABLE);
     }
+    await expect(pop.locator('.guest .who')).toContainText(UNBREAKABLE);
 
     const scroll = await pop.evaluate((el) => ({
       scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
@@ -2765,19 +2766,51 @@ test.describe('EventPopover', () => {
   });
 
   test('a generated calendar address is not shown as the organizer', async ({ page }) => {
-    // "Organized by" followed by forty hex characters names no one. `.pop` is
-    // asserted visible first so this cannot pass by the popover having failed
-    // to render at all, which is the way a hidden-row assertion usually lies.
+    // Shared-calendar and room addresses name no person: neither added as an
+    // organizer row when there are no guests nor prepended above a guest list.
     await page.goto(show('machine-organizer'));
     await expect(page.locator('.pop')).toBeVisible();
     await expect(page.locator('.organizer')).toHaveCount(0);
+    await expect(page.locator('.guest')).toHaveCount(0);
+
+    await page.goto(show('machine-organizer-with-guests'));
+    await expect(page.locator('.guest')).toHaveCount(1);
+    await expect(page.locator('.guest .who')).toHaveText('me@x.com (you)');
   });
 
-  test('a real organizer address is still shown', async ({ page }) => {
-    // The other half of the pair, and not optional: without it the assertion
-    // above is satisfied by a component that stopped rendering the row at all.
+  test('marks the organizer in the guest list, or prepends them without a response ring', async ({ page }) => {
+    // Organizer not in the guest list (empty guest list): added as first row, no ring.
     await page.goto(show('human-organizer'));
-    await expect(page.locator('.organizer')).toHaveText('Organized by plamen@excitel.com');
+    await expect(page.locator('.organizer')).toHaveCount(0);
+    await expect(page.locator('.guest')).toHaveCount(1);
+    await expect(page.locator('.guest .who')).toHaveText('plamen@excitel.com (organizer)');
+    await expect(page.locator('.guest .mark')).toHaveCount(0);
+
+    // Organizer not in a non-empty guest list: prepended first without a ring,
+    // while invited guests keep their rings and the declined tally.
+    await page.goto(show('organizer-outside-guests'));
+    await expect(page.locator('.guest')).toHaveCount(3);
+    await expect(page.locator('.guest').nth(0).locator('.who')).toHaveText('ana@x.com (organizer)');
+    await expect(page.locator('.guest').nth(0).locator('.mark')).toHaveCount(0);
+    await expect(page.locator('.guest').nth(1).locator('.who')).toHaveText('me@x.com (you)');
+    await expect(page.locator('.guest').nth(1).locator('.mark')).toHaveCount(1);
+    await expect(page.locator('.guest').nth(2).locator('.who')).toHaveText('petya@x.com');
+    await expect(page.locator('.guest').nth(2).locator('.mark')).toHaveText('✕');
+    await expect(page.locator('.tally')).toHaveText('The other guest declined');
+
+    // Organizer already in the guest list: marked in place, keeps their ring.
+    await page.goto(show('standup'));
+    await expect(page.locator('.organizer')).toHaveCount(0);
+    await expect(page.locator('.guest')).toHaveCount(3);
+    await expect(page.locator('.guest').nth(0).locator('.who')).toHaveText('Ana (organizer)');
+    await expect(page.locator('.guest').nth(0).locator('.mark')).toHaveText('✓');
+    await expect(page.locator('.guest').nth(1).locator('.who')).toHaveText('me@x.com (you)');
+
+    // Organizer is also the signed-in user: '(you, organizer)'.
+    await page.goto(show('own-one-on-one'));
+    await expect(page.locator('.guest')).toHaveCount(2);
+    await expect(page.locator('.guest').nth(0).locator('.who')).toHaveText('me@x.com (you, organizer)');
+    await expect(page.locator('.guest').nth(1).locator('.who')).toHaveText('Teodor');
   });
 
   test('shows the guest list with each response', async ({ page }) => {
@@ -3007,7 +3040,7 @@ test.describe('EventPopover', () => {
 
     await page.evaluate(() => {
       (window as any).__fieldCopy = null;
-      const text = document.querySelector('.organizer')!.firstChild!;
+      const text = document.querySelector('.guest .who')!.firstChild!;
       const range = document.createRange();
       range.selectNodeContents(text);
       const selection = document.getSelection()!;
@@ -5848,6 +5881,22 @@ test.describe('EventForm', () => {
     await expect(page.locator('[data-guest="petya@x.com"]').getByRole('button')).toHaveCount(1);
   });
 
+  test('marks the organizer in the edit form guest list and ignores machine addresses', async ({ page }) => {
+    await open(page, 'with-guests');
+    await expect(page.locator('[data-guest="ana@x.com"] .addr')).toHaveText('ana@x.com (organizer)');
+    await expect(page.locator('[data-guest="me@x.com"] .addr')).toHaveText('me@x.com (you)');
+    await expect(page.locator('[data-guest="petya@x.com"] .addr')).toHaveText('petya@x.com');
+
+    await open(page, 'free-private');
+    await expect(page.locator('[data-guest="me@x.com"] .addr')).toHaveText('me@x.com (you, organizer)');
+    await expect(page.locator('[data-guest="ana@x.com"] .addr')).toHaveText('ana@x.com');
+
+    await open(page, 'machine-organizer-guests');
+    await expect(page.locator('[data-guest="c_4a@resource.calendar.google.com"] .addr'))
+      .toHaveText('c_4a@resource.calendar.google.com');
+    await expect(page.locator('[data-guest="me@x.com"] .addr')).toHaveText('me@x.com (you)');
+  });
+
   /**
    * §5: **removing yourself is not declining, and must not look like an RSVP.**
    * Two things say so — the control names what it does rather than saying
@@ -6822,14 +6871,22 @@ test.describe('WeekGrid: more all-day events than the band draws', () => {
  * what the organizer line hides and a room booking has no Location.
  */
 test.describe('EventPopover: the calendar it is on', () => {
-  test('names the calendar in its colour, which for a room booking is the room', async ({ page }) => {
+  test('shows a coloured dot in the title row top-right with tooltip, aria-label and click-to-copy', async ({ page }) => {
     await page.goto('/tests/harness/index.html?c=EventPopover&f=room-calendar');
-    const line = page.locator('.pop .calendar');
-    await expect(line).toHaveText('LSG - Boardroom');
-    await expect(line.locator('.dot')).toHaveCSS('background-color', 'rgb(124, 179, 66)');
+    await expect(page.locator('.pop .calendar')).toHaveCount(0);
+    await expect(page.locator('.pop .organizer')).toHaveCount(0);
     // The room's own address stays hidden, as before.
     await expect(page.locator('.pop')).not.toContainText('resource.calendar.google.com');
-    await expect(page.locator('.pop .organizer')).toHaveCount(0);
+
+    const dot = page.locator('.pop .titlerow .caldot');
+    await expect(dot).toBeVisible();
+    await expect(dot).toHaveAttribute('aria-label', 'LSG - Boardroom');
+    await expect(dot).toHaveAttribute('title', 'LSG - Boardroom');
+    await expect(dot.locator('.dot')).toHaveCSS('background-color', 'rgb(124, 179, 66)');
+
+    const titleBox = (await page.locator('.pop .titlerow h2').boundingBox())!;
+    const dotBox = (await dot.boundingBox())!;
+    expect(dotBox.x).toBeGreaterThan(titleBox.x);
 
     await page.evaluate(() => {
       Object.defineProperty(navigator, 'clipboard', {
@@ -6837,14 +6894,15 @@ test.describe('EventPopover: the calendar it is on', () => {
         value: { writeText: async (value: string) => { (window as any).__fieldCopy = value; } },
       });
     });
-    await page.getByRole('button', { name: 'Copy calendar name' }).click();
+    await page.getByRole('button', { name: 'LSG - Boardroom', exact: true }).click();
     await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe('LSG - Boardroom');
+    await expect(page.locator('.pop .note')).toHaveText('Copied calendar name');
   });
 
   test('says nothing when the calendar is not known', async ({ page }) => {
     await page.goto('/tests/harness/index.html?c=EventPopover&f=readonly-conference');
     await expect(page.locator('.pop')).toBeVisible();
-    await expect(page.locator('.pop .calendar')).toHaveCount(0);
+    await expect(page.locator('.pop .caldot')).toHaveCount(0);
   });
 });
 
