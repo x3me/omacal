@@ -9,7 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { version = "0.8.6", features = ["runtime-tokio", "sqlite", "migrate"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "migrate"] }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros"] }
 # For the accent-fold scalar function: `sqlx` has no `create_function`, so the
 # pool registers one on the raw handle itself. Pinned to the version `sqlx`
