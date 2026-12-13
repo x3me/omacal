@@ -2806,6 +2806,10 @@ test.describe('EventPopover', () => {
     await expect(page.locator('.guest').nth(0).locator('.mark')).toHaveText('✓');
     await expect(page.locator('.guest').nth(1).locator('.who')).toHaveText('me@x.com (you)');
 
+    // Your own event with no guests: no guest list, not a list of just you.
+    await page.goto(show('own-solo'));
+    await expect(page.locator('.guest')).toHaveCount(0);
+
     // Organizer is also the signed-in user: '(you, organizer)'.
     await page.goto(show('own-one-on-one'));
     await expect(page.locator('.guest')).toHaveCount(2);

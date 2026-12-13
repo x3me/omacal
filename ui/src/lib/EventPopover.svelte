@@ -400,8 +400,11 @@
     a.is_self && queuedResponse && responsePending(detail.id, occurrenceStartMs)
       ? { ...a, response_status: queuedResponse } : a));
   const organizerEmail = $derived(humanOrganizerEmail(detail.organizer_email));
+  // Your own event with no guests has no guest list: a list holding only you
+  // as "(organizer)" says nothing (review of Plamen's popover change).
   const extraOrganizer = $derived(
     organizerEmail && !shownAttendees.some((a) => isOrganizerGuest(a.email, organizerEmail))
+      && !(detail.is_organizer && shownAttendees.length === 0)
       ? organizerEmail
       : null,
   );

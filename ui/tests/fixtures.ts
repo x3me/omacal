@@ -3153,8 +3153,16 @@ export const FIXTURES: Record<string, Record<string, any>> = {
     },
     /* The other side of the pair. Without it, "the organizer row is hidden"
      * would be satisfied by a component that never renders the row at all. */
+    // A colleague's event with no guests (a shared calendar): the organizer
+    // is still worth naming.
     'human-organizer': {
-      detail: detail({ id: 10, organizer_email: 'plamen@excitel.com' }),
+      detail: detail({ id: 10, organizer_email: 'plamen@excitel.com', is_organizer: false }),
+      anchor: ANCHOR, occurrenceStartMs: MON + 9 * H, occurrenceEndMs: MON + 9 * H + 30 * 60_000,
+      onclose: noop, onresponded: noop, onedit: noop, ondelete: noop,
+    },
+    // Your own event with no guests: no guest list at all.
+    'own-solo': {
+      detail: detail({ id: 11, organizer_email: 'me@x.com', is_organizer: true }),
       anchor: ANCHOR, occurrenceStartMs: MON + 9 * H, occurrenceEndMs: MON + 9 * H + 30 * 60_000,
       onclose: noop, onresponded: noop, onedit: noop, ondelete: noop,
     },
