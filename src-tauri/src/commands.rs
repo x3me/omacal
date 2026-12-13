@@ -28,6 +28,11 @@ const DEFAULT_EVENT_COLOR: &str = "#5b8def";
 /// worst case — a 30-minute block recurring through every working hour is ~336
 /// occurrences a week — so that `Expansion::truncated` stays false in practice.
 const EXPAND_LIMIT: u16 = 512;
+/// Scaled caps for the multi-row and multi-month views, which expand each
+/// series once across their whole visible span rather than once per row.
+const MONTH_EXPAND_LIMIT: u16 = 6 * EXPAND_LIMIT;
+const YEAR_EXPAND_LIMIT: u16 = 12 * EXPAND_LIMIT;
+const BIG_YEAR_EXPAND_LIMIT: u16 = 14 * EXPAND_LIMIT;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UiEvent {
@@ -603,48 +608,66 @@ pub fn assemble_month_combining(
 
     let suppressed = suppressed_slots(events);
 
-    let rows = (0..6)
-        .map(|r| {
-            let row_bounds = &bounds[r * 7..=r * 7 + 7];
-            let row_dates = &grid_dates[r * 7..r * 7 + 7];
-            let row_start = row_bounds[0];
-            let row_end = row_bounds[7];
+    struct RowWork {
+        day_events: Vec<Vec<UiEvent>>,
+        bar_events: Vec<UiEvent>,
+        segments: Vec<Segment>,
+    }
+    let mut row_work: Vec<RowWork> = (0..6)
+        .map(|_| RowWork {
+            day_events: vec![Vec::new(); 7],
+            bar_events: Vec::new(),
+            segments: Vec::new(),
+        })
+        .collect();
 
-            let mut day_events: Vec<Vec<UiEvent>> = vec![Vec::new(); 7];
-            let mut bar_events: Vec<UiEvent> = Vec::new();
-            let mut segments: Vec<Segment> = Vec::new();
-
-            for src in events {
-                // A cancelled exception exists only to record that an
-                // occurrence was deleted; see `assemble_days`.
-                if src.status == "cancelled" {
+    let grid_end_ms = bounds[42];
+    for src in events {
+        // A cancelled exception exists only to record that an
+        // occurrence was deleted; see `assemble_days`.
+        if src.status == "cancelled" {
+            continue;
+        }
+        for iv in occurrences_limited(src, bounds[0], grid_end_ms, MONTH_EXPAND_LIMIT) {
+            if suppressed.contains(&(src.calendar_id, src.google_id.as_str(), iv.start_ms)) {
+                continue;
+            }
+            for (r, work) in row_work.iter_mut().enumerate() {
+                let row_bounds = &bounds[r * 7..=r * 7 + 7];
+                let row_start = row_bounds[0];
+                let row_end = row_bounds[7];
+                if iv.start_ms >= row_end || iv.end_ms <= row_start {
                     continue;
                 }
-                for iv in occurrences(src, row_start, row_end) {
-                    if suppressed.contains(&(src.calendar_id, src.google_id.as_str(), iv.start_ms)) {
-                        continue;
-                    }
-                    if src.is_all_day {
-                        let (start_col, end_col) = all_day_columns(src, &iv, row_dates);
-                        segments.push(Segment { idx: bar_events.len(), start_col, end_col });
-                        bar_events.push(to_ui(src, iv.start_ms, iv.end_ms));
-                    } else if let Some(col) = timed_column(row_bounds, &iv) {
-                        day_events[col].push(to_ui(src, iv.start_ms, iv.end_ms));
-                    }
+                if src.is_all_day {
+                    let row_dates = &grid_dates[r * 7..r * 7 + 7];
+                    let (start_col, end_col) = all_day_columns(src, &iv, row_dates);
+                    work.segments.push(Segment { idx: work.bar_events.len(), start_col, end_col });
+                    work.bar_events.push(to_ui(src, iv.start_ms, iv.end_ms));
+                } else if let Some(col) = timed_column(row_bounds, &iv) {
+                    work.day_events[col].push(to_ui(src, iv.start_ms, iv.end_ms));
                 }
             }
+        }
+    }
+
+    let rows = row_work
+        .into_iter()
+        .enumerate()
+        .map(|(r, mut work)| {
+            let row_bounds = &bounds[r * 7..=r * 7 + 7];
 
             if combine {
-                crate::combined::combine_lanes(&mut bar_events, &mut segments);
-                for events in &mut day_events { crate::combined::combine(events); }
+                crate::combined::combine_lanes(&mut work.bar_events, &mut work.segments);
+                for events in &mut work.day_events { crate::combined::combine(events); }
             }
 
             // Three lanes, matching the spec's month rows.
-            let (bars, bar_overflow) = pack_lanes(&segments, 7, GRID_LANE_CAP);
+            let (bars, bar_overflow) = pack_lanes(&work.segments, 7, GRID_LANE_CAP);
 
             let cells = (0..7)
                 .map(|c| {
-                    let mut timed = std::mem::take(&mut day_events[c]);
+                    let mut timed = std::mem::take(&mut work.day_events[c]);
                     timed.sort_by_key(|e| e.start_ms);
                     let start_ms = row_bounds[c];
                     MonthCell {
@@ -656,7 +679,7 @@ pub fn assemble_month_combining(
                 })
                 .collect();
 
-            MonthRow { cells, bars, bar_events, bar_overflow }
+            MonthRow { cells, bars, bar_events: work.bar_events, bar_overflow }
         })
         .collect();
 
@@ -745,7 +768,14 @@ pub fn assemble_year_with(
 
     let suppressed = suppressed_slots(events);
 
-    let months = (1..=12u32)
+    struct MonthWork {
+        month: u32,
+        lead_blanks: usize,
+        bounds: Vec<i64>,
+        day_dates: Vec<String>,
+        has_all_day: Vec<bool>,
+    }
+    let mut month_work: Vec<MonthWork> = (1..=12u32)
         .map(|month| {
             let first = date(year as i16, month as i8, 1);
             let days_in_month = first.days_in_month() as usize;
@@ -754,52 +784,72 @@ pub fn assemble_year_with(
             // One entry per day, so it lines up with `has_all_day` exactly.
             let day_dates = column_dates(&bounds, tz);
             let lead_blanks = week_start.lead_blanks(first.weekday());
+            MonthWork {
+                month,
+                lead_blanks,
+                bounds,
+                day_dates,
+                has_all_day: vec![false; days_in_month],
+            }
+        })
+        .collect();
 
-            let mut has_all_day = vec![false; days_in_month];
+    let year_start_ms = month_work[0].bounds[0];
+    let year_end_ms = *month_work[11].bounds.last().unwrap();
 
-            for src in events {
-                // A cancelled exception exists only to record that an
-                // occurrence was deleted; see `assemble_days`.
-                if src.status == "cancelled" {
+    for src in events {
+        // A cancelled exception exists only to record that an
+        // occurrence was deleted; see `assemble_days`.
+        if src.status == "cancelled" {
+            continue;
+        }
+        // Only all-day events dot the year grid — a timed meeting is
+        // not "blocked out"; this view answers what *is*.
+        if !src.is_all_day {
+            continue;
+        }
+        for iv in occurrences_limited(src, year_start_ms, year_end_ms, YEAR_EXPAND_LIMIT) {
+            if suppressed.contains(&(src.calendar_id, src.google_id.as_str(), iv.start_ms)) {
+                continue;
+            }
+            let (first_date, last_date) = crate::write::all_day_span_dates(
+                iv.start_ms,
+                iv.end_ms,
+                &src.calendar_timezone,
+            );
+            for m in &mut month_work {
+                let m_start = m.bounds[0];
+                let m_end = *m.bounds.last().unwrap();
+                if iv.start_ms >= m_end || iv.end_ms <= m_start {
                     continue;
                 }
-                // Only all-day events dot the year grid — a timed meeting is
-                // not "blocked out"; this view answers what *is*.
-                if !src.is_all_day {
-                    continue;
-                }
-                for iv in occurrences(src, bounds[0], bounds[days_in_month]) {
-                    if suppressed.contains(&(src.calendar_id, src.google_id.as_str(), iv.start_ms)) {
-                        continue;
-                    }
-                    let (first_date, last_date) = crate::write::all_day_span_dates(
-                        iv.start_ms,
-                        iv.end_ms,
-                        &src.calendar_timezone,
-                    );
-                    for (dotted, day_date) in has_all_day.iter_mut().zip(&day_dates) {
-                        if day_date.as_str() >= first_date.as_str()
-                            && day_date.as_str() <= last_date.as_str()
-                        {
-                            *dotted = true;
-                        }
+                for (dotted, day_date) in m.has_all_day.iter_mut().zip(&m.day_dates) {
+                    if day_date.as_str() >= first_date.as_str()
+                        && day_date.as_str() <= last_date.as_str()
+                    {
+                        *dotted = true;
                     }
                 }
             }
+        }
+    }
 
-            let days = (0..days_in_month)
+    let months = month_work
+        .into_iter()
+        .map(|m| {
+            let days = (0..m.has_all_day.len())
                 .map(|d| {
-                    let start_ms = bounds[d];
+                    let start_ms = m.bounds[d];
                     YearDay {
                         start_ms,
                         day: (d + 1) as u32,
-                        has_all_day: has_all_day[d],
+                        has_all_day: m.has_all_day[d],
                         unsynced: start_ms < synced_from || start_ms >= synced_to,
                     }
                 })
                 .collect();
 
-            YearMonth { month, lead_blanks, days }
+            YearMonth { month: m.month, lead_blanks: m.lead_blanks, days }
         })
         .collect();
 
@@ -906,43 +956,56 @@ pub fn assemble_big_year_combining(
     let next_year_start_ms = local_midnight_ms(date((year + 1) as i16, 1, 1), tz);
     let suppressed = suppressed_slots(events);
 
-    let rows = (0..14)
-        .map(|r| {
-            let row_bounds = &bounds[r * 28..=r * 28 + 28];
-            let row_dates = &ribbon_dates[r * 28..r * 28 + 28];
-            let row_start = row_bounds[0];
-            let row_end = row_bounds[28];
+    struct RibbonWork {
+        pill_events: Vec<UiEvent>,
+        segments: Vec<Segment>,
+    }
+    let mut row_work: Vec<RibbonWork> = (0..14)
+        .map(|_| RibbonWork { pill_events: Vec::new(), segments: Vec::new() })
+        .collect();
 
-            let mut pill_events: Vec<UiEvent> = Vec::new();
-            let mut segments: Vec<Segment> = Vec::new();
-
-            for src in events {
-                // A cancelled exception exists only to record that an
-                // occurrence was deleted; see `assemble_days`.
-                if src.status == "cancelled" {
-                    continue;
-                }
-                // Only all-day events are drawn here, so a timed one is
-                // skipped before it is expanded, not after: a daily timed
-                // series was expanded once per row, fourteen times, and every
-                // occurrence thrown away.
-                if !src.is_all_day {
-                    continue;
-                }
-                for iv in occurrences(src, row_start, row_end) {
-                    if suppressed.contains(&(src.calendar_id, src.google_id.as_str(), iv.start_ms)) {
-                        continue;
-                    }
-                    let (start_col, end_col) = all_day_columns(src, &iv, row_dates);
-                    segments.push(Segment { idx: pill_events.len(), start_col, end_col });
-                    pill_events.push(to_ui(src, iv.start_ms, iv.end_ms));
-                }
+    let ribbon_end_ms = bounds[392];
+    for src in events {
+        // A cancelled exception exists only to record that an
+        // occurrence was deleted; see `assemble_days`.
+        if src.status == "cancelled" {
+            continue;
+        }
+        // Only all-day events are drawn here, so a timed one is
+        // skipped before it is expanded, not after: a daily timed
+        // series was expanded once per row, fourteen times, and every
+        // occurrence thrown away.
+        if !src.is_all_day {
+            continue;
+        }
+        for iv in occurrences_limited(src, bounds[0], ribbon_end_ms, BIG_YEAR_EXPAND_LIMIT) {
+            if suppressed.contains(&(src.calendar_id, src.google_id.as_str(), iv.start_ms)) {
+                continue;
             }
+            for (r, work) in row_work.iter_mut().enumerate() {
+                let row_start = bounds[r * 28];
+                let row_end = bounds[r * 28 + 28];
+                if iv.start_ms >= row_end || iv.end_ms <= row_start {
+                    continue;
+                }
+                let row_dates = &ribbon_dates[r * 28..r * 28 + 28];
+                let (start_col, end_col) = all_day_columns(src, &iv, row_dates);
+                work.segments.push(Segment { idx: work.pill_events.len(), start_col, end_col });
+                work.pill_events.push(to_ui(src, iv.start_ms, iv.end_ms));
+            }
+        }
+    }
 
-            if combine { crate::combined::combine_lanes(&mut pill_events, &mut segments); }
+    let rows = row_work
+        .into_iter()
+        .enumerate()
+        .map(|(r, mut work)| {
+            let row_bounds = &bounds[r * 28..=r * 28 + 28];
+
+            if combine { crate::combined::combine_lanes(&mut work.pill_events, &mut work.segments); }
 
             // Three lanes, matching the spec's row height.
-            let (pills, overflow) = pack_lanes(&segments, 28, GRID_LANE_CAP);
+            let (pills, overflow) = pack_lanes(&work.segments, 28, GRID_LANE_CAP);
 
             let days = (0..28)
                 .map(|c| {
@@ -955,7 +1018,7 @@ pub fn assemble_big_year_combining(
                 })
                 .collect();
 
-            RibbonRow { days, pills, pill_events, overflow }
+            RibbonRow { days, pills, pill_events: work.pill_events, overflow }
         })
         .collect();
 
@@ -2882,5 +2945,450 @@ mod all_guests_declined_tests {
     #[test]
     fn a_solo_event_is_never_marked() {
         assert!(!with(Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod hoisted_expansion_tests {
+    use super::*;
+    use crate::settings::WeekStart;
+    use jiff::civil::date;
+
+    fn series_event(
+        id: i64,
+        start_utc: i64,
+        end_utc: i64,
+        is_all_day: bool,
+        rule: &str,
+        tz: &str,
+    ) -> StoredEvent {
+        StoredEvent {
+            id,
+            calendar_id: 1,
+            google_id: format!("series-{id}"),
+            summary: Some("Repeating Span".into()),
+            location: None,
+            start_utc,
+            end_utc,
+            start_tz: tz.into(),
+            end_tz: tz.into(),
+            is_all_day,
+            recurrence: Some(rule.into()),
+            recurring_event_id: None,
+            original_start_utc: None,
+            status: "confirmed".into(),
+            self_response: Some("accepted".into()),
+            conference_uri: None,
+            color_hex: None,
+            calendar_timezone: tz.into(),
+            description: None,
+            etag: None,
+            sequence: 0,
+            organizer_email: None,
+            guests_can_modify: false,
+            transparency: "opaque".into(),
+            visibility: "default".into(),
+            attendees: Vec::new(),
+            reminders: Default::default(),
+            calendar_default_reminders: Vec::new(),
+        }
+    }
+
+    /// A single recurring occurrence that crosses a row or month boundary must
+    /// land in **every** row or month it overlaps after expansion is hoisted.
+    #[test]
+    fn a_recurring_multi_day_span_crosses_month_year_and_ribbon_boundaries() {
+        let tz = "Europe/Sofia";
+        // Friday 2026-01-02 .. Tuesday 2026-01-06 (exclusive): covers Fri..Mon
+        // every week, crossing Sunday->Monday week boundaries, Jan 30..Feb 2
+        // month boundaries, and Big Year's 28-day row 0->1 boundary (Jan 23..26).
+        let fri = local_midnight_ms(date(2026, 1, 2), tz);
+        let tue = local_midnight_ms(date(2026, 1, 6), tz);
+        let all_day = series_event(1, fri, tue, true, "RRULE:FREQ=WEEKLY", tz);
+
+        // Month: August 2026 grid row 0 ends Sun 2 Aug, row 1 starts Mon 3 Aug.
+        // The Fri 31 Jul .. Mon 3 Aug occurrence must appear in both row 0 (cols
+        // 4..=6, cont_right) and row 1 (col 0..=0, cont_left).
+        let m = assemble_month(std::slice::from_ref(&all_day), 2026, 8, tz, WeekStart::Monday);
+        assert!(
+            m.rows[0].bars.iter().any(|b| b.start_col == 4 && b.end_col == 6 && b.cont_right),
+            "row 0 must hold the Fri..Sun head with cont_right: {:?}",
+            m.rows[0].bars,
+        );
+        assert!(
+            m.rows[1].bars.iter().any(|b| b.start_col == 0 && b.end_col == 0 && b.cont_left),
+            "row 1 must hold the Monday tail with cont_left: {:?}",
+            m.rows[1].bars,
+        );
+
+        // Year: the Fri 30 Jan .. Mon 2 Feb occurrence must dot Jan 30-31 AND Feb 1-2.
+        let now = local_midnight_ms(date(2026, 6, 1), tz);
+        let y = assemble_year(std::slice::from_ref(&all_day), 2026, now, tz, WeekStart::Monday);
+        assert!(y.months[0].days[29].has_all_day, "Jan 30 must be dotted");
+        assert!(y.months[0].days[30].has_all_day, "Jan 31 must be dotted");
+        assert!(y.months[1].days[0].has_all_day, "Feb 1 must be dotted across the month boundary");
+        assert!(y.months[1].days[1].has_all_day, "Feb 2 must be dotted across the month boundary");
+
+        // Big Year: row 0 is Mon 29 Dec 2025 .. Sun 25 Jan 2026; row 1 starts
+        // Mon 26 Jan 2026. The Fri 23 Jan .. Mon 26 Jan occurrence must place a
+        // cont_right pill in row 0 (cols 25..=27) and a cont_left pill in row 1 (col 0).
+        let b = assemble_big_year(std::slice::from_ref(&all_day), 2026, now, tz, WeekStart::Monday);
+        assert!(
+            b.rows[0].pills.iter().any(|p| p.start_col == 25 && p.end_col == 27 && p.cont_right),
+            "ribbon row 0 must hold cols 25..=27 with cont_right: {:?}",
+            b.rows[0].pills,
+        );
+        assert!(
+            b.rows[1].pills.iter().any(|p| p.start_col == 0 && p.end_col == 0 && p.cont_left),
+            "ribbon row 1 must hold col 0 with cont_left: {:?}",
+            b.rows[1].pills,
+        );
+    }
+
+    /// Hoisting expansion to the full grid span must scale the expansion cap so
+    /// a dense series exceeding the single-week `EXPAND_LIMIT` (512) still
+    /// populates the final row or month.
+    #[test]
+    fn hoisted_grid_expansion_caps_cover_the_full_month_year_and_ribbon() {
+        let tz = "Europe/Sofia";
+        // Month: 42 days * 24 hours = 1,008 occurrences (> 512).
+        let aug_grid_start = local_midnight_ms(date(2026, 7, 27), tz);
+        let hourly = series_event(
+            10,
+            aug_grid_start,
+            aug_grid_start + 1_800_000,
+            false,
+            "RRULE:FREQ=HOURLY",
+            tz,
+        );
+        let m = assemble_month(&[hourly], 2026, 8, tz, WeekStart::Monday);
+        assert_eq!(
+            m.rows[5].cells[6].timed.len(),
+            24,
+            "the 42nd cell of Month must still receive all 24 hourly occurrences",
+        );
+
+        // Year and Big Year: 6-hourly rule across 392 days = 1,568 occurrences (> 512).
+        let ribbon_start = local_midnight_ms(date(2025, 12, 29), tz);
+        let dense_all_day = series_event(
+            11,
+            ribbon_start,
+            local_midnight_ms(date(2025, 12, 30), tz),
+            true,
+            "RRULE:FREQ=HOURLY;INTERVAL=6",
+            tz,
+        );
+        let now = local_midnight_ms(date(2026, 8, 1), tz);
+        let y = assemble_year(std::slice::from_ref(&dense_all_day), 2026, now, tz, WeekStart::Monday);
+        assert!(
+            y.months[11].days[30].has_all_day,
+            "31 December must still be dotted when the year exceeds 512 occurrences",
+        );
+        let b = assemble_big_year(&[dense_all_day], 2026, now, tz, WeekStart::Monday);
+        assert!(
+            !b.rows[13].pills.is_empty(),
+            "the 14th ribbon row must still receive pills when the ribbon exceeds 512 occurrences",
+        );
+    }
+}
+
+#[cfg(test)]
+mod perf_bench {
+    use super::*;
+    use crate::settings::{read_settings_with, write as write_setting, WeekStart};
+    use jiff::civil::date;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn sample_event(
+        id: i64,
+        calendar_id: i64,
+        google_id: String,
+        start_utc: i64,
+        end_utc: i64,
+        is_all_day: bool,
+    ) -> StoredEvent {
+        StoredEvent {
+            id,
+            calendar_id,
+            google_id,
+            summary: Some("Project Review & Architecture Planning".into()),
+            location: Some("Conference Room 4A".into()),
+            start_utc,
+            end_utc,
+            start_tz: "Europe/Sofia".into(),
+            end_tz: "Europe/Sofia".into(),
+            is_all_day,
+            recurrence: None,
+            recurring_event_id: None,
+            original_start_utc: None,
+            status: "confirmed".into(),
+            self_response: Some("accepted".into()),
+            conference_uri: None,
+            color_hex: Some("#5b8def".into()),
+            calendar_timezone: "Europe/Sofia".into(),
+            description: None,
+            etag: None,
+            sequence: 0,
+            organizer_email: None,
+            guests_can_modify: false,
+            transparency: "opaque".into(),
+            visibility: "default".into(),
+            attendees: Vec::new(),
+            reminders: Default::default(),
+            calendar_default_reminders: Vec::new(),
+        }
+    }
+
+    fn generated_calendar_events() -> Vec<StoredEvent> {
+        let tz = "Europe/Sofia";
+        let mut events = Vec::with_capacity(900);
+        let mut next_id = 1i64;
+
+        let timed_rules = [
+            "RRULE:FREQ=DAILY",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR",
+            "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH",
+            "RRULE:FREQ=WEEKLY;BYDAY=TH",
+            "RRULE:FREQ=MONTHLY;BYMONTHDAY=15",
+        ];
+        // 100 timed recurring series anchored across 2022–2025.
+        for i in 0..100i64 {
+            let y = 2022 + (i % 4) as i16;
+            let m = 1 + (i % 12) as i8;
+            let d = 1 + (i % 20) as i8;
+            let start = local_midnight_ms(date(y, m, d), tz) + (9 + (i % 8)) * 3_600_000;
+            let gid = format!("timed-master-{i}");
+            let rule = timed_rules[(i as usize) % timed_rules.len()];
+            let mut master = sample_event(next_id, 1 + (i % 4), gid.clone(), start, start + 3_600_000, false);
+            master.summary = Some("Engineering Sync".into());
+            master.recurrence = Some(rule.into());
+            events.push(master);
+            next_id += 1;
+
+            if i < 80 {
+                // Cancelled or moved exception in August 2026.
+                let slot = local_midnight_ms(date(2026, 8, 3 + (i % 20) as i8), tz)
+                    + (9 + (i % 8)) * 3_600_000;
+                let mut exc = sample_event(
+                    next_id,
+                    1 + (i % 4),
+                    format!("{gid}_exc"),
+                    slot + 3_600_000,
+                    slot + 7_200_000,
+                    false,
+                );
+                exc.recurring_event_id = Some(gid);
+                exc.original_start_utc = Some(slot);
+                if i % 2 == 0 {
+                    exc.status = "cancelled".into();
+                }
+                events.push(exc);
+                next_id += 1;
+            }
+        }
+
+        let all_day_rules = [
+            "RRULE:FREQ=WEEKLY;INTERVAL=2",
+            "RRULE:FREQ=MONTHLY;BYMONTHDAY=1",
+            "RRULE:FREQ=YEARLY",
+            "RRULE:FREQ=WEEKLY;BYDAY=FR",
+            "RRULE:FREQ=MONTHLY;BYDAY=1MO",
+        ];
+        // 50 all-day recurring series (single-day and multi-day) anchored across 2021–2025.
+        for i in 0..50i64 {
+            let y = 2021 + (i % 5) as i16;
+            let m = 1 + (i % 12) as i8;
+            let d = 1 + (i % 25) as i8;
+            let first = date(y, m, d);
+            let span_days = if i % 4 == 0 { 3 } else { 1 };
+            let end_date = (0..span_days).fold(first, |acc, _| acc.tomorrow().unwrap());
+            let start = local_midnight_ms(first, tz);
+            let end = local_midnight_ms(end_date, tz);
+            let gid = format!("allday-master-{i}");
+            let rule = all_day_rules[(i as usize) % all_day_rules.len()];
+            let mut master = sample_event(next_id, 1 + (i % 4), gid.clone(), start, end, true);
+            master.summary = Some("Team Offsite / Holiday".into());
+            master.recurrence = Some(rule.into());
+            events.push(master);
+            next_id += 1;
+
+            if i < 40 {
+                let exc_first = date(2026, 1 + (i % 12) as i8, 1 + (i % 25) as i8);
+                let exc_slot = local_midnight_ms(exc_first, tz);
+                let exc_end = local_midnight_ms(exc_first.tomorrow().unwrap(), tz);
+                let mut exc = sample_event(next_id, 1 + (i % 4), format!("{gid}_exc"), exc_slot, exc_end, true);
+                exc.recurring_event_id = Some(gid);
+                exc.original_start_utc = Some(exc_slot);
+                exc.status = "cancelled".into();
+                events.push(exc);
+                next_id += 1;
+            }
+        }
+
+        // 600 one-off events spread across 2026.
+        let jan1_2026 = date(2026, 1, 1);
+        for i in 0..600i64 {
+            let d = (0..(i % 365)).fold(jan1_2026, |acc, _| acc.tomorrow().unwrap());
+            let all_day = i % 5 == 0;
+            let (start, end) = if all_day {
+                let end_d = if i % 15 == 0 {
+                    d.tomorrow().unwrap().tomorrow().unwrap().tomorrow().unwrap()
+                } else {
+                    d.tomorrow().unwrap()
+                };
+                (local_midnight_ms(d, tz), local_midnight_ms(end_d, tz))
+            } else {
+                let base = local_midnight_ms(d, tz) + (8 + (i % 10)) * 3_600_000;
+                (base, base + 2_700_000)
+            };
+            events.push(sample_event(
+                next_id,
+                1 + (i % 4),
+                format!("single-{i}"),
+                start,
+                end,
+                all_day,
+            ));
+            next_id += 1;
+        }
+
+        events
+    }
+
+    /// Reproducible benchmark for `perf/core-ui` (S2 settings read, S4 fold, R1 view assembly).
+    /// Run with:
+    /// `cargo test --release -p omacal --lib perf_bench -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn bench_core_perf() {
+        // 1. S2: read_settings_with on a disk-backed WAL SQLite DB with 35 stored keys.
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite:{}", dir.path().join("bench.sqlite").display());
+        let pool = omacal_store::connect(&db_url).await.unwrap();
+        let seeded_settings = [
+            ("sync_interval_ms", "300000"),
+            ("notifications_enabled", "1"),
+            ("task_notifications_enabled", "1"),
+            ("keep_reminders_on_screen", "0"),
+            ("history_span", "24"),
+            ("list_mode", "0"),
+            ("combine_identical_events", "1"),
+            ("show_declined_events", "0"),
+            ("calendar_groups", r#"[{"name":"Work","calendarIds":[1,2]}]"#),
+            ("show_date", "1"),
+            ("menubar_day_view", "1"),
+            ("menubar_label", "1"),
+            ("menubar_join_minutes", "5"),
+            ("menubar_label_hours", "24"),
+            ("menubar_earlier", "folded"),
+            ("menubar_tomorrow", "1"),
+            ("menubar_days_ahead", "2"),
+            ("quiet_titles", r#"["Focus Time","Unavailable"]"#),
+            ("quiet_match", "exact"),
+            ("quiet_menubar", "1"),
+            ("quiet_reminders", "1"),
+            ("hour_height", "72"),
+            ("tasks_width", "300"),
+            ("fallback_reminder_minutes", "[60,10]"),
+            ("display_timezone", "Europe/Sofia"),
+            ("second_timezone", "America/New_York"),
+            ("default_calendar_id", "1"),
+            ("default_event_duration_minutes", "45"),
+            ("interface_scale_percent", "100"),
+            ("appearance_transparency_semantics", "absolute-v1"),
+            ("background_transparency", "10"),
+            ("event_transparency", "5"),
+            ("time_format", "24h"),
+            ("week_start", "monday"),
+            ("visible_hours", "8,20"),
+        ];
+        for (k, v) in seeded_settings {
+            write_setting(&pool, k, v).await.unwrap();
+        }
+        for _ in 0..20 {
+            black_box(read_settings_with(&pool, 0).await);
+        }
+        let settings_iters = 500u32;
+        let t0 = Instant::now();
+        for _ in 0..settings_iters {
+            black_box(read_settings_with(&pool, 0).await);
+        }
+        let settings_elapsed = t0.elapsed();
+
+        // 2. S4 part 1: omacal_core::fold over 15,000 summaries (90% ASCII, 10% accented Unicode).
+        let titles: Vec<String> = (0..15_000usize)
+            .map(|i| {
+                if i % 10 == 0 {
+                    format!("Garnituri ușă intrare #{i} — Élise & İstanbul Sync")
+                } else {
+                    format!("Weekly Engineering Standup #{i} - Q4 Platform & SQL Review")
+                }
+            })
+            .collect();
+        for _ in 0..10 {
+            for s in &titles {
+                black_box(omacal_core::fold(black_box(s)));
+            }
+        }
+        let fold_passes = 200u32;
+        let t1 = Instant::now();
+        for _ in 0..fold_passes {
+            for s in &titles {
+                black_box(omacal_core::fold(black_box(s)));
+            }
+        }
+        let fold_elapsed = t1.elapsed();
+
+        // 3. R1: assemble_month_combining (6 rows), assemble_year_with (12 months),
+        //    assemble_big_year_combining (14 rows).
+        let events = generated_calendar_events();
+        let tz = "Europe/Sofia";
+        let window = (
+            local_midnight_ms(date(2025, 1, 1), tz),
+            local_midnight_ms(date(2027, 6, 1), tz),
+        );
+        for _ in 0..3 {
+            black_box(assemble_month_combining(&events, 2026, 8, tz, WeekStart::Monday, true));
+            black_box(assemble_year_with(&events, 2026, tz, WeekStart::Monday, window));
+            black_box(assemble_big_year_combining(&events, 2026, tz, WeekStart::Monday, true, window));
+        }
+        let view_iters = 30u32;
+        let tm = Instant::now();
+        for _ in 0..view_iters {
+            black_box(assemble_month_combining(black_box(&events), 2026, 8, tz, WeekStart::Monday, true));
+        }
+        let month_elapsed = tm.elapsed();
+
+        let ty = Instant::now();
+        for _ in 0..view_iters {
+            black_box(assemble_year_with(black_box(&events), 2026, tz, WeekStart::Monday, window));
+        }
+        let year_elapsed = ty.elapsed();
+
+        let tb = Instant::now();
+        for _ in 0..view_iters {
+            black_box(assemble_big_year_combining(black_box(&events), 2026, tz, WeekStart::Monday, true, window));
+        }
+        let big_year_elapsed = tb.elapsed();
+
+        println!(
+            "\n=== perf_bench ===\n\
+             S2 read_settings_with ({settings_iters} calls): total {:.2} ms ({:.1} us/call)\n\
+             S4 fold 15k titles ({fold_passes} passes): total {:.2} ms ({:.3} ms/15k pass)\n\
+             R1 assemble_month_combining ({view_iters} calls): total {:.2} ms ({:.2} ms/call)\n\
+             R1 assemble_year_with ({view_iters} calls): total {:.2} ms ({:.2} ms/call)\n\
+             R1 assemble_big_year_combining ({view_iters} calls): total {:.2} ms ({:.2} ms/call)\n",
+            settings_elapsed.as_secs_f64() * 1e3,
+            settings_elapsed.as_secs_f64() * 1e6 / f64::from(settings_iters),
+            fold_elapsed.as_secs_f64() * 1e3,
+            fold_elapsed.as_secs_f64() * 1e3 / f64::from(fold_passes),
+            month_elapsed.as_secs_f64() * 1e3,
+            month_elapsed.as_secs_f64() * 1e3 / f64::from(view_iters),
+            year_elapsed.as_secs_f64() * 1e3,
+            year_elapsed.as_secs_f64() * 1e3 / f64::from(view_iters),
+            big_year_elapsed.as_secs_f64() * 1e3,
+            big_year_elapsed.as_secs_f64() * 1e3 / f64::from(view_iters),
+        );
     }
 }
