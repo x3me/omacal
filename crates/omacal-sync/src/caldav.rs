@@ -457,6 +457,7 @@ pub async fn sync_caldav_calendar(
     if supports_tasks {
         let resources = client.todos(collection_url).await?;
         let mut keep: Vec<String> = Vec::new();
+        let mut rows: Vec<omacal_store::StoredTask> = Vec::new();
         let mut skipped = 0usize;
         for res in &resources {
             // Skipped, and said so — the event branch's rule. Silently, a task
@@ -486,11 +487,18 @@ pub async fn sync_caldav_calendar(
                     now_ms,
                 );
                 keep.push(row.uid.clone());
-                omacal_store::upsert_task(pool, &row).await?;
-                outcome.upserted += 1;
+                rows.push(row);
             }
         }
-        let deleted = omacal_store::delete_tasks_not_in(pool, calendar_id, &keep).await? as usize;
+        // One transaction for the list: one commit instead of one per task,
+        // and a list replaced whole or not at all.
+        let mut tx = pool.begin().await.map_err(anyhow::Error::from)?;
+        for row in &rows {
+            omacal_store::upsert_task(&mut *tx, row).await?;
+            outcome.upserted += 1;
+        }
+        let deleted = omacal_store::delete_tasks_not_in(&mut *tx, calendar_id, &keep).await? as usize;
+        tx.commit().await.map_err(anyhow::Error::from)?;
         outcome.deleted += deleted;
         outcome.skipped += skipped;
         // One line per list actually fetched, which the ctag check above
@@ -548,6 +556,8 @@ pub async fn upsert_collections(
     calendars: &[DiscoveredCalendar],
     fallback_tz: &str,
 ) -> anyhow::Result<()> {
+    // One commit for the account's collections, not one per list.
+    let mut tx = pool.begin().await?;
     for cal in calendars {
         sqlx::query(
             "INSERT INTO calendars
@@ -571,9 +581,10 @@ pub async fn upsert_collections(
         .bind(cal.supports_events as i64)
         .bind(cal.supports_tasks as i64)
         .bind(fallback_tz)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 

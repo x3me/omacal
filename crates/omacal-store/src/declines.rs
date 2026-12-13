@@ -143,9 +143,22 @@ pub async fn dismiss_decline(
 /// about what "all" means. Returns how many were acknowledged.
 pub async fn dismiss_all_declines(pool: &SqlitePool, now_ms: i64) -> anyhow::Result<usize> {
     let all = declined_guests(pool, now_ms).await?;
+    // One commit for the lot.
+    let mut tx = pool.begin().await?;
     for d in &all {
-        dismiss_decline(pool, d.calendar_id, &d.gid, &d.email, now_ms).await?;
+        sqlx::query(
+            "INSERT INTO dismissed_declines (calendar_id, gid, email, dismissed_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (calendar_id, gid, email) DO NOTHING",
+        )
+        .bind(d.calendar_id)
+        .bind(&d.gid)
+        .bind(&d.email)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
     }
+    tx.commit().await?;
     Ok(all.len())
 }
 

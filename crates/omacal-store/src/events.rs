@@ -987,6 +987,20 @@ mod tests {
         assert!(!details.iter().any(|d| d.starts_with("SCAN e") && !d.contains("USING")), "a full scan: {joined}");
     }
 
+    /// The invitation tray's read starts from the unanswered rows, through
+    /// their own index (migration 0022), not a walk of every event.
+    #[tokio::test]
+    async fn unanswered_invitations_are_found_through_their_index() {
+        let pool = connect_memory().await.unwrap();
+        let rows = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT e.id FROM events e JOIN calendars c ON c.id = e.calendar_id
+              WHERE e.self_response = 'needsAction' AND e.status != 'cancelled' AND c.sync_enabled = 1",
+        )
+        .fetch_all(&pool).await.unwrap();
+        let plan: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
+        assert!(plan.iter().any(|d| d.contains("idx_events_needs_action")), "{plan:?}");
+    }
+
     /// **Case and accents are folded on both sides** — the column through
     /// `fold_ci`, the query through `omacal_core::fold` — so an unaccented
     /// query finds an accented title and the title is still found by its own

@@ -241,9 +241,16 @@ pub async fn dismiss_all_changes(
         .into_iter()
         .filter(|m| m.kind == kind)
         .collect();
+    // One commit for the lot.
+    let mut tx = pool.begin().await?;
     for m in &listed {
-        dismiss_change(pool, m.calendar_id, &m.gid).await?;
+        sqlx::query("UPDATE event_changes SET dismissed = 1 WHERE calendar_id = ?1 AND gid = ?2")
+            .bind(m.calendar_id)
+            .bind(&m.gid)
+            .execute(&mut *tx)
+            .await?;
     }
+    tx.commit().await?;
     Ok(listed.len())
 }
 

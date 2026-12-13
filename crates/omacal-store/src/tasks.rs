@@ -67,7 +67,10 @@ const COLS: &str = "t.id, t.calendar_id, t.uid, t.etag, t.caldav_href, t.summary
     t.priority, t.updated_at, t.raw_ics";
 
 /// Inserts or updates one task by `(calendar_id, uid)`. Returns the row id.
-pub async fn upsert_task(pool: &SqlitePool, t: &StoredTask) -> anyhow::Result<i64> {
+pub async fn upsert_task<'e, E>(exec: E, t: &StoredTask) -> anyhow::Result<i64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let id = sqlx::query_scalar(
         "INSERT INTO tasks
             (calendar_id, uid, etag, caldav_href, summary, description, due_utc,
@@ -102,7 +105,7 @@ pub async fn upsert_task(pool: &SqlitePool, t: &StoredTask) -> anyhow::Result<i6
     .bind(t.priority)
     .bind(t.updated_at)
     .bind(&t.raw_ics)
-    .fetch_one(pool)
+    .fetch_one(exec)
     .await?;
     Ok(id)
 }
@@ -110,11 +113,14 @@ pub async fn upsert_task(pool: &SqlitePool, t: &StoredTask) -> anyhow::Result<i6
 /// Removes every task of `calendar_id` whose uid is not in `keep` — the
 /// reconciliation step after a full list fetch, exactly parallel to how a
 /// windowed event sync deletes what the server no longer returns.
-pub async fn delete_tasks_not_in(
-    pool: &SqlitePool,
+pub async fn delete_tasks_not_in<'e, E>(
+    exec: E,
     calendar_id: i64,
     keep: &[String],
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<u64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     // SQLite has no array binds; build the placeholder list. `keep` is a
     // task list's worth of uids, not unbounded user input.
     let placeholders: Vec<String> = (0..keep.len()).map(|i| format!("?{}", i + 2)).collect();
@@ -130,7 +136,7 @@ pub async fn delete_tasks_not_in(
     for uid in keep {
         q = q.bind(uid);
     }
-    Ok(q.execute(pool).await?.rows_affected())
+    Ok(q.execute(exec).await?.rows_affected())
 }
 
 /// Every task the UI shows: from selected, task-capable calendars — open
