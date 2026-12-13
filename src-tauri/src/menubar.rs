@@ -53,7 +53,7 @@ pub async fn menubar_action(app: AppHandle, state: tauri::State<'_, crate::AppSt
         "preferences" => crate::tray::preferences(&app),
         "quick-add" => crate::tray::quick_add(&app),
         "sync" => { crate::sync_loop::request_now(&app); return Ok(()); },
-        "quit" => app.exit(0),
+        "quit" => crate::exit_app(&app, 0),
         "join" => {
             let now = crate::now_ms();
             let feed = crate::upcoming::current(&state.pool, now).await.map_err(|e| e.to_string())?;

@@ -56,6 +56,7 @@ mod omarchy_plugin;
 mod upcoming;
 mod update;
 mod weather;
+mod webkit_exit;
 mod write;
 
 use sqlx::SqlitePool;
@@ -1538,7 +1539,7 @@ fn single_instance_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     let mut builder = tauri_plugin_single_instance::Builder::new().callback(
         |app: &tauri::AppHandle, argv: Vec<String>, _cwd: String| {
             match tray::instance_action(&argv) {
-                tray::TrayAction::Quit => app.exit(0),
+                tray::TrayAction::Quit => exit_app(app, 0),
                 tray::TrayAction::SyncNow => sync_loop::request_now(app),
                 tray::TrayAction::OpenAt(ymd) => tray::open_at(app, &ymd),
                 tray::TrayAction::OpenFile(path) => tray::open_file(app, &path),
@@ -1648,8 +1649,11 @@ pub fn run() {
             // `--sync-now` with nothing running falls through to a normal
             // launch, which syncs on startup anyway.
             if std::env::args().any(|a| a == "--quit") {
-                std::process::exit(0);
+                exit_process(0);
             }
+
+            #[cfg(target_os = "linux")]
+            webkit_exit::spawn_signal_exit(app.handle().clone());
 
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -1948,6 +1952,9 @@ pub fn run() {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            tauri::WindowEvent::CloseRequested { .. } => {
+                exit_app(window.app_handle(), 0);
+            }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
@@ -2020,6 +2027,7 @@ pub fn run() {
             settings::open_date_format_guide,
             settings::open_notification_settings,
             settings::open_project_link,
+            settings::toggle_fullscreen,
             events::event_detail,
             events::respond_to_event,
             events::refresh_event,
@@ -2049,7 +2057,23 @@ pub fn run() {
 ///
 /// `#[cfg]` rather than `cfg!` because the variant itself exists only on
 /// macOS; everything it calls is shared code the Linux build compiles.
+/// Requests a clean application exit (`RunEvent::Exit` terminates any Linux
+/// WebKit helper children before the process leaves — #249).
+pub(crate) fn exit_app(app: &tauri::AppHandle, code: i32) {
+    app.exit(code);
+}
+
+/// Immediate process exit on paths outside the Tauri event loop, terminating
+/// any spawned Linux WebKit helper children first (#249).
+pub(crate) fn exit_process(code: i32) -> ! {
+    webkit_exit::shutdown_children_once();
+    std::process::exit(code);
+}
+
 fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
+    if let tauri::RunEvent::Exit = event {
+        webkit_exit::shutdown_children_once();
+    }
     #[cfg(target_os = "macos")]
     if let tauri::RunEvent::Reopen { .. } = event {
         let hidden = app
@@ -2060,7 +2084,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (app, event);
+    let _ = app;
 }
 
 #[cfg(test)]

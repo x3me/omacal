@@ -20,6 +20,7 @@
   import { editReach, type SendUpdates } from './eventdetail';
   import { zoneName } from './zonename.svelte';
   import { openLink } from './api';
+  import { guestRoleSuffix, isOrganizerGuest } from './organizer';
   import {
     CUSTOM_REPEAT, INTERVAL_UNITS, REPEAT_OPTIONS, WEEKDAY_OPTIONS, addGuest, endAfterStart, isAddress,
     isCalendarAddress, mailableGuests, normalizedWeeklyDays, onlyShowAsChanged, previewSpan, removableGuest,
@@ -1153,8 +1154,9 @@
       <ul>
         {#each value.guests as g (g.email)}
           {@const isSelf = g.email.toLowerCase() === (value.selfEmail ?? '').toLowerCase()}
+          {@const isOrg = isOrganizerGuest(g.email, value.organizerEmail)}
           <li class="guest" data-guest={g.email}>
-            <span class="addr" title={g.email}>{g.email}{isSelf ? ' (you)' : ''}</span>
+            <span class="addr" title={g.email}>{g.email}{guestRoleSuffix(isSelf, isOrg)}</span>
             {#if provider === 'caldav'}
               <!-- §114: `CN` is separate from the address, and on an address
                    with no readable half (`urn:uuid:…`) it is the only thing

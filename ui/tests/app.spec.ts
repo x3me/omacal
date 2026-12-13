@@ -7017,6 +7017,76 @@ test.describe('App: the keyboard sheet', () => {
     // green. This runs under webkit too, which is where the bug lives.
     await expect(page.getByRole('searchbox', { name: 'Search events and tasks' })).toHaveValue('');
   });
+
+  test('F11 toggles full screen on and off (#241)', async ({ page }) => {
+    await openApp(page);
+    expect(await page.evaluate(() => window.__harness.isFullscreen())).toBe(false);
+
+    await page.keyboard.press('F11');
+    await expect.poll(() => page.evaluate(() => window.__harness.isFullscreen())).toBe(true);
+
+    await page.keyboard.press('F11');
+    await expect.poll(() => page.evaluate(() => window.__harness.isFullscreen())).toBe(false);
+    const count = await page.evaluate(() =>
+      window.__harness.calls.filter((c) => c.cmd === 'toggle_fullscreen').length,
+    );
+    expect(count).toBe(2);
+  });
+
+  test('Ctrl+F and Meta+F open search even from an input, while /, F1 and F11 are not stolen (#242)', async ({ page }) => {
+    await openApp(page);
+
+    await page.keyboard.press('Control+f');
+    const search = page.getByRole('dialog', { name: 'Search' });
+    await expect(search).toBeVisible();
+    await expect(page.getByRole('searchbox', { name: 'Search events and tasks' })).toHaveValue('');
+    await page.keyboard.press('Escape');
+    await expect(search).toHaveCount(0);
+
+    await page.keyboard.press('Meta+f');
+    await expect(search).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(search).toHaveCount(0);
+
+    // Focus a real non-modal text input in the Tasks sidebar.
+    await page.keyboard.press('x');
+    const taskInput = page.getByRole('textbox', { name: 'New task title' });
+    await taskInput.click();
+    await page.keyboard.type('/');
+    await page.keyboard.press('F1');
+    await page.keyboard.press('F11');
+
+    await expect(taskInput).toHaveValue('/');
+    await expect(search).toHaveCount(0);
+    await expect(page.getByRole('dialog', { name: 'Settings' })).toHaveCount(0);
+    expect(await page.evaluate(() => window.__harness.isFullscreen())).toBe(false);
+
+    // Ctrl+F IS claimed while typing in that input.
+    await page.keyboard.press('Control+f');
+    await expect(search).toBeVisible();
+  });
+
+  test('F1 opens About and its Keyboard shortcuts button opens the ? list (#243, #244)', async ({ page }) => {
+    await openApp(page);
+    await page.keyboard.press('F1');
+
+    const settings = page.getByRole('dialog', { name: 'Settings' });
+    await expect(settings).toBeVisible();
+    await expect(settings.getByRole('tab', { name: 'About' })).toHaveAttribute('aria-selected', 'true');
+    const aboutPane = settings.getByRole('tabpanel', { name: 'About' });
+    await expect(aboutPane).toBeVisible();
+
+    await aboutPane.getByRole('button', { name: 'Keyboard shortcuts' }).click();
+    await expect(settings).toHaveCount(0);
+    await expect(sheet(page)).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(sheet(page)).toHaveCount(0);
+
+    // Subsequent Ctrl+, still lands on General rather than staying stuck on About.
+    await page.keyboard.press('Control+Comma');
+    await expect(settings.getByRole('tab', { name: 'General' })).toHaveAttribute('aria-selected', 'true');
+  });
 });
 
 /**

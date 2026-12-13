@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test';
-import { isMachineAddress } from '../src/lib/organizer';
+import {
+  guestRoleSuffix, humanOrganizerEmail, isMachineAddress, isOrganizerGuest,
+} from '../src/lib/organizer';
 
 // `isMachineAddress` as a table, in Node and without a browser context — the
 // same arrangement as `ink.spec.ts`, for the same reason. What the *popover*
@@ -44,5 +46,22 @@ test.describe('isMachineAddress', () => {
     ]) {
       expect(isMachineAddress(email), email).toBe(false);
     }
+  });
+
+  test('humanOrganizerEmail, isOrganizerGuest and guestRoleSuffix format guest roles', async () => {
+    expect(humanOrganizerEmail(null)).toBeNull();
+    expect(humanOrganizerEmail('   ')).toBeNull();
+    expect(humanOrganizerEmail('c_4a@resource.calendar.google.com')).toBeNull();
+    expect(humanOrganizerEmail('c_ea77@group.calendar.google.com')).toBeNull();
+    expect(humanOrganizerEmail('  ana@x.com  ')).toBe('ana@x.com');
+
+    expect(isOrganizerGuest('ANA@x.com', 'ana@x.com')).toBe(true);
+    expect(isOrganizerGuest('me@x.com', 'ana@x.com')).toBe(false);
+    expect(isOrganizerGuest('c_4a@resource.calendar.google.com', 'c_4a@resource.calendar.google.com')).toBe(false);
+
+    expect(guestRoleSuffix(false, false)).toBe('');
+    expect(guestRoleSuffix(true, false)).toBe(' (you)');
+    expect(guestRoleSuffix(false, true)).toBe(' (organizer)');
+    expect(guestRoleSuffix(true, true)).toBe(' (you, organizer)');
   });
 });
