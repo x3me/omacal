@@ -35,7 +35,7 @@ fn is_diacritic(c: char) -> bool {
 /// or an Arabic harakah is left alone (see [`is_diacritic`]). Characters that do
 /// not decompose at all — Turkish `ı`, `ß`, `ł`, `ø` — keep their identity:
 /// this is not `deunicode`, and it does not transliterate.
-pub fn fold(s: &str) -> String {
+fn fold_unicode(s: &str) -> String {
     s.nfc()
         .flat_map(char::to_lowercase)
         .nfd()
@@ -43,9 +43,18 @@ pub fn fold(s: &str) -> String {
         .collect()
 }
 
+pub fn fold(s: &str) -> String {
+    // Pure ASCII carries no combining marks, is already both NFC and NFD, and
+    // Unicode lowercasing over U+0000..=U+007F maps only 'A'..='Z' to 'a'..='z'.
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    fold_unicode(s)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::fold;
+    use super::{fold, fold_unicode};
 
     #[test]
     fn accents_fold_away() {
@@ -94,5 +103,30 @@ mod tests {
         assert_eq!(fold("й"), "и");
         assert_eq!(fold("ё"), "е");
         assert_eq!(fold("Йогурт"), "иогурт");
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_full_unicode_fold() {
+        for b in 0u8..=127u8 {
+            let ch = (b as char).to_string();
+            assert_eq!(fold(&ch), fold_unicode(&ch), "ASCII byte {b:#04x}");
+        }
+        let all_ascii: String = (0u8..=127u8).map(char::from).collect();
+        assert_eq!(fold(&all_ascii), fold_unicode(&all_ascii));
+        assert_eq!(fold(""), "");
+        assert_eq!(fold("1:1 w/ Plamen [Q4] - SYNC_2026!"), "1:1 w/ plamen [q4] - sync_2026!");
+
+        for (mixed, expected) in [
+            ("Cafe\u{0301} Review", "cafe review"),
+            ("E\u{0301}lise & A\u{030A}ngstro\u{0308}m", "elise & angstrom"),
+            ("Garnituri ușă intrare #42", "garnituri usa intrare #42"),
+            ("İstanbul & ı", "istanbul & ı"),
+            ("Straße 12", "straße 12"),
+            ("Sprint Йогурт", "sprint иогурт"),
+            ("Check दिल vs दाल", "check दिल vs दाल"),
+        ] {
+            assert_eq!(fold(mixed), fold_unicode(mixed), "mixed {mixed:?}");
+            assert_eq!(fold(mixed), expected, "expected fold for {mixed:?}");
+        }
     }
 }

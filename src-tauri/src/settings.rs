@@ -892,10 +892,9 @@ const MAX_CALENDAR_GROUP_NAME: usize = 60;
 /// The stored groups, or none when the row is absent or is not what
 /// [`validate_calendar_groups`] would have written — a hand-edited row must
 /// land on "no groups", not on a broken switcher.
-async fn calendar_groups(pool: &SqlitePool) -> Vec<CalendarGroup> {
-    read(pool, CALENDAR_GROUPS_KEY)
-        .await
-        .and_then(|v| serde_json::from_str(&v).ok())
+fn parse_calendar_groups(stored: Option<&str>) -> Vec<CalendarGroup> {
+    stored
+        .and_then(|v| serde_json::from_str(v).ok())
         .unwrap_or_default()
 }
 
@@ -947,6 +946,19 @@ pub(crate) async fn write(pool: &SqlitePool, key: &str, value: &str) -> anyhow::
     Ok(())
 }
 
+async fn read_all(pool: &SqlitePool) -> std::collections::HashMap<String, String> {
+    use sqlx::Row;
+    sqlx::query("SELECT key, value FROM settings")
+        .fetch_all(pool)
+        .await
+        .map(|rows| {
+            rows.into_iter()
+                .map(|r| (r.get::<String, _>(0), r.get::<String, _>(1)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Reads one percentage under either side of the one-time semantics change,
 /// against the desktop's `baseline` ([`appearance_baseline`]).
 ///
@@ -955,7 +967,7 @@ pub(crate) async fn write(pool: &SqlitePool, key: &str, value: &str) -> anyhow::
 /// `baseline + round(legacy * (100 - baseline) / 100)`, which off Omarchy is
 /// the value itself. New rows are already absolute. Garbage on either side
 /// lands on the baseline, never on an extreme.
-fn appearance_transparency(stored: Option<String>, absolute: bool, baseline: u8) -> u8 {
+fn appearance_transparency(stored: Option<&str>, absolute: bool, baseline: u8) -> u8 {
     let fallback = if absolute { baseline } else { 0 };
     let value = stored
         .and_then(|v| v.parse::<u8>().ok())
@@ -973,7 +985,7 @@ fn surface_percentage(value: f64, cap: f64) -> f64 {
     (value.min(cap) * 10.0).round() / 10.0
 }
 
-fn read_surface(stored: Option<String>, absolute: bool, baseline: u8, cap: f64) -> f64 {
+fn read_surface(stored: Option<&str>, absolute: bool, baseline: u8, cap: f64) -> f64 {
     if !absolute { return surface_percentage(appearance_transparency(stored, false, baseline) as f64, cap); }
     let value = stored.and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
@@ -993,40 +1005,47 @@ pub async fn read_settings(pool: &SqlitePool) -> AppSettings {
 /// [`read_settings`] with the appearance baseline supplied, so a test can
 /// tell the Omarchy story and the other one on whichever host runs it.
 pub(crate) async fn read_settings_with(pool: &SqlitePool, baseline: u8) -> AppSettings {
-    let (visible_start_hour, visible_end_hour) = visible_hours(pool).await;
-    let auto = auto_pair(pool).await;
-    let absolute_transparency = read(pool, APPEARANCE_TRANSPARENCY_SEMANTICS_KEY)
-        .await
-        .as_deref()
-        == Some(ABSOLUTE_TRANSPARENCY_SEMANTICS);
+    let stored = read_all(pool).await;
+    settings_from_map(&stored, baseline)
+}
+
+fn settings_from_map(
+    stored: &std::collections::HashMap<String, String>,
+    baseline: u8,
+) -> AppSettings {
+    let get = |key: &str| stored.get(key).map(String::as_str);
+    let (visible_start_hour, visible_end_hour) = parse_visible_hours(get(VISIBLE_HOURS_KEY));
+    let auto = crate::theme::AutoPair::from_stored(
+        get(AUTO_LIGHT_THEME_KEY),
+        get(AUTO_DARK_THEME_KEY),
+    );
+    let absolute_transparency =
+        get(APPEARANCE_TRANSPARENCY_SEMANTICS_KEY) == Some(ABSOLUTE_TRANSPARENCY_SEMANTICS);
     let background_transparency = read_surface(
-        read(pool, BACKGROUND_TRANSPARENCY_KEY).await, absolute_transparency, baseline, 50.0,
+        get(BACKGROUND_TRANSPARENCY_KEY), absolute_transparency, baseline, 50.0,
     );
     AppSettings {
-        sync_interval_ms: read(pool, SYNC_INTERVAL_KEY)
-            .await
+        sync_interval_ms: get(SYNC_INTERVAL_KEY)
             .and_then(|v| v.parse().ok())
             .unwrap_or(crate::sync_loop::DEFAULT_INTERVAL_MS),
         // **Reminders are on unless somebody turned them off.** The opposite
         // default would mean a fresh install silently firing nothing, which
         // looks exactly like the notification transport being broken — and on
         // macOS, where it may genuinely be, the two would be indistinguishable.
-        notifications_enabled: read(pool, NOTIFICATIONS_KEY)
-            .await
+        notifications_enabled: get(NOTIFICATIONS_KEY)
             .map(|v| v != "0")
             .unwrap_or(true),
         // On unless turned off, `notifications_enabled`'s polarity and its
         // reasoning: a task that never speaks is indistinguishable from a
         // broken transport.
-        task_notifications_enabled: read(pool, TASK_NOTIFICATIONS_KEY)
-            .await
+        task_notifications_enabled: get(TASK_NOTIFICATIONS_KEY)
             .map(|v| v != "0")
             .unwrap_or(true),
         // Off unless turned on: only an exact "1" holds reminders on screen,
         // so a stray value keeps today's behaviour.
-        keep_reminders_on_screen: read(pool, KEEP_REMINDERS_KEY).await.as_deref() == Some("1"),
+        keep_reminders_on_screen: get(KEEP_REMINDERS_KEY) == Some("1"),
         min_sync_interval_ms: crate::sync_loop::MIN_INTERVAL_MS,
-        history_span: history_months(pool).await,
+        history_span: parse_history_months(get(HISTORY_SPAN_KEY)),
         // **The grid is what a calendar looks like until somebody says
         // otherwise**, so the absent row reads as off — the opposite polarity
         // to `notifications_enabled` above, and for the opposite reason. A
@@ -1036,30 +1055,30 @@ pub(crate) async fn read_settings_with(pool: &SqlitePool, baseline: u8) -> AppSe
         // `== "1"` rather than `!= "0"`, so a value from a future version or a
         // hand-edited row lands on that same default rather than silently
         // turning the calendar into a list.
-        list_mode: read(pool, LIST_MODE_KEY).await.map(|v| v == "1").unwrap_or(false),
-        combine_identical_events: combine_identical_events(pool).await,
-        show_declined_events: show_declined_events(pool).await,
-        calendar_groups: calendar_groups(pool).await,
+        list_mode: get(LIST_MODE_KEY).map(|v| v == "1").unwrap_or(false),
+        combine_identical_events: parse_combine_identical_events(get(COMBINE_IDENTICAL_EVENTS_KEY)),
+        show_declined_events: parse_show_declined_events(get(SHOW_DECLINED_EVENTS_KEY)),
+        calendar_groups: parse_calendar_groups(get(CALENDAR_GROUPS_KEY)),
         // The mark unless the row says otherwise, for `list_mode`'s reason:
         // a hand-edited value must land on what the app has always drawn.
-        show_date: read(pool, SHOW_DATE_KEY).await.map(|v| v == "1").unwrap_or(false),
-        menubar_day_view: read(pool, MENUBAR_DAY_VIEW_KEY).await.as_deref() == Some("1"),
-        menubar_label: read(pool, MENUBAR_LABEL_KEY).await.as_deref() != Some("0"),
-        menubar_join_minutes: read(pool, MENUBAR_JOIN_MINUTES_KEY).await
+        show_date: get(SHOW_DATE_KEY).map(|v| v == "1").unwrap_or(false),
+        menubar_day_view: get(MENUBAR_DAY_VIEW_KEY) == Some("1"),
+        menubar_label: get(MENUBAR_LABEL_KEY) != Some("0"),
+        menubar_join_minutes: get(MENUBAR_JOIN_MINUTES_KEY)
             .and_then(|v| v.parse().ok()).filter(|v| *v <= 60).unwrap_or(5),
-        menubar_label_hours: read(pool, MENUBAR_LABEL_HOURS_KEY).await
+        menubar_label_hours: get(MENUBAR_LABEL_HOURS_KEY)
             .and_then(|v| v.parse().ok()).filter(|v| LABEL_HOURS.contains(v)).unwrap_or(DEFAULT_LABEL_HOURS),
-        menubar_earlier: match read(pool, MENUBAR_EARLIER_KEY).await.as_deref() {
+        menubar_earlier: match get(MENUBAR_EARLIER_KEY) {
             Some("off") => MenubarEarlier::Off,
             _ => MenubarEarlier::Folded,
         },
-        menubar_tomorrow: read(pool, MENUBAR_TOMORROW_KEY).await.as_deref() != Some("0"),
-        menubar_days_ahead: read(pool, MENUBAR_DAYS_AHEAD_KEY).await
+        menubar_tomorrow: get(MENUBAR_TOMORROW_KEY) != Some("0"),
+        menubar_days_ahead: get(MENUBAR_DAYS_AHEAD_KEY)
             .and_then(|v| v.parse().ok()).filter(|v| *v <= 6).unwrap_or(0),
-        quiet_titles: quiet_titles_stored(pool).await,
-        quiet_match: quiet_match_stored(pool).await,
-        quiet_menubar: read(pool, QUIET_MENUBAR_KEY).await.as_deref() != Some("0"),
-        quiet_reminders: read(pool, QUIET_REMINDERS_KEY).await.as_deref() != Some("0"),
+        quiet_titles: parse_quiet_titles(get(QUIET_TITLES_KEY)),
+        quiet_match: parse_quiet_match(get(QUIET_MATCH_KEY)),
+        quiet_menubar: get(QUIET_MENUBAR_KEY) != Some("0"),
+        quiet_reminders: get(QUIET_REMINDERS_KEY) != Some("0"),
         // **Clamped, not discarded.** A number outside the range is still an
         // answer to "how tall do you like your hours" — when the floor rose
         // from 30 to 48, discarding sent everyone who had zoomed out past it
@@ -1067,14 +1086,12 @@ pub(crate) async fn read_settings_with(pool: &SqlitePool, baseline: u8) -> AppSe
         // the floor is. Only an unparseable or absent value takes the
         // default. (A hand-edited value still lands on something the app
         // draws, which is what the rule above this one is for.)
-        hour_height: read(pool, HOUR_HEIGHT_KEY)
-            .await
+        hour_height: get(HOUR_HEIGHT_KEY)
             .and_then(|v| v.parse::<i64>().ok())
             .map(|px| px.clamp(HOUR_HEIGHT_MIN, HOUR_HEIGHT_MAX))
             .unwrap_or(HOUR_HEIGHT_DEFAULT),
         // Same rule, same reasons, for the sidebar's width (#130).
-        tasks_width: read(pool, TASKS_WIDTH_KEY)
-            .await
+        tasks_width: get(TASKS_WIDTH_KEY)
             .and_then(|v| v.parse::<i64>().ok())
             .map(|px| px.clamp(TASKS_WIDTH_MIN, TASKS_WIDTH_MAX))
             .unwrap_or(TASKS_WIDTH_DEFAULT),
@@ -1083,48 +1100,45 @@ pub(crate) async fn read_settings_with(pool: &SqlitePool, baseline: u8) -> AppSe
         // calendars, and an empty default would leave a fresh install with
         // exactly that surprise. `[]` stored is a real choice — the feature
         // off — and survives; only an absent or unparseable row lands here.
-        fallback_reminder_minutes: read(pool, FALLBACK_KEY)
-            .await
-            .and_then(|v| serde_json::from_str(&v).ok())
+        fallback_reminder_minutes: get(FALLBACK_KEY)
+            .and_then(|v| serde_json::from_str(v).ok())
             .unwrap_or_else(|| vec![60, 10]),
         // Empty and absent both mean "system": the row is written as "" to
         // clear, and a blank zone name is nothing anyone chose.
-        display_timezone: read(pool, DISPLAY_TZ_KEY)
-            .await
-            .filter(|v| !v.trim().is_empty()),
+        display_timezone: get(DISPLAY_TZ_KEY)
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_string),
         // Not read from the row above: "system" is only a name once the
         // process has resolved it, and a display zone that failed to apply
         // would otherwise be reported as the zone on screen when it is not.
         effective_timezone: crate::effective_timezone(),
         // Same convention: "" is the feature off, which is the fresh-install
         // state and not an error.
-        second_timezone: read(pool, SECOND_TZ_KEY)
-            .await
-            .filter(|v| !v.trim().is_empty()),
+        second_timezone: get(SECOND_TZ_KEY)
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_string),
         // Absent, cleared ("" — see `set_default_calendar`) and garbage all
         // read as `None`: the old rule, never an error.
-        default_calendar_id: read(pool, DEFAULT_CALENDAR_KEY)
-            .await
+        default_calendar_id: get(DEFAULT_CALENDAR_KEY)
             .and_then(|v| v.parse().ok()),
-        default_event_duration_minutes: read(pool, DEFAULT_EVENT_DURATION_KEY)
-            .await
+        default_event_duration_minutes: get(DEFAULT_EVENT_DURATION_KEY)
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&minutes| minutes > 0)
             .unwrap_or(60),
-        interface_scale_percent: interface_scale(pool).await,
+        interface_scale_percent: parse_interface_scale(get(INTERFACE_SCALE_KEY)),
         // These are absolute percentages now. Before `absolute-v1`, stored
         // values meant "extra alpha after Omarchy's 4% baseline"; lazily
         // translate those rows so an old 0 opens at 4 instead of changing the
         // user's appearance. The next write stores the marker atomically.
         background_transparency,
-        inactive_background_transparency: read(pool, INACTIVE_BACKGROUND_TRANSPARENCY_KEY).await
+        inactive_background_transparency: get(INACTIVE_BACKGROUND_TRANSPARENCY_KEY)
             .and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
             .map(|v| surface_percentage(v, 50.0)).unwrap_or(background_transparency),
         event_transparency: read_surface(
-            read(pool, EVENT_TRANSPARENCY_KEY).await, absolute_transparency, baseline, 25.0,
+            get(EVENT_TRANSPARENCY_KEY), absolute_transparency, baseline, 25.0,
         ),
         transparent_window: cfg!(target_os = "linux"),
-        event_corner_style: match read(pool, EVENT_CORNER_STYLE_KEY).await.as_deref() {
+        event_corner_style: match get(EVENT_CORNER_STYLE_KEY) {
             Some("square") => EventCornerStyle::Square,
             _ => EventCornerStyle::Rounded,
         },
@@ -1132,44 +1146,50 @@ pub(crate) async fn read_settings_with(pool: &SqlitePool, baseline: u8) -> AppSe
         // takes and for the same reason: absent, garbage, and a value written
         // by some future version all land on the format the app has always
         // drawn, rather than on the one nobody asked for.
-        menubar_date_format: match read(pool, MENUBAR_DATE_FORMAT_KEY).await { Some(v) => v, None => if read(pool, SHOW_DATE_KEY).await.is_some() { "custom".into() } else { "general".into() } },
-        menubar_label_format: read(pool, MENUBAR_LABEL_FORMAT_KEY).await.unwrap_or_else(|| DEFAULT_MENU_LABEL.into()),
-        menubar_date_custom: read(pool, MENUBAR_DATE_CUSTOM_KEY).await.unwrap_or_else(|| "%-d".into()),
-        date_format: read(pool, DATE_FORMAT_KEY).await.and_then(|v| serde_json::from_value(serde_json::Value::String(v)).ok()).unwrap_or(DateFormat::Locale),
+        menubar_date_format: match get(MENUBAR_DATE_FORMAT_KEY) {
+            Some(v) => v.to_string(),
+            None => if get(SHOW_DATE_KEY).is_some() { "custom".into() } else { "general".into() },
+        },
+        menubar_label_format: get(MENUBAR_LABEL_FORMAT_KEY)
+            .map(str::to_string)
+            .unwrap_or_else(|| DEFAULT_MENU_LABEL.into()),
+        menubar_date_custom: get(MENUBAR_DATE_CUSTOM_KEY)
+            .map(str::to_string)
+            .unwrap_or_else(|| "%-d".into()),
+        date_format: get(DATE_FORMAT_KEY)
+            .and_then(|v| serde_json::from_value(serde_json::Value::String(v.to_string())).ok())
+            .unwrap_or(DateFormat::Locale),
         desktop: if cfg!(target_os = "macos") { "macos" } else if crate::theme::omarchy_theme_dir().is_some() { "omarchy" } else { "linux" }.into(),
-        time_format: read(pool, TIME_FORMAT_KEY)
-            .await
+        time_format: get(TIME_FORMAT_KEY)
             .map(|v| if v == "12h" { TimeFormat::H12 } else { TimeFormat::H24 })
             .unwrap_or(TimeFormat::H24),
         // Week is the view every existing install already opens on; absent,
         // garbage, or a spelling only a future version writes all land there
         // rather than on a switcher slot nobody chose.
-        default_view: parse_default_view(read(pool, DEFAULT_VIEW_KEY).await.as_deref()),
+        default_view: parse_default_view(get(DEFAULT_VIEW_KEY)),
         // Opt-in, `week_starts_today`'s reason and polarity: absent, garbage
         // and a future spelling all keep the fixed `default_view` in force.
-        default_view_follows_last: read(pool, DEFAULT_VIEW_FOLLOWS_LAST_KEY)
-            .await
+        default_view_follows_last: get(DEFAULT_VIEW_FOLLOWS_LAST_KEY)
             .map(|v| v == "1")
             .unwrap_or(false),
         // Same fallback as `default_view`, for the same reason: nothing has
         // been recorded yet reads as the view every install already opens
         // on, not as an error.
-        last_view: parse_default_view(read(pool, LAST_VIEW_KEY).await.as_deref()),
-        task_sort: parse_task_sort(read(pool, TASK_SORT_KEY).await.as_deref()),
+        last_view: parse_default_view(get(LAST_VIEW_KEY)),
+        task_sort: parse_task_sort(get(TASK_SORT_KEY)),
         // Same polarity rule as its two neighbours: only the two spellings
         // this version writes move the setting, and everything else — absent,
         // hand-edited, or written by a version that learned a fourth day —
         // lands on the week omacal has always drawn.
-        week_start: match read(pool, WEEK_START_KEY).await.as_deref() {
+        week_start: match get(WEEK_START_KEY) {
             Some("sunday") => WeekStart::Sunday,
             Some("saturday") => WeekStart::Saturday,
             _ => WeekStart::Monday,
         },
-        show_week_numbers: read(pool, SHOW_WEEK_NUMBERS_KEY).await.map(|v| v == "1").unwrap_or(false),
+        show_week_numbers: get(SHOW_WEEK_NUMBERS_KEY).map(|v| v == "1").unwrap_or(false),
         // Opt-in, like list mode: absent, garbage and a future spelling keep
         // the calendar-aligned week the app has always drawn.
-        week_starts_today: read(pool, WEEK_STARTS_TODAY_KEY)
-            .await
+        week_starts_today: get(WEEK_STARTS_TODAY_KEY)
             .map(|v| v == "1")
             .unwrap_or(false),
         // The select offers exactly these three. A row edited by hand must not
@@ -1177,9 +1197,9 @@ pub(crate) async fn read_settings_with(pool: &SqlitePool, baseline: u8) -> AppSe
         // return to the old seven-day shape.
         visible_start_hour,
         visible_end_hour,
-        visible_hours_fit: read(pool, VISIBLE_HOURS_FIT_KEY).await.map(|v| v == "1").unwrap_or(false),
-        hide_weekends: read(pool, HIDE_WEEKENDS_KEY).await.map(|v| v == "1").unwrap_or(false),
-        week_view_days: match read(pool, WEEK_VIEW_DAYS_KEY).await.as_deref() {
+        visible_hours_fit: get(VISIBLE_HOURS_FIT_KEY).map(|v| v == "1").unwrap_or(false),
+        hide_weekends: get(HIDE_WEEKENDS_KEY).map(|v| v == "1").unwrap_or(false),
+        week_view_days: match get(WEEK_VIEW_DAYS_KEY) {
             Some("3") => 3,
             Some("5") => 5,
             _ => 7,
@@ -1187,12 +1207,12 @@ pub(crate) async fn read_settings_with(pool: &SqlitePool, baseline: u8) -> AppSe
         // Same polarity as `notifications_enabled`, same reason: absent and
         // garbage both keep the icon — losing the quit affordance must take
         // an explicit "0", never a typo.
-        tray_icon: read(pool, TRAY_ICON_KEY).await.map(|v| v != "0").unwrap_or(true),
-        quit_on_close: quit_on_close(pool).await,
-        appearance: appearance(pool).await,
+        tray_icon: get(TRAY_ICON_KEY).map(|v| v != "0").unwrap_or(true),
+        quit_on_close: parse_quit_on_close(get(QUIT_ON_CLOSE_KEY)),
+        appearance: parse_appearance(get(APPEARANCE_KEY)),
         auto_light_theme: auto.light(),
         auto_dark_theme: auto.dark(),
-        use_omarchy_font: use_omarchy_font(pool).await,
+        use_omarchy_font: parse_use_omarchy_font(get(USE_OMARCHY_FONT_KEY)),
         // `None` is an absence, not a default: on macOS the frame is the
         // system's, and a row that does nothing is worse than no row.
         // `cfg!` rather than `#[cfg]` so both arms compile on the
@@ -1200,7 +1220,7 @@ pub(crate) async fn read_settings_with(pool: &SqlitePool, baseline: u8) -> AppSe
         window_frame: if cfg!(target_os = "macos") {
             None
         } else {
-            Some(window_frame(pool).await)
+            Some(parse_window_frame(get(WINDOW_FRAME_KEY)))
         },
         // Same "only a spelling this version writes moves the setting" rule
         // as its three neighbours, and here it is load bearing twice over:
@@ -1208,25 +1228,23 @@ pub(crate) async fn read_settings_with(pool: &SqlitePool, baseline: u8) -> AppSe
         // *have* the launch entry already — landing them anywhere but `Open`
         // would change what their machine does at the next login, which is
         // precisely the silent change this setting exists to stop.
-        start_on_login: start_on_login(pool).await,
-        start_on_login_asked: read(pool, AUTOSTART_ASKED_KEY).await.as_deref() == Some("1"),
+        start_on_login: parse_start_on_login(get(AUTOSTART_KEY)),
+        start_on_login_asked: get(AUTOSTART_ASKED_KEY) == Some("1"),
         // `notifications_enabled`'s polarity and reasoning: on unless
         // somebody turned it off.
-        weather_enabled: weather_enabled(pool).await,
-        weather_location: read(pool, crate::weather::LOCATION_KEY)
-            .await
-            .as_deref()
+        weather_enabled: parse_weather_enabled(get(WEATHER_KEY)),
+        weather_location: get(crate::weather::LOCATION_KEY)
             .and_then(crate::weather::parse_omarchy_location)
             .map(|(_, name)| name),
         // Off unless this version wrote `"1"`: every install that predates
         // the setting must keep sending only an IP to the weather service,
         // not typed locations to a third party.
-        photon_places: photon_places(pool).await,
-        update_check: update_check(pool).await,
+        photon_places: parse_photon_places(get(PHOTON_PLACES_KEY)),
+        update_check: parse_update_check(get(UPDATE_CHECK_KEY)),
         // Same "only a spelling this version writes moves the setting" rule
         // as `week_start`: absent, garbage and a future spelling all land on
         // Celsius, the unit omacal has always drawn.
-        temperature_unit: match read(pool, TEMPERATURE_UNIT_KEY).await.as_deref() {
+        temperature_unit: match get(TEMPERATURE_UNIT_KEY) {
             Some("fahrenheit") => TemperatureUnit::Fahrenheit,
             _ => TemperatureUnit::Celsius,
         },
@@ -1346,8 +1364,12 @@ pub fn restart_app(app: tauri::AppHandle) {
 
 /// The one settings read the weather loop repeats every tick, named so the
 /// loop and `read_settings` cannot disagree on default or polarity.
+fn parse_weather_enabled(stored: Option<&str>) -> bool {
+    stored.map(|v| v != "0").unwrap_or(true)
+}
+
 pub(crate) async fn weather_enabled(pool: &SqlitePool) -> bool {
-    read(pool, WEATHER_KEY).await.map(|v| v != "0").unwrap_or(true)
+    parse_weather_enabled(read(pool, WEATHER_KEY).await.as_deref())
 }
 
 /// Photon place suggestions, named for [`weather_enabled`]'s reason:
@@ -1357,11 +1379,14 @@ pub(crate) async fn weather_enabled(pool: &SqlitePool) -> bool {
 /// typed location sent off-machine is not.
 /// Whether the update check may run, named for [`weather_enabled`]'s reason:
 /// the update loop and `read_settings` must agree on default and polarity.
-pub(crate) async fn update_check(pool: &SqlitePool) -> bool {
-    read(pool, UPDATE_CHECK_KEY)
-        .await
+fn parse_update_check(stored: Option<&str>) -> bool {
+    stored
         .map(|v| v == "1")
         .unwrap_or_else(|| update_check_default(std::env::var_os("FLATPAK_ID").is_some()))
+}
+
+pub(crate) async fn update_check(pool: &SqlitePool) -> bool {
+    parse_update_check(read(pool, UPDATE_CHECK_KEY).await.as_deref())
 }
 
 /// The update check's default before the user has chosen. On, except inside
@@ -1374,8 +1399,12 @@ pub(crate) fn update_check_default(in_flatpak: bool) -> bool {
     !in_flatpak
 }
 
+fn parse_photon_places(stored: Option<&str>) -> bool {
+    stored.map(|v| v == "1").unwrap_or(false)
+}
+
 pub(crate) async fn photon_places(pool: &SqlitePool) -> bool {
-    read(pool, PHOTON_PLACES_KEY).await.map(|v| v == "1").unwrap_or(false)
+    parse_photon_places(read(pool, PHOTON_PLACES_KEY).await.as_deref())
 }
 
 /// Which palette to wear (issue #30), named for [`weather_enabled`]'s reason:
@@ -1385,12 +1414,14 @@ pub(crate) async fn photon_places(pool: &SqlitePool) -> bool {
 ///
 /// Absent, garbage and a spelling a future version writes all resolve to
 /// `Auto` — the behaviour every installed copy already has.
-pub(crate) async fn appearance(pool: &SqlitePool) -> crate::theme::Appearance {
-    read(pool, APPEARANCE_KEY)
-        .await
-        .as_deref()
+fn parse_appearance(stored: Option<&str>) -> crate::theme::Appearance {
+    stored
         .and_then(crate::theme::Appearance::parse)
         .unwrap_or(crate::theme::Appearance::Auto)
+}
+
+pub(crate) async fn appearance(pool: &SqlitePool) -> crate::theme::Appearance {
+    parse_appearance(read(pool, APPEARANCE_KEY).await.as_deref())
 }
 
 /// Rewrites a stored Light or Dark as Daylight or Daylight Dark on a desktop
@@ -1425,8 +1456,12 @@ pub(crate) async fn auto_pair(pool: &SqlitePool) -> crate::theme::AutoPair {
 /// `font::current` asks it before anything else, and `read_settings` reports
 /// it to the form. Off unless this version wrote `"1"` — `list_mode`'s
 /// polarity, so a stray row keeps the stack the app has always drawn.
+fn parse_use_omarchy_font(stored: Option<&str>) -> bool {
+    stored == Some("1")
+}
+
 pub(crate) async fn use_omarchy_font(pool: &SqlitePool) -> bool {
-    read(pool, USE_OMARCHY_FONT_KEY).await.as_deref() == Some("1")
+    parse_use_omarchy_font(read(pool, USE_OMARCHY_FONT_KEY).await.as_deref())
 }
 
 /// The window-frame choice (issue #36), named for [`weather_enabled`]'s
@@ -1436,12 +1471,16 @@ pub(crate) async fn use_omarchy_font(pool: &SqlitePool) -> bool {
 /// Absent, garbage and a spelling a future version writes all resolve to
 /// `Auto` — what every installed copy already had on Hyprland, and the frame
 /// that GNOME and KDE installs were missing.
-pub(crate) async fn window_frame(pool: &SqlitePool) -> WindowFrame {
-    match read(pool, WINDOW_FRAME_KEY).await.as_deref() {
+fn parse_window_frame(stored: Option<&str>) -> WindowFrame {
+    match stored {
         Some("shown") => WindowFrame::Shown,
         Some("hidden") => WindowFrame::Hidden,
         _ => WindowFrame::Auto,
     }
+}
+
+pub(crate) async fn window_frame(pool: &SqlitePool) -> WindowFrame {
+    parse_window_frame(read(pool, WINDOW_FRAME_KEY).await.as_deref())
 }
 
 /// Whether closing the window should quit (issue #26), named for
@@ -1451,8 +1490,12 @@ pub(crate) async fn window_frame(pool: &SqlitePool) -> WindowFrame {
 /// The polarity is the safety. Absent — every install that predates this
 /// setting — and anything a hand-edited row could hold both mean "hide", so
 /// giving up the reminders takes an explicit `"1"` this version wrote.
+fn parse_quit_on_close(stored: Option<&str>) -> bool {
+    stored.map(|v| v == "1").unwrap_or(false)
+}
+
 pub(crate) async fn quit_on_close(pool: &SqlitePool) -> bool {
-    read(pool, QUIT_ON_CLOSE_KEY).await.map(|v| v == "1").unwrap_or(false)
+    parse_quit_on_close(read(pool, QUIT_ON_CLOSE_KEY).await.as_deref())
 }
 
 /// What a login should do, named for the same reason [`weather_enabled`] is:
@@ -1466,8 +1509,8 @@ pub(crate) async fn quit_on_close(pool: &SqlitePool) -> bool {
 /// No tagged release ever wrote them, so this is for people building from
 /// `main` — cheap enough that the alternative (their setting silently
 /// reverting) is not worth the two lines saved.
-pub(crate) async fn start_on_login(pool: &SqlitePool) -> StartOnLogin {
-    match read(pool, AUTOSTART_KEY).await.as_deref() {
+fn parse_start_on_login(stored: Option<&str>) -> StartOnLogin {
+    match stored {
         Some("open" | "1") => StartOnLogin::Open,
         Some("background") => StartOnLogin::Background,
         // Off when absent, and for anything unrecognised: nothing goes into a
@@ -1475,6 +1518,10 @@ pub(crate) async fn start_on_login(pool: &SqlitePool) -> StartOnLogin {
         // an explicit value by migration 0018, so absent is a fresh install.
         _ => StartOnLogin::Off,
     }
+}
+
+pub(crate) async fn start_on_login(pool: &SqlitePool) -> StartOnLogin {
+    parse_start_on_login(read(pool, AUTOSTART_KEY).await.as_deref())
 }
 
 /// The OS half of [`decorated`]: sets the main window's decorations from a
@@ -1494,12 +1541,15 @@ pub(crate) fn apply_window_frame(app: &tauri::AppHandle, frame: WindowFrame) {
 
 /// The stored interface scale, or 100 for none, a garbled row, or one outside
 /// the range (a row written by a build with a wider one).
-pub(crate) async fn interface_scale(pool: &SqlitePool) -> u32 {
-    read(pool, INTERFACE_SCALE_KEY)
-        .await
+fn parse_interface_scale(stored: Option<&str>) -> u32 {
+    stored
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|p| (INTERFACE_SCALE_MIN..=INTERFACE_SCALE_MAX).contains(p))
         .unwrap_or(100)
+}
+
+pub(crate) async fn interface_scale(pool: &SqlitePool) -> u32 {
+    parse_interface_scale(read(pool, INTERFACE_SCALE_KEY).await.as_deref())
 }
 
 /// Sizes the main window's content: at launch, from the stored setting, and
@@ -1631,22 +1681,30 @@ pub(crate) async fn refresh_menu_surfaces(app: &tauri::AppHandle, state: &AppSta
     }
 }
 
-async fn visible_hours(pool: &SqlitePool) -> (u8, u8) {
-    read(pool, VISIBLE_HOURS_KEY).await.and_then(|value| {
+fn parse_visible_hours(stored: Option<&str>) -> (u8, u8) {
+    stored.and_then(|value| {
         let (start, end) = value.split_once(',')?;
         let (start, end) = (start.parse::<u8>().ok()?, end.parse::<u8>().ok()?);
         (start < end && end <= 24).then_some((start, end))
     }).unwrap_or((0, 24))
 }
 
+#[cfg(test)]
+async fn visible_hours(pool: &SqlitePool) -> (u8, u8) {
+    parse_visible_hours(read(pool, VISIBLE_HOURS_KEY).await.as_deref())
+}
+
 /// The stored span, or [`DEFAULT_HISTORY_MONTHS`] when the row is absent or
 /// not one of [`HISTORY_SPANS`]. A stray value must not widen anyone's sync.
-pub(crate) async fn history_months(pool: &SqlitePool) -> i64 {
-    read(pool, HISTORY_SPAN_KEY)
-        .await
+fn parse_history_months(stored: Option<&str>) -> i64 {
+    stored
         .and_then(|v| v.parse().ok())
         .filter(|v| HISTORY_SPANS.contains(v))
         .unwrap_or(DEFAULT_HISTORY_MONTHS)
+}
+
+pub(crate) async fn history_months(pool: &SqlitePool) -> i64 {
+    parse_history_months(read(pool, HISTORY_SPAN_KEY).await.as_deref())
 }
 
 /// What the user is told when a history span is not one of the four.
@@ -1654,13 +1712,21 @@ pub(crate) const HISTORY_SPAN_UNOFFERED: &str =
     "Choose 6 months, 2 years, 5 years, or everything.";
 
 /// Display grouping is opt-in and never changes the stored calendar events.
+fn parse_combine_identical_events(stored: Option<&str>) -> bool {
+    stored == Some("1")
+}
+
 pub(crate) async fn combine_identical_events(pool: &SqlitePool) -> bool {
-    read(pool, COMBINE_IDENTICAL_EVENTS_KEY).await.as_deref() == Some("1")
+    parse_combine_identical_events(read(pool, COMBINE_IDENTICAL_EVENTS_KEY).await.as_deref())
 }
 
 /// Whether declined meetings are drawn. Off unless the row says `1`.
+fn parse_show_declined_events(stored: Option<&str>) -> bool {
+    stored == Some("1")
+}
+
 pub(crate) async fn show_declined_events(pool: &SqlitePool) -> bool {
-    read(pool, SHOW_DECLINED_EVENTS_KEY).await.as_deref() == Some("1")
+    parse_show_declined_events(read(pool, SHOW_DECLINED_EVENTS_KEY).await.as_deref())
 }
 
 /// `events` as the views draw them: without the meetings the user declined,
@@ -1675,19 +1741,26 @@ pub(crate) async fn shown_events(
 
 /// The quiet titles as stored (#216). A row that does not parse is no list,
 /// not an error: the menu bar and the reminders carry on as they were.
-async fn quiet_titles_stored(pool: &SqlitePool) -> Vec<String> {
-    read(pool, QUIET_TITLES_KEY)
-        .await
-        .and_then(|v| serde_json::from_str(&v).ok())
+fn parse_quiet_titles(stored: Option<&str>) -> Vec<String> {
+    stored
+        .and_then(|v| serde_json::from_str(v).ok())
         .unwrap_or_default()
 }
 
-async fn quiet_match_stored(pool: &SqlitePool) -> omacal_core::quiet::QuietMatch {
+async fn quiet_titles_stored(pool: &SqlitePool) -> Vec<String> {
+    parse_quiet_titles(read(pool, QUIET_TITLES_KEY).await.as_deref())
+}
+
+fn parse_quiet_match(stored: Option<&str>) -> omacal_core::quiet::QuietMatch {
     use omacal_core::quiet::QuietMatch;
-    match read(pool, QUIET_MATCH_KEY).await.as_deref() {
+    match stored {
         Some("contains") => QuietMatch::Contains,
         _ => QuietMatch::Exact,
     }
+}
+
+async fn quiet_match_stored(pool: &SqlitePool) -> omacal_core::quiet::QuietMatch {
+    parse_quiet_match(read(pool, QUIET_MATCH_KEY).await.as_deref())
 }
 
 /// The list `omacal agenda` marks rows with, whichever switches are on: the
@@ -3968,5 +4041,84 @@ mod tests {
         for z in ["Europe/Sofia", "Asia/Kolkata"] {
             assert!(jiff::tz::TimeZone::get(z).is_ok(), "the validator must accept {z}");
         }
+    }
+
+    #[tokio::test]
+    async fn read_settings_fetches_every_row_in_one_query() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let acquires = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&acquires);
+        let p = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .before_acquire(move |_conn, _meta| {
+                let counter = Arc::clone(&counter);
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(true)
+                })
+            })
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .execute(&p)
+            .await
+            .unwrap();
+
+        for (k, v) in [
+            (SYNC_INTERVAL_KEY, "180000"),
+            (NOTIFICATIONS_KEY, "0"),
+            (TASK_NOTIFICATIONS_KEY, "0"),
+            (KEEP_REMINDERS_KEY, "1"),
+            (HISTORY_SPAN_KEY, "60"),
+            (LIST_MODE_KEY, "1"),
+            (COMBINE_IDENTICAL_EVENTS_KEY, "1"),
+            (SHOW_DECLINED_EVENTS_KEY, "1"),
+            (SHOW_DATE_KEY, "1"),
+            (TIME_FORMAT_KEY, "12h"),
+            (WEEK_START_KEY, "sunday"),
+            (VISIBLE_HOURS_KEY, "7,19"),
+            (APPEARANCE_KEY, "tokyo-night"),
+            (AUTO_LIGHT_THEME_KEY, "rose-pine-dawn"),
+            (AUTO_DARK_THEME_KEY, "tokyo-night"),
+            (QUIT_ON_CLOSE_KEY, "1"),
+            (AUTOSTART_KEY, "background"),
+            (WEATHER_KEY, "0"),
+            (PHOTON_PLACES_KEY, "1"),
+            (TEMPERATURE_UNIT_KEY, "fahrenheit"),
+        ] {
+            write(&p, k, v).await.unwrap();
+        }
+
+        acquires.store(0, Ordering::Relaxed);
+        let got = read_settings_with(&p, 4).await;
+        assert_eq!(
+            acquires.load(Ordering::Relaxed),
+            1,
+            "read_settings_with must load the settings table in a single query",
+        );
+        assert_eq!(got.sync_interval_ms, 180_000);
+        assert!(!got.notifications_enabled);
+        assert!(!got.task_notifications_enabled);
+        assert!(got.keep_reminders_on_screen);
+        assert_eq!(got.history_span, 60);
+        assert!(got.list_mode);
+        assert!(got.combine_identical_events);
+        assert!(got.show_declined_events);
+        assert!(got.show_date);
+        assert_eq!(got.menubar_date_format, "custom");
+        assert_eq!(got.time_format, TimeFormat::H12);
+        assert_eq!(got.week_start, WeekStart::Sunday);
+        assert_eq!((got.visible_start_hour, got.visible_end_hour), (7, 19));
+        assert_eq!(got.appearance, crate::theme::Appearance::TokyoNight);
+        assert_eq!(got.auto_light_theme, crate::theme::Appearance::RosePineDawn);
+        assert_eq!(got.auto_dark_theme, crate::theme::Appearance::TokyoNight);
+        assert!(got.quit_on_close);
+        assert_eq!(got.start_on_login, StartOnLogin::Background);
+        assert!(!got.weather_enabled);
+        assert!(got.photon_places);
+        assert_eq!(got.temperature_unit, TemperatureUnit::Fahrenheit);
     }
 }

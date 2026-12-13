@@ -573,9 +573,11 @@
   /** And the attendee's: meetings that moved or were cancelled under them. */
   let changes = $state<import('./lib/invites').ChangeNotice[]>([]);
   async function refreshInvites() {
-    try { invites = await pendingInvites(); } catch { /* keep the last list */ }
-    try { declines = await declinedGuests(); } catch { /* keep the last list */ }
-    try { changes = await changedMeetings(); } catch { /* keep the last list */ }
+    await Promise.all([
+      pendingInvites().then((v) => { invites = v; }, () => { /* keep the last list */ }),
+      declinedGuests().then((v) => { declines = v; }, () => { /* keep the last list */ }),
+      changedMeetings().then((v) => { changes = v; }, () => { /* keep the last list */ }),
+    ]);
   }
 
   // Calendars ride along with status on startup: both describe what's
@@ -1382,24 +1384,30 @@
 
   /** What a finished sync owes the window: everything it may have changed. */
   async function afterSync() {
-    {
-      await refreshStatus();
-      await refreshInvites();
-      // A sync can also change *which* calendars exist: a CalDAV account
-      // lists its collections again on every pass (#174), so a calendar or
-      // task list made or deleted on another device lands here, not at the
-      // next launch. Before the reload, so the grid draws with it. Quiet,
-      // like the tray: a failed read keeps the list the window already has.
-      try { calendars = await getCalendars(); } catch { /* keep the last list */ }
+    // A sync can also change *which* calendars exist: a CalDAV account
+    // lists its collections again on every pass (#174), so a calendar or
+    // task list made or deleted on another device lands here, not at the
+    // next launch. Both status and the calendar list settle before the
+    // reload, so the grid draws with the fresh calendars and `reload`'s
+    // `error` reset stays ordered after `refreshStatus`.
+    const refreshGrid = async () => {
+      await Promise.all([
+        refreshStatus(),
+        getCalendars().then((c) => { calendars = c; }, () => { /* keep the last list */ }),
+      ]);
       await reload();
       // A change whose own follow-up sync failed is retried now that a sync
       // has got through (spec 2026-10-09); nothing happens otherwise.
       void resyncPending(queuedRefresh);
-      // A sync brings tasks too — one completed on the phone, one added on
-      // the server — and the grid and the sidebar would otherwise keep
-      // showing the list as it was when the window opened.
-      await reloadTasks();
-    }
+    };
+    // Invitations and tasks write only their own state and keep their last
+    // rows on error, so they run alongside the grid refresh rather than
+    // holding it up.
+    await Promise.all([
+      refreshGrid(),
+      refreshInvites(),
+      reloadTasks(),
+    ]);
   }
 
   async function handleSignIn() {
