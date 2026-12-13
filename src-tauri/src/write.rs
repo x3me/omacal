@@ -483,7 +483,23 @@ pub(crate) fn changed_fields(before: &EventFields, after: &EventFields) -> Value
     // for one either, since `events::edit_zone` puts both sides through the
     // same rule.
     if before.when != after.when || before.tz != after.tz {
-        let (start, end) = when_json(&after.when, &after.tz);
+        let (mut start, mut end) = when_json(&after.when, &after.tz);
+        // A PATCH merges `start` and `end` field by field (#250). Switching
+        // between all-day and timed must clear the other kind's fields, or the
+        // stored `date` survives beside the new `dateTime` and Google answers
+        // 400 Bad Request. Only here: an insert sends the whole event.
+        let switched = matches!(before.when, When::AllDay { .. }) != matches!(after.when, When::AllDay { .. });
+        if switched {
+            let cleared: &[&str] = match after.when {
+                When::Timed { .. } => &["date"],
+                When::AllDay { .. } => &["dateTime", "timeZone"],
+            };
+            for side in [&mut start, &mut end] {
+                for field in cleared {
+                    side[*field] = Value::Null;
+                }
+            }
+        }
         body.insert("start".into(), start);
         body.insert("end".into(), end);
     }
@@ -1198,6 +1214,35 @@ mod tests {
         let body = changed_fields(&before, &after);
         assert!(body.get("start").is_some(), "body was {body}");
         assert!(body["start"]["dateTime"].is_string());
+    }
+
+    /// #250: a PATCH merges `start` and `end` field by field, so switching
+    /// kinds must clear the other kind's fields. Otherwise the stored `date`
+    /// survives beside the new `dateTime` (or the other way round) and Google
+    /// answers 400 Bad Request.
+    #[test]
+    fn switching_between_all_day_and_timed_clears_the_other_kind_of_time() {
+        let all_day = all_day_fields("2026-08-10", "2026-08-11");
+        let mut timed = all_day.clone();
+        timed.when = When::Timed { start_ms: 1_785_398_400_000, end_ms: 1_785_402_000_000 };
+
+        let to_timed = changed_fields(&all_day, &timed);
+        for end in ["start", "end"] {
+            assert_eq!(to_timed[end]["date"], serde_json::Value::Null, "{end}: {to_timed}");
+            assert!(to_timed[end].as_object().unwrap().contains_key("date"), "an explicit null, not omitted");
+            assert!(to_timed[end]["dateTime"].is_string());
+        }
+
+        let to_all_day = changed_fields(&timed, &all_day);
+        for end in ["start", "end"] {
+            let side = to_all_day[end].as_object().unwrap();
+            assert!(side["date"].is_string(), "{to_all_day}");
+            assert_eq!((side.get("dateTime"), side.get("timeZone")), (Some(&serde_json::Value::Null), Some(&serde_json::Value::Null)));
+        }
+
+        // A move that stays the same kind needs no nulls.
+        let later = all_day_fields("2026-08-12", "2026-08-13");
+        assert!(!changed_fields(&all_day, &later)["start"].as_object().unwrap().contains_key("dateTime"));
     }
 
     /// The property the whole module exists for. A fortnightly meeting whose
