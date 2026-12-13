@@ -149,6 +149,7 @@ pub(crate) fn hard_restart() -> ! {
         }
         None => tracing::error!("restart found nothing to spawn"),
     }
+    crate::webkit_exit::shutdown_children_once();
     // `_exit`, not `exit`: no atexit handlers, no destructor gauntlet, no
     // zombie. See the module doc for why nothing of value is lost.
     #[cfg(unix)]
