@@ -406,7 +406,7 @@ async fn get_year_impl(
     // an event that begins just before the year, or a DST-lengthened edge
     // day, must not be missed.
     const DAY: i64 = 24 * 3_600_000;
-    let events = omacal_store::events_in_window(
+    let events = omacal_store::all_day_events_in_window(
         pool,
         year_start_ms - DAY,
         next_year_start_ms + DAY,
@@ -443,7 +443,7 @@ async fn get_big_year_impl(
     // same reason: an event that begins just before the 392-day ribbon, or a
     // DST-lengthened edge day, must not be missed.
     const DAY: i64 = 24 * 3_600_000;
-    let events = omacal_store::events_in_window(
+    let events = omacal_store::all_day_events_in_window(
         pool,
         ribbon_start_ms - DAY,
         ribbon_start_ms + 393 * DAY,

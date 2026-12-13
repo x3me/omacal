@@ -52,12 +52,13 @@ pub(crate) async fn delete_unnamed<S: AsRef<str> + Sync>(
         .execute(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM sync_named").execute(&mut *conn).await?;
-    for id in named {
-        sqlx::query("INSERT OR IGNORE INTO sync_named (google_id) VALUES (?1)")
-            .bind(id.as_ref())
-            .execute(&mut *conn)
-            .await?;
-    }
+    // One statement for the whole list, not one per event (a full Google
+    // resync names every event in the window).
+    let names: Vec<&str> = named.iter().map(AsRef::as_ref).collect();
+    sqlx::query("INSERT OR IGNORE INTO sync_named (google_id) SELECT value FROM json_each(?1)")
+        .bind(sqlx::types::Json(names))
+        .execute(&mut *conn)
+        .await?;
     const UNNAMED: &str = "DELETE FROM events WHERE calendar_id = ?1
         AND google_id NOT IN (SELECT google_id FROM sync_named)";
     let mut exceptions_removed = 0;
