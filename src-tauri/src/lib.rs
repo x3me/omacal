@@ -2027,6 +2027,7 @@ pub fn run() {
             settings::open_date_format_guide,
             settings::open_notification_settings,
             settings::open_project_link,
+            settings::toggle_fullscreen,
             events::event_detail,
             events::respond_to_event,
             events::refresh_event,

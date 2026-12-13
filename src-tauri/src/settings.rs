@@ -1578,6 +1578,20 @@ pub fn open_notification_settings() -> Result<(), String> {
         .map_err(|e| crate::errors::user_facing(&e.into()))
 }
 
+#[tauri::command]
+pub fn toggle_fullscreen(app: tauri::AppHandle) -> Result<bool, String> {
+    use tauri::Manager;
+    let Some(w) = app.get_webview_window("main") else {
+        return Ok(false);
+    };
+    let next = !w
+        .is_fullscreen()
+        .map_err(|e| crate::errors::user_facing(&e.into()))?;
+    w.set_fullscreen(next)
+        .map_err(|e| crate::errors::user_facing(&e.into()))?;
+    Ok(next)
+}
+
 /// The two addresses the About pane offers, resolved here rather than in the
 /// webview.
 ///

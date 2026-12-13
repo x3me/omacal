@@ -79,6 +79,8 @@ export const SHORTCUTS = [
   { id: 'quickCreate', key: 'q', label: 'q', group: 'Doing things', consumes: true },
   { id: 'list',     key: 'f', label: 'f', group: 'Doing things' },
   { id: 'tasks',    key: 'x', label: 'x', group: 'Doing things' },
+  { id: 'fullscreen', key: 'f11', label: 'F11', group: 'Doing things', consumes: true },
+  { id: 'about',    key: 'f1', label: 'F1', group: 'Doing things', consumes: true },
   { id: 'help',     key: '?', label: '?', group: 'Doing things' },
 ] as const satisfies readonly Shortcut[];
 
@@ -117,6 +119,8 @@ export const SHORTCUT_TEXT: Record<ShortcutId, string> = {
   create: 'New event',
   list: 'Switch between the grid and the list',
   tasks: 'Show or hide Tasks',
+  fullscreen: 'Full screen',
+  about: 'About OmaCal',
   help: 'This list',
 };
 
@@ -143,6 +147,7 @@ export const MOD_LABEL =
 const ALT_LABEL = MOD_LABEL === '⌘' ? 'Option' : 'Alt';
 
 export const CHORDS: { label: string; text: string; hint?: string }[] = [
+  { label: `${MOD_LABEL} F`, text: 'Open search' },
   { label: `${MOD_LABEL} ,`, text: 'Open settings' },
   { label: `${MOD_LABEL} C`, text: 'Copy the event',
     hint: 'with its popover open — click the event first' },

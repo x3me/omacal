@@ -54,7 +54,7 @@
   import {
     dayCursor, eventAtCursor, moveDay, moveEvent, type KeyboardCursor,
   } from './lib/keyboardnav';
-  import { setSetting, getSettings, type AppSettings, type WeekViewDays } from './lib/settings';
+  import { setSetting, getSettings, toggleFullscreen, type AppSettings, type WeekViewDays } from './lib/settings';
   import LoginPrompt from './lib/LoginPrompt.svelte';
   import { TASKS_WIDTH_DEFAULT } from './lib/taskwidth';
   import { HOUR_PX_DEFAULT, hourPxStepped } from './lib/zoom';
@@ -933,9 +933,10 @@
    *  flight. */
   let defaultEventDurationMinutes = $state(60);
 
-  /** Bound into Header so the application-wide preferences chord opens the
-   *  same SettingsModal as the menu item. */
+  /** Bound into Header so the application-wide preferences chord (and F1 →
+   *  About) opens the same SettingsModal as the menu item. */
   let settingsOpen = $state(false);
+  let settingsTab = $state<'General' | 'Accounts' | 'About'>('General');
   let combineIdenticalEvents = false;
   /** Months of history the year views hatch against. Two years until the
    *  settings arrive, which is what a fresh install keeps. */
@@ -1700,7 +1701,7 @@
   $effect(() => {
     let active = true;
     async function receive() {
-      try { if (await takePreferences() && active) settingsOpen = true; }
+      try { if (await takePreferences() && active) { settingsTab = 'General'; settingsOpen = true; } }
       catch (e) { if (active) error = String(e); }
     }
     const un = listen('preferences-requested', () => { void receive(); });
@@ -2595,6 +2596,8 @@
     list: toggleList,
     // `X`, what goes in a checkbox (#165). Toggles, as Menu → Tasks… does.
     tasks: () => (tasksOpen = !tasksOpen),
+    fullscreen: () => { void toggleFullscreen().catch(() => {}); },
+    about: () => { settingsTab = 'About'; settingsOpen = true; },
     help: () => (helpOpen = true),
   };
 
@@ -2606,7 +2609,19 @@
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === ',') {
       e.preventDefault();
       if (!document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        settingsTab = 'General';
         settingsOpen = true;
+      }
+      return;
+    }
+    // Ctrl+F / ⌘F opens search (#242), including while typing in an input
+    // (such as the Tasks sidebar), where bare `/` and function keys leave the
+    // field alone. Like `Ctrl+,`, it never stacks over an open modal dialog.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && shortcutKeyFor(e.key, e.code) === 'f') {
+      e.preventDefault();
+      if (!form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen
+          && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        searchOpen = true;
       }
       return;
     }
@@ -2700,6 +2715,10 @@
     )) return;
     const hit = SHORTCUT_LIST.find((s) => s.key === key || s.aliases?.includes(key));
     if (!hit) return;
+    if (hit.id === 'fullscreen' && e.repeat) {
+      e.preventDefault();
+      return;
+    }
     // Consumed where the table says so. `/`, `n`, and `q` need it because
     // WebKitGTK runs the keydown's default insertion after the new panel has
     // focused its field; `o`/Enter share the flag so the open action cannot
@@ -2735,6 +2754,8 @@
 >
   <Header
     bind:settingsOpen
+    bind:settingsTab
+    onshortcuts={() => (helpOpen = true)}
     {status} {anchorMs} weekStartMs={pannedWeekStartMs} {weekStartsToday} weekDays={weekViewDays}
     {showWeekNumbers} weekPanned={weekPanDays % 7 !== 0}
     weekNumberStartMs={hideWeekends() ? weekdayOnOrAfter(pannedWeekStartMs) : pannedWeekStartMs}
