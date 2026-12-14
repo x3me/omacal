@@ -7347,6 +7347,25 @@ test.describe('Header invitation tray: a row jumps to its date', () => {
     ]);
   });
 
+  test('a repeating invitation hands up its next occurrence, not the series\' first', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show Weekly sync on the calendar' }).click();
+    // 950, not 911: that occurrence was moved, so it is its own row.
+    expect(await jumps(page)).toEqual([
+      { eventId: 950, startMs: MON + 36 * H, endMs: MON + 37 * H, allDayDate: null },
+    ]);
+  });
+
+  test('a series with no known next occurrence lands on its row\'s date and names no event', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show Odd series on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: null, startMs: MON - 30 * 24 * H, endMs: MON - 30 * 24 * H + H, allDayDate: null },
+    ]);
+  });
+
   test('Yes and × answer or dismiss without jumping', async ({ page }) => {
     await page.goto(show('Header', 'with-invites'));
     await page.getByRole('button', { name: '2 pending invitations' }).click();

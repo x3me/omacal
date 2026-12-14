@@ -278,6 +278,22 @@ pub(crate) struct PendingInvite {
     pub organizer_email: Option<String>,
     pub color: Option<String>,
     pub can_respond: bool,
+    /// Where the tray's click lands (#247): the occurrence this invitation is
+    /// next about, see [`omacal_store::InviteCandidate::next`]. `None` when
+    /// the rule cannot be read; the tray then shows the row's date with no
+    /// popover, since a popover on the wrong occurrence could answer for it.
+    pub next: Option<NextOccurrence>,
+}
+
+/// One occurrence, ready for the grid: the row it is, its instants, and for
+/// an all-day one the calendar-zone day it lands on — the same reading
+/// search's `all_day_date` gives a hit.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct NextOccurrence {
+    pub event_id: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub date: Option<String>,
 }
 
 fn to_pending(c: &InviteCandidate, demo: bool) -> PendingInvite {
@@ -303,6 +319,14 @@ fn to_pending(c: &InviteCandidate, demo: bool) -> PendingInvite {
         // unanswered) but carry none, since no RSVP write exists for them.
         can_respond: c.provider == "google"
             && crate::events::can_respond(demo, &c.access_role, &c.attendees),
+        next: c.next.map(|n| NextOccurrence {
+            event_id: n.event_id,
+            start_ms: n.start_utc,
+            end_ms: n.end_utc,
+            date: c
+                .is_all_day
+                .then(|| crate::write::date_in_zone(n.start_utc, &c.calendar_timezone)),
+        }),
     }
 }
 
@@ -723,6 +747,11 @@ mod tests {
             access_role: "owner".into(),
             attendees: invite("x", NOW).attendees,
             color_hex: Some("#5b8def".into()),
+            next: Some(omacal_store::NextOccurrence {
+                event_id: 7,
+                start_utc: NOW + HOUR,
+                end_utc: NOW + 2 * HOUR,
+            }),
         }
     }
 
@@ -888,6 +917,29 @@ mod tests {
         let r = to_pending(&c, false);
         assert_eq!(r.start_date.as_deref(), Some("2026-08-11"));
         assert_eq!(r.end_date.as_deref(), Some("2026-08-11"), "inclusive last day");
+    }
+
+    /// #247: the tray's destination passes through as the store found it,
+    /// the exception's id included, and an all-day one lands on its
+    /// calendar-zone day — Sofia's Aug 18, which in UTC is still the 17th.
+    #[test]
+    fn the_next_occurrence_reaches_the_tray_with_its_day() {
+        let mut c = candidate();
+        let timed = to_pending(&c, false).next.expect("a one-off has one");
+        assert_eq!((timed.event_id, timed.start_ms, timed.end_ms, timed.date),
+                   (7, NOW + HOUR, NOW + 2 * HOUR, None));
+
+        c.is_all_day = true;
+        let aug18_sofia = 1_786_395_600_000 + 7 * 24 * HOUR; // 2026-08-17T21:00Z
+        c.next = Some(omacal_store::NextOccurrence {
+            event_id: 99, start_utc: aug18_sofia, end_utc: aug18_sofia + 24 * HOUR,
+        });
+        let r = to_pending(&c, false).next.expect("passed through");
+        assert_eq!(r.event_id, 99, "a moved occurrence is its own row");
+        assert_eq!(r.date.as_deref(), Some("2026-08-18"));
+
+        c.next = None;
+        assert_eq!(to_pending(&c, false).next, None, "unknown stays unknown");
     }
 
     // --- what the announcement says -------------------------------------

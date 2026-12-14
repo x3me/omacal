@@ -236,10 +236,14 @@
     open = false;
     onjump(to);
   }
-  const inviteJump = (inv: PendingInvite): TrayJump => ({
-    eventId: inv.id, startMs: inv.start_ms, endMs: inv.end_ms,
-    allDayDate: inv.is_all_day ? inv.start_date : null,
-  });
+  /** The next occurrence, never the series' first (#247). With none known,
+   *  the row's own date and no popover: a popover on the wrong occurrence
+   *  could answer for it. */
+  const inviteJump = (inv: PendingInvite): TrayJump => inv.next
+    ? { eventId: inv.next.event_id, startMs: inv.next.start_ms, endMs: inv.next.end_ms,
+        allDayDate: inv.next.date }
+    : { eventId: null, startMs: inv.start_ms, endMs: inv.end_ms,
+        allDayDate: inv.is_all_day ? inv.start_date : null };
   const declineJump = (d: DeclineNotice): TrayJump => ({
     eventId: null, startMs: d.start_ms, endMs: d.end_ms,
     allDayDate: d.is_all_day ? d.start_date : null,

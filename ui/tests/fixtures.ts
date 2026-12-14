@@ -2649,6 +2649,7 @@ export const FIXTURES: Record<string, Record<string, any>> = {
         start_ms: MON + (34 + i) * H, end_ms: MON + (35 + i) * H,
         is_all_day: false, start_date: null, end_date: null,
         organizer_email: 'ana@example.com', color: '#5b8def', can_respond: true,
+        next: { event_id: id, start_ms: MON + (34 + i) * H, end_ms: MON + (35 + i) * H, date: null },
       })),
     },
     /** Two unanswered invitations: one answerable Google invite (buttons)
@@ -2667,12 +2668,41 @@ export const FIXTURES: Record<string, Record<string, any>> = {
           start_ms: MON + 34 * 3_600_000, end_ms: MON + 35 * 3_600_000,
           is_all_day: false, start_date: null, end_date: null,
           organizer_email: 'ana@x.com', color: '#5b8def', can_respond: true,
+          next: { event_id: 901, start_ms: MON + 34 * 3_600_000, end_ms: MON + 35 * 3_600_000, date: null },
         },
         {
           id: 902, title: 'Team offsite',
           start_ms: MON + 24 * 3_600_000, end_ms: MON + 96 * 3_600_000,
           is_all_day: true, start_date: '2024-01-30', end_date: '2024-02-01',
           organizer_email: 'ops@x.com', color: '#e2a03f', can_respond: false,
+          next: { event_id: 902, start_ms: MON + 24 * 3_600_000, end_ms: MON + 96 * 3_600_000, date: '2024-01-30' },
+        },
+      ],
+    },
+    /** Repeating invitations, the case #248's review caught: a weekly series
+     *  that began a year before the fixture week, whose next occurrence is a
+     *  *moved* one (its own row, 950), and a series whose rule the backend
+     *  could not read (`next: null`). The row's `start_ms` is the series'
+     *  first, which is exactly where the tray must not land. */
+    'with-series-invites': {
+      ...header({
+        accounts: ['me@x.com'], last_sync_ms: FIVE_MIN_AGO, demo: false, overlay_titlebar: false,
+      }),
+      invites: [
+        {
+          id: 911, title: 'Weekly sync',
+          start_ms: MON - 52 * 7 * 24 * 3_600_000 + 34 * 3_600_000,
+          end_ms: MON - 52 * 7 * 24 * 3_600_000 + 35 * 3_600_000,
+          is_all_day: false, start_date: null, end_date: null,
+          organizer_email: 'ana@x.com', color: '#5b8def', can_respond: true,
+          next: { event_id: 950, start_ms: MON + 36 * 3_600_000, end_ms: MON + 37 * 3_600_000, date: null },
+        },
+        {
+          id: 912, title: 'Odd series',
+          start_ms: MON - 30 * 24 * 3_600_000, end_ms: MON - 30 * 24 * 3_600_000 + 3_600_000,
+          is_all_day: false, start_date: null, end_date: null,
+          organizer_email: 'ana@x.com', color: '#5b8def', can_respond: true,
+          next: null,
         },
       ],
     },
@@ -2690,6 +2720,7 @@ export const FIXTURES: Record<string, Record<string, any>> = {
           start_ms: MON + 34 * 3_600_000, end_ms: MON + 35 * 3_600_000,
           is_all_day: false, start_date: null, end_date: null,
           organizer_email: 'ana@x.com', color: '#5b8def', can_respond: true,
+          next: { event_id: 901, start_ms: MON + 34 * 3_600_000, end_ms: MON + 35 * 3_600_000, date: null },
         },
       ],
       declines: [

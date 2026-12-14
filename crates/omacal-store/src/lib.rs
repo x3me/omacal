@@ -26,7 +26,7 @@ pub use contacts::{known_contacts, replace_account_contacts, KnownContact, Store
 pub use declines::{declined_guests, dismiss_all_declines, dismiss_decline, DeclinedGuest};
 pub use invites::{
     dismiss_invite, mark_invites_seeded, pending_invites, record_invite_notice,
-    unanswered_invites, unseeded_calendars, InviteCandidate,
+    unanswered_invites, unseeded_calendars, InviteCandidate, NextOccurrence,
 };
 pub use reminders::{fired_keys, prune_fired, record_fired};
 pub use tasks::{

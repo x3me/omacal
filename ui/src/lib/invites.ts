@@ -26,6 +26,12 @@ export type PendingInvite = {
   /** Whether Yes/Maybe/No can actually be sent — the popover's own gate,
    *  decided on the Rust side. A CalDAV invitation lists without buttons. */
   can_respond: boolean;
+  /** The occurrence the invitation is next about, where a click on its row
+   *  lands (#247): for a series the next one ahead, **not** `start_ms`, the
+   *  series' first, whose popover's "This event" would answer for it. Its
+   *  `event_id` is an exception's when that occurrence was moved. `null`
+   *  when the backend cannot read the rule. */
+  next: { event_id: number; start_ms: number; end_ms: number; date: string | null } | null;
 };
 
 export const pendingInvites = () => invoke<PendingInvite[]>('pending_invites');
