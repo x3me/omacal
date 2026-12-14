@@ -68,6 +68,8 @@
   import { setWeekStartDay } from './lib/weekstartstore.svelte';
   import { setTemperatureUnit } from './lib/tempunit.svelte';
   import ShortcutSheet from './lib/ShortcutSheet.svelte';
+  import CommandPalette from './lib/CommandPalette.svelte';
+  import { buildPaletteRows, type PaletteAction, type PaletteRow } from './lib/palette';
   import { SHORTCUT_LIST, shortcutKeyFor, type ShortcutId } from './lib/shortcuts';
   import Filmstrip from './lib/Filmstrip.svelte';
   import WeekGrid from './lib/WeekGrid.svelte';
@@ -965,6 +967,42 @@
   /** Whether the keyboard-shortcut sheet is up. A session flag and not a
    *  setting: it is a thing you look at, not a thing you configure. */
   let helpOpen = $state(false);
+  let paletteOpen = $state(false);
+  let paletteReturnFocus: HTMLElement | null = null;
+
+  function openPalette() {
+    paletteReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    paletteOpen = true;
+  }
+
+  async function closePalette() {
+    if (!paletteOpen) return;
+    const prev = paletteReturnFocus;
+    paletteReturnFocus = null;
+    paletteOpen = false;
+    await tick();
+    if (prev && prev.isConnected) prev.focus();
+  }
+
+  function runPaletteAction(action: PaletteAction) {
+    if (action.kind === 'shortcut') {
+      SHORTCUT_ACTIONS[action.id]();
+    } else if (action.kind === 'settings') {
+      settingsTab = 'General';
+      settingsOpen = true;
+    } else {
+      void applyGroup(action.index);
+    }
+  }
+
+  async function runFromPalette(row: PaletteRow) {
+    // Unmount the palette before running the command so the new panel's focus
+    // and any `aria-modal` / `isTypingTarget` checks never see the palette.
+    paletteReturnFocus = null;
+    paletteOpen = false;
+    await tick();
+    runPaletteAction(row.action);
+  }
 
   /** The view a fresh seed of `view` should land on — `lastView` under
    *  "Last view" mode, `defaultView` otherwise. One place for the question,
@@ -1575,7 +1613,7 @@
    *  event popover are the two not in that list). */
   function pagingBlocked(): boolean {
     return form !== null || pendingDelete !== null || searchOpen || quickAdd !== null
-      || helpOpen || settingsOpen || pickerOpen || gridDetail !== null
+      || helpOpen || paletteOpen || settingsOpen || pickerOpen || gridDetail !== null
       || pendingEventMove !== null || importPath !== null;
   }
 
@@ -2624,12 +2662,29 @@
       }
       return;
     }
+    // Ctrl+K / Ctrl+Shift+P (⌘ on Mac) toggles the command palette (#256),
+    // including from plain inputs like the Tasks sidebar, without stacking over
+    // another modal.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const chordKey = shortcutKeyFor(e.key, e.code);
+      if ((chordKey === 'k' && !e.shiftKey) || (chordKey === 'p' && e.shiftKey)) {
+        e.preventDefault();
+        if (e.repeat) return;
+        if (paletteOpen) {
+          void closePalette();
+        } else if (!form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !settingsOpen
+            && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
+          openPalette();
+        }
+        return;
+      }
+    }
     // Ctrl+F / ⌘F opens search (#242), including while typing in an input
     // (such as the Tasks sidebar), where bare `/` and function keys leave the
     // field alone. Like `Ctrl+,`, it never stacks over an open modal dialog.
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && shortcutKeyFor(e.key, e.code) === 'f') {
       e.preventDefault();
-      if (!form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen
+      if (!form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !paletteOpen
           && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
         searchOpen = true;
       }
@@ -2644,7 +2699,7 @@
     // every view; the same guard set as the bare keys keeps a paste from
     // opening a second form over one already up.
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') {
-      if (copiedEvent && !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen) {
+      if (copiedEvent && !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !paletteOpen) {
         e.preventDefault();
         pasteCopied();
       }
@@ -2660,7 +2715,7 @@
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
       const n = groupIndexForCode(e.code);
       if (n !== null) {
-        if (n < calendarGroups.length && !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen
+        if (n < calendarGroups.length && !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !paletteOpen
             && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
           e.preventDefault();
           // A held chord is one apply, not one per auto-repeat.
@@ -2706,7 +2761,7 @@
     // opening a second form on top of the first is the same mistake by
     // keyboard. Escape is unaffected: each panel listens for it on `window`
     // itself.
-    if (form || pendingDelete || searchOpen || quickAdd || helpOpen) return;
+    if (form || pendingDelete || searchOpen || quickAdd || helpOpen || paletteOpen) return;
     // Nor while a header panel is open (the menu, the calendar list, the
     // invitation tray, the connect chooser): each marks itself
     // `data-overlay`. They are not modal, so the dialog check above misses
@@ -2971,6 +3026,18 @@
 
 {#if helpOpen}
   <ShortcutSheet onclose={() => (helpOpen = false)} />
+{/if}
+
+{#if paletteOpen}
+  <CommandPalette
+    rows={buildPaletteRows({
+      view,
+      eventSelected: keyboardActive && listable(view) && eventAtCursor(keyboardDays, keyboardCursor) !== null,
+      calendarGroups,
+    })}
+    onrun={(row) => { void runFromPalette(row); }}
+    onclose={() => { void closePalette(); }}
+  />
 {/if}
 
 {#if gridSelId !== null && gridSelStart !== null && gridAnchor && gridDetail}
