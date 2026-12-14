@@ -3153,8 +3153,41 @@ export const FIXTURES: Record<string, Record<string, any>> = {
     },
     /* The other side of the pair. Without it, "the organizer row is hidden"
      * would be satisfied by a component that never renders the row at all. */
+    // A colleague's event with no guests (a shared calendar): the organizer
+    // is still worth naming.
     'human-organizer': {
-      detail: detail({ id: 10, organizer_email: 'plamen@excitel.com' }),
+      detail: detail({ id: 10, organizer_email: 'plamen@excitel.com', is_organizer: false }),
+      anchor: ANCHOR, occurrenceStartMs: MON + 9 * H, occurrenceEndMs: MON + 9 * H + 30 * 60_000,
+      onclose: noop, onresponded: noop, onedit: noop, ondelete: noop,
+    },
+    // Your own event with no guests: no guest list at all.
+    'own-solo': {
+      detail: detail({ id: 11, organizer_email: 'me@x.com', is_organizer: true }),
+      anchor: ANCHOR, occurrenceStartMs: MON + 9 * H, occurrenceEndMs: MON + 9 * H + 30 * 60_000,
+      onclose: noop, onresponded: noop, onedit: noop, ondelete: noop,
+    },
+    'organizer-outside-guests': {
+      detail: detail({
+        id: 101,
+        organizer_email: 'ana@x.com',
+        is_organizer: false,
+        attendees: [
+          attendee({ email: 'me@x.com', is_self: true, response_status: 'needsAction' }),
+          attendee({ email: 'petya@x.com', response_status: 'declined' }),
+        ],
+      }),
+      anchor: ANCHOR, occurrenceStartMs: MON + 9 * H, occurrenceEndMs: MON + 9 * H + 30 * 60_000,
+      onclose: noop, onresponded: noop, onedit: noop, ondelete: noop,
+    },
+    'machine-organizer-with-guests': {
+      detail: detail({
+        id: 102,
+        organizer_email: 'c_ea77f957e2638e631988cb58ff34ac160c507eac4f5c90b40f3d6c1a2b8e7d94@group.calendar.google.com',
+        is_organizer: false,
+        attendees: [
+          attendee({ email: 'me@x.com', is_self: true, response_status: 'accepted' }),
+        ],
+      }),
       anchor: ANCHOR, occurrenceStartMs: MON + 9 * H, occurrenceEndMs: MON + 9 * H + 30 * 60_000,
       onclose: noop, onresponded: noop, onedit: noop, ondelete: noop,
     },
@@ -3624,6 +3657,18 @@ export const FIXTURES: Record<string, Record<string, any>> = {
         attendees: [
           attendee({ email: 'me@x.com', is_self: true }),
           attendee({ email: 'ana@x.com', display_name: 'Ana' }),
+        ],
+      })),
+      calendars: FORM_CALENDARS,
+    },
+    'machine-organizer-guests': {
+      anchor: ANCHOR,
+      initial: editing(detail({
+        id: 42, title: 'Room booking', can_edit: true,
+        organizer_email: 'c_4a@resource.calendar.google.com',
+        attendees: [
+          attendee({ email: 'c_4a@resource.calendar.google.com' }),
+          attendee({ email: 'me@x.com', is_self: true }),
         ],
       })),
       calendars: FORM_CALENDARS,

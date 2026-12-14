@@ -25,10 +25,11 @@
     onsettingschange, onappearancechange,
     listMode, onToggleList,
     groups = [], onapplygroup = () => {}, onsavegroups = async () => {},
-    onPrev, onNext, onToday, onQuickAdd, onSearch, onSignIn, onSync, oncalendarchange, ontasks,
+    onPrev, onNext, onToday, onQuickAdd, onSearch, onSignIn, onSync, oncalendarchange, ontasks, onshortcuts,
     onWhatsNew, onRestart, onUpdate,
     invites = [], declines = [], changes = [], oninvitesanswered = () => {}, oninvitesdismissed = () => {}, oninvitejump = () => {},
     settingsOpen = $bindable(false),
+    settingsTab = $bindable<'General' | 'Accounts' | 'About'>('General'),
     open = $bindable(false),
   }: {
     status: AppStatus | null;
@@ -92,6 +93,8 @@
     /** Asked to open the tasks list. The header no longer owns it: it sits
      *  beside the calendar in `App`'s layout rather than over it. */
     ontasks?: () => void;
+    /** Passed through to `SettingsModal`'s About button (#244). */
+    onshortcuts?: () => void;
     /** Passed straight through to `SettingsModal` — see its own comment. */
     onsettingschange?: (s: import('./settings').AppSettings) => void;
     /** The modal's range-input preview, kept separate from stored settings
@@ -129,9 +132,11 @@
     /** Bound through to `CalendarPopover` — lets `App` open the picker
      *  straight after a sign-in, from outside the popover's own trigger. */
     open?: boolean;
-    /** Parent-drivable so the application-wide Ctrl+, chord opens the same
-     *  modal as the menu item, without duplicating Settings outside Header. */
+    /** Parent-drivable so the application-wide Ctrl+, chord (and F1 → About)
+     *  opens the same modal as the menu item, without duplicating Settings
+     *  outside Header. */
     settingsOpen?: boolean;
+    settingsTab?: 'General' | 'Accounts' | 'About';
   } = $props();
 
   // The title names the month of whatever unit is actually on screen. Week's
@@ -188,8 +193,6 @@
    *  the password entered again under Settings → Accounts, so their banner
    *  opens that pane rather than starting a Google sign-in. */
   const caldavReauth = $derived(status?.caldav_reauth ?? []);
-  /** The pane Settings opens on: Accounts when a CalDAV banner opened it. */
-  let settingsTab = $state<'General' | 'Accounts'>('General');
   /** The connect form Accounts opens with, when the empty state's chooser
    *  sent the user there for one. */
   let settingsForm = $state<'icloud' | 'caldav' | 'webcal' | null>(null);
@@ -543,7 +546,12 @@
     {busy}
     {signingIn}
     {onCancelSignIn}
-    onclose={() => (settingsOpen = false)}
+    onclose={() => {
+      settingsOpen = false;
+      settingsForm = null;
+      settingsReconnect = null;
+    }}
+    {onshortcuts}
     {calendars}
     {oncalendarchange}
     {onappearancechange}

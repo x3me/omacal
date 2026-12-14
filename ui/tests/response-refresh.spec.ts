@@ -391,3 +391,63 @@ test('a finished sync brings a calendar made elsewhere into the list, and drops 
   await expect(list.getByRole('checkbox', {name: 'Team', exact: true})).toHaveCount(0);
   await expect(list.getByRole('checkbox', {name: 'Personal', exact: true})).toBeVisible();
 });
+
+test('a finished sync runs tray and task reads concurrently while ordering calendars before grid reload', async ({page}) => {
+  await page.clock.setFixedTime(APP_NOW);
+  await page.goto('/tests/harness/index.html?c=App&f=writable');
+  await expect(block(page, 'Standup')).toHaveCount(1);
+
+  const weekBefore = await calls(page, 'get_week');
+  const tasksBefore = await calls(page, 'list_tasks');
+  const declinesBefore = await calls(page, 'declined_guests');
+  const changesBefore = await calls(page, 'changed_meetings');
+
+  const f = FIXTURES.Header['with-changes'] as any;
+  const w = week();
+  await page.evaluate(data => {
+    window.__harness.setResponseData(data);
+    const internals = (window as any).__TAURI_INTERNALS__;
+    const orig = internals.invoke.bind(internals);
+    let holdInvites = true;
+    let holdCalendars = true;
+    internals.invoke = (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'pending_invites' && holdInvites) {
+        holdInvites = false;
+        return new Promise((_resolve, reject) => {
+          (window as any).__rejectPendingInvites = (msg: string) => reject(new Error(msg));
+        });
+      }
+      if (cmd === 'get_calendars' && holdCalendars) {
+        holdCalendars = false;
+        return new Promise(resolve => {
+          (window as any).__releaseGetCalendars = () => resolve(orig(cmd, args));
+        });
+      }
+      return orig(cmd, args);
+    };
+    void window.__harness.emit('sync-finished', null);
+  }, {week: w, declines: f.declines, changes: f.changes});
+
+  // `refreshInvites` launches `declined_guests` and `changed_meetings` without
+  // waiting on `pending_invites`, and `reloadTasks` runs in parallel too.
+  await expect.poll(() => calls(page, 'declined_guests')).toBeGreaterThan(declinesBefore);
+  await expect.poll(() => calls(page, 'changed_meetings')).toBeGreaterThan(changesBefore);
+  await expect.poll(() => calls(page, 'list_tasks')).toBeGreaterThan(tasksBefore);
+  await expect(page.getByRole('button', {name: /decline/})).toBeVisible();
+
+  // `reload()` still waits for `get_calendars` so the grid draws with fresh calendars.
+  expect(await calls(page, 'get_week')).toBe(weekBefore);
+
+  // Releasing `get_calendars` lets the grid reload complete even while
+  // `pending_invites` has still not answered.
+  await page.evaluate(() => (window as any).__releaseGetCalendars());
+  await expect(block(page, 'Standup')).toHaveCount(2);
+
+  // A failure on `pending_invites` raises no banner and leaves its sibling tray
+  // reads intact.
+  await page.evaluate(() => (window as any).__rejectPendingInvites('invite read failed'));
+  await expect(page.locator('.err')).toHaveCount(0);
+  await page.getByRole('button', {name: /decline/}).click();
+  await expect(page.getByRole('button', {name: 'Dismiss decline by Victor', exact: true})).toBeVisible();
+  await expect(page.getByRole('button', {name: 'Dismiss reschedule of NVP sync', exact: true})).toBeVisible();
+});

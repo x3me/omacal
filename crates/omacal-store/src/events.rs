@@ -681,22 +681,71 @@ pub async fn events_in_window(
     from_ms: i64,
     to_ms: i64,
 ) -> anyhow::Result<Vec<StoredEvent>> {
-    let sql = format!(
-        "SELECT {SELECT_COLS}
-         FROM events e
-         JOIN calendars c ON c.id = e.calendar_id
-         WHERE c.selected = 1
-           AND (e.status != 'cancelled' OR e.recurring_event_id IS NOT NULL)
-           AND (e.recurrence IS NOT NULL
-                OR (e.start_utc < ?2 AND e.end_utc > ?1)
-                OR (e.recurring_event_id IS NOT NULL
-                    AND e.original_start_utc < ?2
-                    AND (e.original_start_utc >= ?1 OR {original_end} > ?1)))
-         ORDER BY e.start_utc",
-        original_end = crate::history::ORIGINAL_SLOT_END,
-    );
+    events_in_window_where(pool, from_ms, to_ms, "").await
+}
+
+/// [`events_in_window`] for the Year and Big Year views, which draw all-day
+/// events only. Timed one-offs and timed masters are left out before they are
+/// read and parsed. Every exception stays, whatever its own kind: an
+/// exception is what suppresses its master's slot (`suppressed_slots`), and a
+/// timed exception of an all-day series would otherwise bring the original
+/// occurrence back.
+pub async fn all_day_events_in_window(
+    pool: &SqlitePool,
+    from_ms: i64,
+    to_ms: i64,
+) -> anyhow::Result<Vec<StoredEvent>> {
+    events_in_window_where(pool, from_ms, to_ms, "AND (e.is_all_day = 1 OR e.recurring_event_id IS NOT NULL)").await
+}
+
+/// The three shapes a window holds, gathered as ids first and read once:
+/// every series master, every event overlapping the window, and every
+/// exception whose original slot does. Kept apart rather than one `OR` so
+/// each uses its own index (migration 0022). The join order is pinned
+/// (`CROSS JOIN`, a materialized CTE): with no `ANALYZE` statistics, which
+/// real installs never gather, a newer SQLite than the bundled 3.46 plans
+/// each branch as a walk of `events` in rowid order to feed the `UNION`. The `OR` made SQLite walk every
+/// event in every selected calendar and look each one up in the table. A
+/// `UNION` of ids, not of rows: an exception moved within the window matches
+/// two branches and must come back once.
+async fn events_in_window_where(
+    pool: &SqlitePool,
+    from_ms: i64,
+    to_ms: i64,
+    extra: &str,
+) -> anyhow::Result<Vec<StoredEvent>> {
+    let sql = window_sql(extra);
     let rows = sqlx::query(&sql).bind(from_ms).bind(to_ms).fetch_all(pool).await?;
     Ok(rows.iter().map(row_to_event).collect())
+}
+
+/// The window query's text, apart so its plan can be tested as it runs.
+fn window_sql(extra: &str) -> String {
+    format!(
+        "WITH win(id) AS MATERIALIZED (
+           SELECT e.id FROM calendars s CROSS JOIN events e
+            WHERE s.selected = 1 AND e.calendar_id = s.id
+              AND e.recurrence IS NOT NULL
+           UNION
+           SELECT e.id FROM calendars s CROSS JOIN events e
+            WHERE s.selected = 1 AND e.calendar_id = s.id
+              AND e.start_utc < ?2 AND e.end_utc > ?1
+           UNION
+           SELECT e.id FROM calendars s CROSS JOIN events e
+            WHERE s.selected = 1 AND e.calendar_id = s.id
+              AND e.recurring_event_id IS NOT NULL
+              AND e.original_start_utc < ?2
+              AND (e.original_start_utc >= ?1 OR {original_end} > ?1)
+         )
+         SELECT {SELECT_COLS}
+         FROM win
+         CROSS JOIN events e ON e.id = win.id
+         JOIN calendars c ON c.id = e.calendar_id
+         WHERE (e.status != 'cancelled' OR e.recurring_event_id IS NOT NULL)
+           {extra}
+         ORDER BY e.start_utc, e.id",
+        original_end = crate::history::ORIGINAL_SLOT_END,
+    )
 }
 
 #[cfg(test)]
@@ -777,6 +826,186 @@ mod tests {
             transparency: "opaque".into(), visibility: "default".into(),
             attendees: Vec::new(),
             reminders: Reminders::default(), calendar_default_reminders: Vec::new(),
+        }
+    }
+
+    /// The window query as it was before migration 0022: one `OR`. Kept only
+    /// here, as the reference the rewrite must agree with.
+    async fn window_ids_reference(pool: &SqlitePool, from_ms: i64, to_ms: i64) -> Vec<i64> {
+        let sql = format!(
+            "SELECT e.id FROM events e JOIN calendars c ON c.id = e.calendar_id
+              WHERE c.selected = 1
+                AND (e.status != 'cancelled' OR e.recurring_event_id IS NOT NULL)
+                AND (e.recurrence IS NOT NULL
+                     OR (e.start_utc < ?2 AND e.end_utc > ?1)
+                     OR (e.recurring_event_id IS NOT NULL
+                         AND e.original_start_utc < ?2
+                         AND (e.original_start_utc >= ?1 OR {original_end} > ?1)))
+              ORDER BY e.start_utc, e.id",
+            original_end = crate::history::ORIGINAL_SLOT_END,
+        );
+        sqlx::query_scalar(&sql).bind(from_ms).bind(to_ms).fetch_all(pool).await.unwrap()
+    }
+
+    /// The rewrite returns exactly the rows the single `OR` did, in the same
+    /// order, across windows that cut through every shape: one-offs over the
+    /// edges, masters timed and all-day, exceptions moved in, out and across,
+    /// cancelled ones, and a calendar that is not shown. The all-day reader is
+    /// the same set minus timed one-offs and timed masters.
+    #[tokio::test]
+    async fn the_window_rewrite_returns_what_the_single_or_did() {
+        let pool = connect_memory().await.unwrap();
+        let a = seed(&pool).await;
+        for (id, selected) in [(2, 1), (3, 0)] {
+            sqlx::query("INSERT INTO calendars (id, account_id, google_id, summary, timezone, access_role, selected)
+                         VALUES (?1, 1, ?2, 'Other', 'Europe/Sofia', 'owner', ?3)")
+                .bind(id).bind(format!("cal{id}")).bind(selected).execute(&pool).await.unwrap();
+        }
+        const H: i64 = 3_600_000;
+        const D: i64 = 24 * H;
+        let base: i64 = 1_786_000_000_000;
+        let mut seed_n: u64 = 0x5eed;
+        let mut next = |m: i64| { seed_n = seed_n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed_n >> 33) as i64).rem_euclid(m) };
+        let mut n = 0;
+        for cal in [a, 2, 3] {
+            for _ in 0..120 {
+                n += 1;
+                let start = base + (next(200) - 100) * D + next(24) * H;
+                let len = [H, 3 * H, D, 3 * D][next(4) as usize];
+                let mut e = ev(cal, &format!("one{n}"), start, start + len);
+                e.is_all_day = len >= D;
+                if next(10) == 0 { e.status = "cancelled".into(); }
+                upsert_event(&pool, &e).await.unwrap();
+            }
+            for m in 0..12 {
+                n += 1;
+                let start = base - (60 + next(400)) * D + next(24) * H;
+                let all_day = m % 3 == 0;
+                let len = if all_day { (1 + next(3)) * D } else { H };
+                let gid = format!("master{n}");
+                let mut master = ev(cal, &gid, start, start + len);
+                master.is_all_day = all_day;
+                master.recurrence = Some("RRULE:FREQ=WEEKLY".into());
+                upsert_event(&pool, &master).await.unwrap();
+                for x in 0..6 {
+                    let orig = base + (next(120) - 60) * D;
+                    let moved = match x % 3 { 0 => orig, 1 => orig + (next(40) - 20) * D, _ => orig + 300 * D };
+                    let mut exc = ev(cal, &format!("{gid}_{x}"), moved, moved + len);
+                    exc.is_all_day = if x == 4 { !all_day } else { all_day };
+                    exc.recurring_event_id = Some(gid.clone());
+                    exc.original_start_utc = Some(orig);
+                    if x == 5 { exc.status = "cancelled".into(); exc.end_utc = orig; }
+                    upsert_event(&pool, &exc).await.unwrap();
+                }
+            }
+        }
+
+        for (from_off, days) in [(-100, 7), (-30, 42), (-3, 1), (0, 365), (-200, 400), (50, 14), (98, 7)] {
+            let from = base + from_off * D;
+            let to = from + days * D;
+            let reference = window_ids_reference(&pool, from, to).await;
+            let rewritten: Vec<i64> = events_in_window(&pool, from, to).await.unwrap().iter().map(|e| e.id).collect();
+            assert!(!reference.is_empty(), "fixture check: the window [{from_off}, +{days}d) holds rows");
+            assert_eq!(rewritten, reference, "window [{from_off}, +{days}d)");
+
+            let rows = events_in_window(&pool, from, to).await.unwrap();
+            let expected: Vec<i64> = rows.iter().filter(|e| e.is_all_day || e.recurring_event_id.is_some()).map(|e| e.id).collect();
+            let all_day: Vec<i64> = all_day_events_in_window(&pool, from, to).await.unwrap().iter().map(|e| e.id).collect();
+            assert_eq!(all_day, expected, "all-day window [{from_off}, +{days}d)");
+        }
+    }
+
+    /// Not run by default: `cargo test --release -p omacal-store
+    /// window_bench -- --ignored --nocapture`. A long history (15,000
+    /// one-offs over five years, 150 series, 300 exceptions, five calendars):
+    /// the single `OR` against the rewrite, for a six-week grid.
+    #[tokio::test]
+    #[ignore]
+    async fn window_bench() {
+        let pool = connect_memory().await.unwrap();
+        seed(&pool).await;
+        for id in 2..=5 {
+            sqlx::query("INSERT INTO calendars (id, account_id, google_id, summary, timezone, access_role)
+                         VALUES (?1, 1, ?2, 'Cal', 'Europe/Sofia', 'owner')")
+                .bind(id).bind(format!("cal{id}")).execute(&pool).await.unwrap();
+        }
+        const H: i64 = 3_600_000;
+        const D: i64 = 24 * H;
+        let now: i64 = 1_797_150_000_000;
+        let mut tx = pool.begin().await.unwrap();
+        for i in 0..15_000_i64 {
+            let start = now - (i % 1_825) * D + (i % 9) * H;
+            let mut e = ev(1 + i % 5, &format!("one{i}"), start, start + H);
+            e.description = Some("notes ".repeat(40));
+            upsert_event(&mut *tx, &e).await.unwrap();
+        }
+        for m in 0..150_i64 {
+            let start = now - (100 + m * 7) * D;
+            let mut master = ev(1 + m % 5, &format!("m{m}"), start, start + H);
+            master.recurrence = Some("RRULE:FREQ=WEEKLY".into());
+            upsert_event(&mut *tx, &master).await.unwrap();
+            for x in 0..2_i64 {
+                let orig = now - (x * 30 + m) * D;
+                let mut exc = ev(1 + m % 5, &format!("m{m}_{x}"), orig + H, orig + 2 * H);
+                exc.recurring_event_id = Some(format!("m{m}"));
+                exc.original_start_utc = Some(orig);
+                upsert_event(&mut *tx, &exc).await.unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+        // No ANALYZE: real installs never run it, so the planner has no
+        // statistics. A benchmark that ran it measured a plan nobody gets.
+        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", window_sql("")))
+            .bind(0_i64).bind(1_i64).fetch_all(&pool).await.unwrap()
+            .iter().map(|r| r.get::<String, _>("detail")).collect();
+        println!("plan: {plan:#?}");
+        let (from, to) = (now - 7 * D, now + 35 * D);
+        let med = |mut v: Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
+        let (mut old, mut new) = (vec![], vec![]);
+        let old_sql = format!(
+            "SELECT {SELECT_COLS} FROM events e JOIN calendars c ON c.id = e.calendar_id
+              WHERE c.selected = 1
+                AND (e.status != 'cancelled' OR e.recurring_event_id IS NOT NULL)
+                AND (e.recurrence IS NOT NULL
+                     OR (e.start_utc < ?2 AND e.end_utc > ?1)
+                     OR (e.recurring_event_id IS NOT NULL
+                         AND e.original_start_utc < ?2
+                         AND (e.original_start_utc >= ?1 OR {original_end} > ?1)))
+              ORDER BY e.start_utc",
+            original_end = crate::history::ORIGINAL_SLOT_END,
+        );
+        for _ in 0..40 {
+            let t = std::time::Instant::now();
+            let _ = sqlx::query(&old_sql).bind(from).bind(to).fetch_all(&pool).await.unwrap().iter().map(row_to_event).count();
+            old.push(t.elapsed().as_secs_f64() * 1e3);
+            let t = std::time::Instant::now();
+            let _ = events_in_window(&pool, from, to).await.unwrap();
+            new.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("six-week grid over 15,450 rows: single OR {:.2} ms, rewrite {:.2} ms", med(old), med(new));
+    }
+
+    /// Each branch of the window query, as it runs, is served by an index,
+    /// with and without `ANALYZE` statistics. The plan is pinned because a
+    /// newer SQLite planned it as four walks of `events` (review of 0022).
+    #[tokio::test]
+    async fn the_window_query_uses_an_index_for_each_branch() {
+        let pool = connect_memory().await.unwrap();
+        seed(&pool).await;
+        let plan = |pool: SqlitePool| async move {
+            sqlx::query(&format!("EXPLAIN QUERY PLAN {}", window_sql("")))
+                .bind(0_i64).bind(1_i64).fetch_all(&pool).await.unwrap()
+                .iter().map(|r| r.get::<String, _>("detail")).collect::<Vec<String>>()
+        };
+        for analyzed in [false, true] {
+            if analyzed { sqlx::query("ANALYZE").execute(&pool).await.unwrap(); }
+            let details = plan(pool.clone()).await;
+            let joined = details.join(" | ");
+            for used in ["idx_events_masters", "COVERING INDEX idx_events_window", "idx_events_exc_orig",
+                         "SEARCH e USING INTEGER PRIMARY KEY"] {
+                assert!(joined.contains(used), "analyzed={analyzed}: {used} not used: {joined}");
+            }
+            assert!(!details.iter().any(|d| d.starts_with("SCAN e")), "analyzed={analyzed}: a walk of events: {joined}");
         }
     }
 
@@ -1982,7 +2211,7 @@ mod tests {
         let fresh = crate::connect_memory().await.unwrap();
         let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success")
             .fetch_one(&fresh).await.unwrap();
-        assert_eq!(versions, 21);
+        assert_eq!(versions, 22);
     }
 
 }

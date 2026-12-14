@@ -122,6 +122,8 @@ export type Harness = {
    *  while another's detail is still loading), the after-paint refresh
    *  (control when it lands), and closing a popover while its own RSVP is
    *  still in flight (control when *that* lands). */
+  /** Whether `toggle_fullscreen` currently has fullscreen on (#241). */
+  isFullscreen(): boolean;
   /** Parks the next `search` call. What it is for is the race a
    *  search-as-you-type overlay has: a response to an *earlier* query arriving
    *  after a later one and overwriting it. Holding the first and letting the
@@ -269,6 +271,7 @@ function eventCallKey(cmd: EventCmd, id: number): string {
 const holdEventCallOnce = new Set<string>();
 const parkedEventCall = new Map<string, EventDeferred>();
 let failEventCallOnce: { key: string; message: string } | null = null;
+let fullscreen = false;
 
 /**
  * Resolves once something has subscribed to `event`; throws if none does.
@@ -284,6 +287,9 @@ async function whenListening(event: string, polls = 300): Promise<void> {
 
 const harness: Harness = {
   calls: [],
+  isFullscreen() {
+    return fullscreen;
+  },
   settingValues(key) {
     return harness.calls
       .filter((c) => c.cmd === 'set_setting' && (c.args as any).setting.key === key)
@@ -1031,11 +1037,18 @@ const SEARCHABLE = [
     eventId: 9_901, title: 'Valentines dinner',
     startMs: Date.UTC(2024, 1, 13, 11), endMs: Date.UTC(2024, 1, 14, 11), allDayDate: '2024-02-14',
   },
+  // New Year's Day on a Sofia calendar: its midnight is 22:00 UTC on 31
+  // December, the year before, so a year read off `startMs` in UTC is 2024.
+  {
+    eventId: 9_902, title: 'New Year party',
+    startMs: Date.UTC(2024, 11, 31, 22), endMs: Date.UTC(2025, 0, 1, 22), allDayDate: '2025-01-01',
+  },
 ];
 
 export function installTauriStub(scenario: string): Harness {
   quickAddPending = scenario === 'launched-with-quick-add';
   preferencesPending = scenario === 'launched-with-preferences';
+  fullscreen = false;
   // The default week, with a task due at an hour beside its one meeting.
   if (scenario === 'timed-task') taskRows = [...TASKS, TIMED_TASK];
   if (scenario === 'many-tasks') taskRows = [...TASKS, ...MANY_OVERDUE];
@@ -1318,6 +1331,9 @@ export function installTauriStub(scenario: string): Harness {
       }
       case 'open_date_format_guide': return null;
       case 'open_notification_settings': return null;
+      case 'toggle_fullscreen':
+        fullscreen = !fullscreen;
+        return fullscreen;
       // The backend resolves the address; the stub only records which was asked for.
       case 'open_project_link': return null;
       // `settings::set_setting`, played: one case, keyed as the backend's

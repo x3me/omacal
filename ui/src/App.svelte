@@ -54,7 +54,7 @@
   import {
     dayCursor, eventAtCursor, moveDay, moveEvent, type KeyboardCursor,
   } from './lib/keyboardnav';
-  import { setSetting, getSettings, type AppSettings, type WeekViewDays } from './lib/settings';
+  import { setSetting, getSettings, toggleFullscreen, type AppSettings, type WeekViewDays } from './lib/settings';
   import LoginPrompt from './lib/LoginPrompt.svelte';
   import { TASKS_WIDTH_DEFAULT } from './lib/taskwidth';
   import { HOUR_PX_DEFAULT, hourPxStepped } from './lib/zoom';
@@ -68,6 +68,8 @@
   import { setWeekStartDay } from './lib/weekstartstore.svelte';
   import { setTemperatureUnit } from './lib/tempunit.svelte';
   import ShortcutSheet from './lib/ShortcutSheet.svelte';
+  import CommandPalette from './lib/CommandPalette.svelte';
+  import { buildPaletteRows, type PaletteAction, type PaletteRow } from './lib/palette';
   import { SHORTCUT_LIST, shortcutKeyFor, type ShortcutId } from './lib/shortcuts';
   import Filmstrip from './lib/Filmstrip.svelte';
   import WeekGrid from './lib/WeekGrid.svelte';
@@ -573,9 +575,11 @@
   /** And the attendee's: meetings that moved or were cancelled under them. */
   let changes = $state<import('./lib/invites').ChangeNotice[]>([]);
   async function refreshInvites() {
-    try { invites = await pendingInvites(); } catch { /* keep the last list */ }
-    try { declines = await declinedGuests(); } catch { /* keep the last list */ }
-    try { changes = await changedMeetings(); } catch { /* keep the last list */ }
+    await Promise.all([
+      pendingInvites().then((v) => { invites = v; }, () => { /* keep the last list */ }),
+      declinedGuests().then((v) => { declines = v; }, () => { /* keep the last list */ }),
+      changedMeetings().then((v) => { changes = v; }, () => { /* keep the last list */ }),
+    ]);
   }
 
   // Calendars ride along with status on startup: both describe what's
@@ -794,9 +798,16 @@
     selectKeyboard(moved.cursor);
   }
 
+  /** The event under the vim-style cursor, or null when the mouse has hidden
+   *  the selection or the view has no cursor. One gate for `o`, Backspace and
+   *  the palette's event rows, so the palette never offers what they refuse. */
+  function selectedEvent() {
+    if (!keyboardActive || !listable(view)) return null;
+    return eventAtCursor(keyboardDays, keyboardCursor);
+  }
+
   function openSelectedEvent() {
-    if (!keyboardActive || !listable(view)) return;
-    const event = eventAtCursor(keyboardDays, keyboardCursor);
+    const event = selectedEvent();
     if (!event) return;
     const el = document.querySelector<HTMLElement>('[data-kbd-selected-event]');
     const r = el?.getBoundingClientRect();
@@ -817,8 +828,7 @@
    * Nothing is deleted by the key itself, and nothing is asked about a
    * selection the mouse has hidden — the same gate as `openSelectedEvent`. */
   async function deleteSelectedEvent() {
-    if (!keyboardActive || !listable(view)) return;
-    const event = eventAtCursor(keyboardDays, keyboardCursor);
+    const event = selectedEvent();
     if (!event) return;
     // Not on Google yet: nothing to delete until it saves (part 3 spec §5).
     if (isUnsaved(event)) return;
@@ -933,9 +943,10 @@
    *  flight. */
   let defaultEventDurationMinutes = $state(60);
 
-  /** Bound into Header so the application-wide preferences chord opens the
-   *  same SettingsModal as the menu item. */
+  /** Bound into Header so the application-wide preferences chord (and F1 →
+   *  About) opens the same SettingsModal as the menu item. */
   let settingsOpen = $state(false);
+  let settingsTab = $state<'General' | 'Accounts' | 'About'>('General');
   let combineIdenticalEvents = false;
   /** Months of history the year views hatch against. Two years until the
    *  settings arrive, which is what a fresh install keeps. */
@@ -962,6 +973,42 @@
   /** Whether the keyboard-shortcut sheet is up. A session flag and not a
    *  setting: it is a thing you look at, not a thing you configure. */
   let helpOpen = $state(false);
+  let paletteOpen = $state(false);
+  let paletteReturnFocus: HTMLElement | null = null;
+
+  function openPalette() {
+    paletteReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    paletteOpen = true;
+  }
+
+  async function closePalette() {
+    if (!paletteOpen) return;
+    const prev = paletteReturnFocus;
+    paletteReturnFocus = null;
+    paletteOpen = false;
+    await tick();
+    if (prev && prev.isConnected) prev.focus();
+  }
+
+  function runPaletteAction(action: PaletteAction) {
+    if (action.kind === 'shortcut') {
+      SHORTCUT_ACTIONS[action.id]();
+    } else if (action.kind === 'settings') {
+      settingsTab = 'General';
+      settingsOpen = true;
+    } else {
+      void applyGroup(action.index);
+    }
+  }
+
+  async function runFromPalette(row: PaletteRow) {
+    // Unmount the palette before running the command so the new panel's focus
+    // and any `aria-modal` / `isTypingTarget` checks never see the palette.
+    paletteReturnFocus = null;
+    paletteOpen = false;
+    await tick();
+    runPaletteAction(row.action);
+  }
 
   /** The view a fresh seed of `view` should land on — `lastView` under
    *  "Last view" mode, `defaultView` otherwise. One place for the question,
@@ -1381,24 +1428,30 @@
 
   /** What a finished sync owes the window: everything it may have changed. */
   async function afterSync() {
-    {
-      await refreshStatus();
-      await refreshInvites();
-      // A sync can also change *which* calendars exist: a CalDAV account
-      // lists its collections again on every pass (#174), so a calendar or
-      // task list made or deleted on another device lands here, not at the
-      // next launch. Before the reload, so the grid draws with it. Quiet,
-      // like the tray: a failed read keeps the list the window already has.
-      try { calendars = await getCalendars(); } catch { /* keep the last list */ }
+    // A sync can also change *which* calendars exist: a CalDAV account
+    // lists its collections again on every pass (#174), so a calendar or
+    // task list made or deleted on another device lands here, not at the
+    // next launch. Both status and the calendar list settle before the
+    // reload, so the grid draws with the fresh calendars and `reload`'s
+    // `error` reset stays ordered after `refreshStatus`.
+    const refreshGrid = async () => {
+      await Promise.all([
+        refreshStatus(),
+        getCalendars().then((c) => { calendars = c; }, () => { /* keep the last list */ }),
+      ]);
       await reload();
       // A change whose own follow-up sync failed is retried now that a sync
       // has got through (spec 2026-10-09); nothing happens otherwise.
       void resyncPending(queuedRefresh);
-      // A sync brings tasks too — one completed on the phone, one added on
-      // the server — and the grid and the sidebar would otherwise keep
-      // showing the list as it was when the window opened.
-      await reloadTasks();
-    }
+    };
+    // Invitations and tasks write only their own state and keep their last
+    // rows on error, so they run alongside the grid refresh rather than
+    // holding it up.
+    await Promise.all([
+      refreshGrid(),
+      refreshInvites(),
+      reloadTasks(),
+    ]);
   }
 
   async function handleSignIn() {
@@ -1566,7 +1619,7 @@
    *  event popover are the two not in that list). */
   function pagingBlocked(): boolean {
     return form !== null || pendingDelete !== null || searchOpen || quickAdd !== null
-      || helpOpen || settingsOpen || pickerOpen || gridDetail !== null
+      || helpOpen || paletteOpen || settingsOpen || pickerOpen || gridDetail !== null
       || pendingEventMove !== null || importPath !== null;
   }
 
@@ -1700,7 +1753,7 @@
   $effect(() => {
     let active = true;
     async function receive() {
-      try { if (await takePreferences() && active) settingsOpen = true; }
+      try { if (await takePreferences() && active) { settingsTab = 'General'; settingsOpen = true; } }
       catch (e) { if (active) error = String(e); }
     }
     const un = listen('preferences-requested', () => { void receive(); });
@@ -1733,7 +1786,9 @@
     // a Year view on another year, kept its old offset and could show a
     // window without the hit's day in it.
     weekPanDays = 0;
-    const hitYear = new Date(startMs).getFullYear();
+    // The year of the day the jump lands on: an all-day hit on a calendar
+    // east of here is stored the evening before, a year early on 1 January.
+    const hitYear = new Date(anchorMs).getFullYear();
     yearNum = Math.min(Math.max(hitYear, YEAR_MIN), YEAR_MAX);
     const thisYear = new Date().getFullYear();
     if (hitYear >= thisYear && hitYear <= thisYear + 1) bigYearNum = hitYear;
@@ -2610,6 +2665,8 @@
     list: toggleList,
     // `X`, what goes in a checkbox (#165). Toggles, as Menu → Tasks… does.
     tasks: () => (tasksOpen = !tasksOpen),
+    fullscreen: () => { void toggleFullscreen().catch(() => {}); },
+    about: () => { settingsTab = 'About'; settingsOpen = true; },
     help: () => (helpOpen = true),
   };
 
@@ -2621,7 +2678,38 @@
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === ',') {
       e.preventDefault();
       if (!document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        settingsTab = 'General';
         settingsOpen = true;
+      }
+      return;
+    }
+    // Ctrl+K / Ctrl+Shift+P (⌘ on Mac) toggles the command palette (#256),
+    // including from plain inputs like the Tasks sidebar, without stacking over
+    // another modal. The key is only claimed when the palette opens or closes:
+    // in a modal's field Ctrl+K stays the text field's own (on macOS, delete to
+    // the end of the line).
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const chordKey = shortcutKeyFor(e.key, e.code);
+      if ((chordKey === 'k' && !e.shiftKey) || (chordKey === 'p' && e.shiftKey)) {
+        const canOpen = !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !settingsOpen
+          && !document.querySelector('[role="dialog"][aria-modal="true"]');
+        if (!paletteOpen && !canOpen) return;
+        e.preventDefault();
+        // A held chord is one toggle, not a flicker.
+        if (e.repeat) return;
+        if (paletteOpen) void closePalette();
+        else openPalette();
+        return;
+      }
+    }
+    // Ctrl+F / ⌘F opens search (#242), including while typing in an input
+    // (such as the Tasks sidebar), where bare `/` and function keys leave the
+    // field alone. Like `Ctrl+,`, it never stacks over an open modal dialog.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && shortcutKeyFor(e.key, e.code) === 'f') {
+      e.preventDefault();
+      if (!form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !paletteOpen
+          && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        searchOpen = true;
       }
       return;
     }
@@ -2634,7 +2722,7 @@
     // every view; the same guard set as the bare keys keeps a paste from
     // opening a second form over one already up.
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') {
-      if (copiedEvent && !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen) {
+      if (copiedEvent && !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !paletteOpen) {
         e.preventDefault();
         pasteCopied();
       }
@@ -2650,7 +2738,7 @@
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
       const n = groupIndexForCode(e.code);
       if (n !== null) {
-        if (n < calendarGroups.length && !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen
+        if (n < calendarGroups.length && !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !paletteOpen
             && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
           e.preventDefault();
           // A held chord is one apply, not one per auto-repeat.
@@ -2696,7 +2784,7 @@
     // opening a second form on top of the first is the same mistake by
     // keyboard. Escape is unaffected: each panel listens for it on `window`
     // itself.
-    if (form || pendingDelete || searchOpen || quickAdd || helpOpen) return;
+    if (form || pendingDelete || searchOpen || quickAdd || helpOpen || paletteOpen) return;
     // Nor while a header panel is open (the menu, the calendar list, the
     // invitation tray, the connect chooser): each marks itself
     // `data-overlay`. They are not modal, so the dialog check above misses
@@ -2715,6 +2803,10 @@
     )) return;
     const hit = SHORTCUT_LIST.find((s) => s.key === key || s.aliases?.includes(key));
     if (!hit) return;
+    if (hit.id === 'fullscreen' && e.repeat) {
+      e.preventDefault();
+      return;
+    }
     // Consumed where the table says so. `/`, `n`, and `q` need it because
     // WebKitGTK runs the keydown's default insertion after the new panel has
     // focused its field; `o`/Enter share the flag so the open action cannot
@@ -2750,6 +2842,8 @@
 >
   <Header
     bind:settingsOpen
+    bind:settingsTab
+    onshortcuts={() => (helpOpen = true)}
     {status} {anchorMs} weekStartMs={pannedWeekStartMs} {weekStartsToday} weekDays={weekViewDays}
     {showWeekNumbers} weekPanned={weekPanDays % 7 !== 0}
     weekNumberStartMs={hideWeekends() ? weekdayOnOrAfter(pannedWeekStartMs) : pannedWeekStartMs}
@@ -2956,6 +3050,18 @@
 
 {#if helpOpen}
   <ShortcutSheet onclose={() => (helpOpen = false)} />
+{/if}
+
+{#if paletteOpen}
+  <CommandPalette
+    rows={buildPaletteRows({
+      view,
+      eventSelected: selectedEvent() !== null,
+      calendarGroups,
+    })}
+    onrun={(row) => { void runFromPalette(row); }}
+    onclose={() => { void closePalette(); }}
+  />
 {/if}
 
 {#if gridSelId !== null && gridSelStart !== null && gridAnchor && gridDetail}

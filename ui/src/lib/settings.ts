@@ -448,3 +448,7 @@ export const setDisplayTimezone = (tz: string | null) =>
 export const minutesOf = (ms: number): number => Math.round(ms / 60_000);
 export const msOfMinutes = (min: number): number => Math.round(min * 60_000);
 
+/** Toggles fullscreen on the main window (#241) and returns the new state. */
+export const toggleFullscreen = () => invoke<boolean>('toggle_fullscreen');
+
+

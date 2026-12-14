@@ -17,6 +17,27 @@ pub enum ApiError {
     PreconditionFailed,
 }
 
+/// Google's own reason for a refused request: `error.message` from the JSON
+/// body, cut to 300 characters. `None` when the body says nothing readable.
+pub(crate) fn google_reason(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = v.get("error")?.get("message")?.as_str()?.trim();
+    (!message.is_empty()).then(|| message.chars().take(300).collect())
+}
+
+/// A failed write, with Google's reason in the local log (#250: a 400 on a
+/// save left nothing to go on). The error itself stays the status alone,
+/// because it reaches the screen and the reason is for the log.
+async fn write_failed(resp: reqwest::Response, what: &str) -> ApiError {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    match google_reason(&body) {
+        Some(reason) => tracing::warn!(%status, %reason, "Google refused to {what} an event"),
+        None => tracing::warn!(%status, "Google refused to {what} an event"),
+    }
+    ApiError::Http(format!("{status}"))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EventsRequest {
     pub sync_token: Option<String>,
@@ -256,7 +277,7 @@ impl CalendarClient {
             return Err(ApiError::PreconditionFailed);
         }
         if !resp.status().is_success() {
-            return Err(ApiError::Http(format!("{}", resp.status())));
+            return Err(write_failed(resp, "update").await);
         }
 
         resp.json::<model::Event>()
@@ -334,7 +355,7 @@ impl CalendarClient {
             .map_err(|e| ApiError::Transport(e.to_string()))?;
 
         if !resp.status().is_success() {
-            return Err(ApiError::Http(format!("{}", resp.status())));
+            return Err(write_failed(resp, "create").await);
         }
 
         resp.json::<model::Event>()
@@ -402,7 +423,7 @@ impl CalendarClient {
             return Err(ApiError::PreconditionFailed);
         }
         if !resp.status().is_success() {
-            return Err(ApiError::Http(format!("{}", resp.status())));
+            return Err(write_failed(resp, "move").await);
         }
 
         resp.json::<model::Event>()
@@ -458,7 +479,7 @@ impl CalendarClient {
             return Ok(());
         }
         if !resp.status().is_success() {
-            return Err(ApiError::Http(format!("{}", resp.status())));
+            return Err(write_failed(resp, "delete").await);
         }
         Ok(())
     }
@@ -481,6 +502,28 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_json_string, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// #250: Google's reason for a refused write is read out of its JSON
+    /// body for the log, and the error that reaches the screen stays the
+    /// status alone.
+    #[tokio::test]
+    async fn a_refused_write_keeps_googles_reason_for_the_log_only() {
+        assert_eq!(
+            google_reason(r#"{"error":{"code":400,"message":"Invalid start time.","errors":[]}}"#).as_deref(),
+            Some("Invalid start time."),
+        );
+        assert_eq!(google_reason("<html>Bad Request</html>"), None);
+        assert_eq!(google_reason(r#"{"error":{"message":"  "}}"#), None);
+        assert_eq!(google_reason(&format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(500))).unwrap().len(), 300);
+
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(r#"{"error":{"code":400,"message":"Invalid start time."}}"#))
+            .mount(&server).await;
+        let resp = reqwest::Client::new().patch(server.uri()).send().await.unwrap();
+        let err = write_failed(resp, "update").await;
+        assert_eq!(err.to_string(), "http error: 400 Bad Request", "the reason stays out of the shown error");
+    }
 
     /// The same rule as the CalDAV client's: a Google request that never
     /// comes back is given up on rather than holding the sync forever.

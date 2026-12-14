@@ -140,7 +140,14 @@ async fn invites_where(
     now_ms: i64,
     extra_clause: &str,
 ) -> anyhow::Result<Vec<InviteCandidate>> {
-    let sql = format!(
+    let sql = invites_sql(extra_clause);
+    let rows = sqlx::query(&sql).bind(now_ms).fetch_all(pool).await?;
+    invites_from_rows(pool, &rows, now_ms).await
+}
+
+/// The invitation query's text, apart so its plan can be tested as it runs.
+fn invites_sql(extra_clause: &str) -> String {
+    format!(
         "SELECT e.id, e.calendar_id, e.google_id, e.summary, e.start_utc, e.end_utc,
                 e.start_tz, e.is_all_day, e.recurrence,
                 e.organizer_email, e.attendees_json,
@@ -166,11 +173,16 @@ async fn invites_where(
                      AND LOWER(e.organizer_email) != LOWER(c.google_id)))
             {extra_clause}
           ORDER BY e.start_utc, e.id",
-    );
-    let rows = sqlx::query(&sql).bind(now_ms).fetch_all(pool).await?;
+    )
+}
 
+async fn invites_from_rows(
+    pool: &SqlitePool,
+    rows: &[sqlx::sqlite::SqliteRow],
+    now_ms: i64,
+) -> anyhow::Result<Vec<InviteCandidate>> {
     let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
+    for row in rows {
         if let Some(rule) = row.get::<Option<String>, _>("recurrence") {
             if !series_has_future_occurrence(pool, row, &rule, now_ms).await? {
                 continue;
@@ -306,6 +318,22 @@ mod tests {
 
     const NOW: i64 = 1_786_352_400_000;
     const HOUR: i64 = 3_600_000;
+
+    /// The tray's read, as it runs, starts from the unanswered rows through
+    /// their own index (migration 0022). Without `ANALYZE`, as real installs
+    /// run: statistics from this near-empty fixture would steer the planner
+    /// somewhere no install goes.
+    #[tokio::test]
+    async fn the_invitation_query_starts_from_its_index() {
+        let pool = seeded_pool().await;
+        for clause in ["AND c.selected = 1 AND e.id NOT IN (SELECT event_id FROM dismissed_invites)",
+                       "AND e.id NOT IN (SELECT event_id FROM invite_notices)"] {
+            let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", invites_sql(clause)))
+                .bind(0_i64).fetch_all(&pool).await.unwrap()
+                .iter().map(|r| r.get::<String, _>("detail")).collect();
+            assert!(plan.iter().any(|d| d.contains("idx_events_needs_action")), "{plan:?}");
+        }
+    }
 
     async fn seeded_pool() -> SqlitePool {
         let pool = connect_memory().await.unwrap();

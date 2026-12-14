@@ -70,6 +70,7 @@
     signingIn = false, onCancelSignIn = () => {},
     calendars,
     onclose,
+    onshortcuts,
     onSignIn,
     oncalendarchange,
     onappearancechange,
@@ -110,6 +111,8 @@
      *  every unrelated settings reaction (including a weather cache read). */
     onappearancechange?: (s: AppearancePreferences) => void;
     onclose: () => void;
+    /** Opens the `?` keyboard-shortcut sheet after closing this dialog (#244). */
+    onshortcuts?: () => void;
     onSignIn: () => void;
     /** A calendar was shown, hidden, added or removed: reload. Passed through
      *  untouched, exactly as the popover passes it. */
@@ -2283,6 +2286,7 @@
         <div class="links">
           <a href="https://github.com/x3me/omacal" onclick={e => { e.preventDefault(); openLink('repository'); }}>GitHub repository</a>
           <a href="https://omacal.app" onclick={e => { e.preventDefault(); openLink('site'); }}>omacal.app</a>
+          <button type="button" onclick={() => { onclose(); onshortcuts?.(); }}>Keyboard shortcuts</button>
         </div>
         <label class="check section-start">
           <input
@@ -2449,7 +2453,9 @@
   .about { max-width: 52ch; margin: 0 auto; }
   .about .mark { display: block; width: 96px; height: 96px; margin: 8px auto 20px; }
   .about p { margin: 0 0 14px; line-height: 1.55; }
-  .about .links { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 4px; }
+  .about .links { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; margin-top: 4px; }
+  .about .links button:hover { color: var(--text); }
+  .about .links button:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
   .about a { color: var(--accent); }
   .appearance-section { align-self: stretch; display: flex; flex-direction: column;
                         gap: 14px; padding: 8px 0 16px; margin-top: 16px; }

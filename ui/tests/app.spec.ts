@@ -749,6 +749,20 @@ test.describe('App', () => {
     await expect(page.locator('h1')).toHaveText('January 2024');
   });
 
+  /** An all-day hit's year is its own date's, not its instant's. New Year's
+   *  Day on a calendar east of here is stored at 22:00 UTC on 31 December,
+   *  and Year view landed on the year before (the jump took the year from
+   *  that instant while the day came from the date). */
+  test('a search jump in Year view lands on an all-day hit\'s own year', async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('4');
+    await expect(page.locator('.ygrid')).toHaveAttribute('data-year', '2024');
+    await page.keyboard.press('/');
+    await page.getByLabel('Search events and tasks').fill('new year');
+    await page.getByRole('dialog', { name: 'Search' }).getByRole('listitem').first().click();
+    await expect(page.locator('.ygrid')).toHaveAttribute('data-year', '2025');
+  });
+
   test('the anchor date reaches Year view too, but never Big Year', async ({ page }) => {
     // Spec §5 says "every switch", and Year is a switch. `yearNum` is its own
     // counter seeded from the real clock, so Year used to open on the current
@@ -7016,6 +7030,76 @@ test.describe('App: the keyboard sheet', () => {
     // it — the sweep proved that by deleting the `preventDefault` and staying
     // green. This runs under webkit too, which is where the bug lives.
     await expect(page.getByRole('searchbox', { name: 'Search events and tasks' })).toHaveValue('');
+  });
+
+  test('F11 toggles full screen on and off (#241)', async ({ page }) => {
+    await openApp(page);
+    expect(await page.evaluate(() => window.__harness.isFullscreen())).toBe(false);
+
+    await page.keyboard.press('F11');
+    await expect.poll(() => page.evaluate(() => window.__harness.isFullscreen())).toBe(true);
+
+    await page.keyboard.press('F11');
+    await expect.poll(() => page.evaluate(() => window.__harness.isFullscreen())).toBe(false);
+    const count = await page.evaluate(() =>
+      window.__harness.calls.filter((c) => c.cmd === 'toggle_fullscreen').length,
+    );
+    expect(count).toBe(2);
+  });
+
+  test('Ctrl+F and Meta+F open search even from an input, while /, F1 and F11 are not stolen (#242)', async ({ page }) => {
+    await openApp(page);
+
+    await page.keyboard.press('Control+f');
+    const search = page.getByRole('dialog', { name: 'Search' });
+    await expect(search).toBeVisible();
+    await expect(page.getByRole('searchbox', { name: 'Search events and tasks' })).toHaveValue('');
+    await page.keyboard.press('Escape');
+    await expect(search).toHaveCount(0);
+
+    await page.keyboard.press('Meta+f');
+    await expect(search).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(search).toHaveCount(0);
+
+    // Focus a real non-modal text input in the Tasks sidebar.
+    await page.keyboard.press('x');
+    const taskInput = page.getByRole('textbox', { name: 'New task title' });
+    await taskInput.click();
+    await page.keyboard.type('/');
+    await page.keyboard.press('F1');
+    await page.keyboard.press('F11');
+
+    await expect(taskInput).toHaveValue('/');
+    await expect(search).toHaveCount(0);
+    await expect(page.getByRole('dialog', { name: 'Settings' })).toHaveCount(0);
+    expect(await page.evaluate(() => window.__harness.isFullscreen())).toBe(false);
+
+    // Ctrl+F IS claimed while typing in that input.
+    await page.keyboard.press('Control+f');
+    await expect(search).toBeVisible();
+  });
+
+  test('F1 opens About and its Keyboard shortcuts button opens the ? list (#243, #244)', async ({ page }) => {
+    await openApp(page);
+    await page.keyboard.press('F1');
+
+    const settings = page.getByRole('dialog', { name: 'Settings' });
+    await expect(settings).toBeVisible();
+    await expect(settings.getByRole('tab', { name: 'About' })).toHaveAttribute('aria-selected', 'true');
+    const aboutPane = settings.getByRole('tabpanel', { name: 'About' });
+    await expect(aboutPane).toBeVisible();
+
+    await aboutPane.getByRole('button', { name: 'Keyboard shortcuts' }).click();
+    await expect(settings).toHaveCount(0);
+    await expect(sheet(page)).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(sheet(page)).toHaveCount(0);
+
+    // Subsequent Ctrl+, still lands on General rather than staying stuck on About.
+    await page.keyboard.press('Control+Comma');
+    await expect(settings.getByRole('tab', { name: 'General' })).toHaveAttribute('aria-selected', 'true');
   });
 });
 

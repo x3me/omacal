@@ -642,7 +642,7 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             Some(TrayAction::SyncNow) => crate::sync_loop::request_now(app),
-            Some(TrayAction::Quit) => app.exit(0),
+            Some(TrayAction::Quit) => crate::exit_app(app, 0),
             // An id the menu did not put there. Nothing to do, and nothing
             // worth crashing the app over.
             None => tracing::warn!(id = %event.id.as_ref(), "unknown tray menu id"),
