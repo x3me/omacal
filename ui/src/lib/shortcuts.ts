@@ -124,6 +124,37 @@ export const SHORTCUT_TEXT: Record<ShortcutId, string> = {
   help: 'This list',
 };
 
+/** When a shortcut row appears in the command palette. Keyed by `ShortcutId`
+ *  so adding a key to `SHORTCUTS` forces a compile-time palette decision. */
+export type PaletteRule = 'always' | 'listable' | 'eventSelected' | 'never';
+
+export const SHORTCUT_PALETTE: Record<ShortcutId, PaletteRule> = {
+  day: 'always',
+  week: 'always',
+  month: 'always',
+  year: 'always',
+  bigyear: 'always',
+  prev: 'always',
+  next: 'always',
+  // Cursor stepping only makes sense as repeated bare keys on the grid.
+  prevDay: 'never',
+  nextDay: 'never',
+  prevEvent: 'never',
+  nextEvent: 'never',
+  today: 'always',
+  search: 'always',
+  openSelected: 'eventSelected',
+  deleteSelected: 'eventSelected',
+  create: 'always',
+  quickCreate: 'always',
+  // `toggleList` is a no-op in Year and Big Year, where there is no list mode.
+  list: 'listable',
+  tasks: 'always',
+  fullscreen: 'always',
+  about: 'always',
+  help: 'always',
+};
+
 /**
  * The modifier chords, beside the table rather than in it.
  *
@@ -147,6 +178,7 @@ export const MOD_LABEL =
 const ALT_LABEL = MOD_LABEL === '⌘' ? 'Option' : 'Alt';
 
 export const CHORDS: { label: string; text: string; hint?: string }[] = [
+  { label: `${MOD_LABEL} K / ${MOD_LABEL} Shift P`, text: 'Command palette' },
   { label: `${MOD_LABEL} F`, text: 'Open search' },
   { label: `${MOD_LABEL} ,`, text: 'Open settings' },
   { label: `${MOD_LABEL} C`, text: 'Copy the event',
