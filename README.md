@@ -105,8 +105,8 @@ Five views, Day to a whole-year ribbon; quick add from one typed line
 (`q`), shown as a receipt before anything is created; the weather in every
 day's header; a week that can start today and
 show the next three, five or seven days; keyboard-first, with a command
-palette and `?` showing every key; a list mode that leaves empty days out; search that resolves a
-repeating event to one result; several accounts, with colours that stay
+palette and `?` showing every key; a list mode that leaves empty days out;
+search that resolves a repeating event to one result; several accounts, with colours that stay
 local; reminders that mirror what your phone fires; titles you keep on the
 calendar, busy, but out of the menu bar and the reminders; the same meeting held on
 two calendars drawn as one block, if you turn it on; and an interface scale

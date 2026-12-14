@@ -243,6 +243,19 @@ test.describe('command palette in the app', () => {
     await expect(palette(page)).toHaveCount(0);
     await expect(form).toBeVisible();
 
+    // Blocked, the chord is not claimed either: in the form's field Ctrl+K is
+    // still the field's own (on macOS, delete to the end of the line).
+    const title = form.getByLabel('Title');
+    await expect(title).toBeFocused();
+    const claimed = await title.evaluate((el) => {
+      const ev = new KeyboardEvent('keydown', {
+        key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true, cancelable: true,
+      });
+      el.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    expect(claimed).toBe(false);
+
     await page.keyboard.press('Escape');
     await expect(form).toHaveCount(0);
 

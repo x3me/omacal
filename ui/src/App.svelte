@@ -798,9 +798,16 @@
     selectKeyboard(moved.cursor);
   }
 
+  /** The event under the vim-style cursor, or null when the mouse has hidden
+   *  the selection or the view has no cursor. One gate for `o`, Backspace and
+   *  the palette's event rows, so the palette never offers what they refuse. */
+  function selectedEvent() {
+    if (!keyboardActive || !listable(view)) return null;
+    return eventAtCursor(keyboardDays, keyboardCursor);
+  }
+
   function openSelectedEvent() {
-    if (!keyboardActive || !listable(view)) return;
-    const event = eventAtCursor(keyboardDays, keyboardCursor);
+    const event = selectedEvent();
     if (!event) return;
     const el = document.querySelector<HTMLElement>('[data-kbd-selected-event]');
     const r = el?.getBoundingClientRect();
@@ -821,8 +828,7 @@
    * Nothing is deleted by the key itself, and nothing is asked about a
    * selection the mouse has hidden — the same gate as `openSelectedEvent`. */
   async function deleteSelectedEvent() {
-    if (!keyboardActive || !listable(view)) return;
-    const event = eventAtCursor(keyboardDays, keyboardCursor);
+    const event = selectedEvent();
     if (!event) return;
     // Not on Google yet: nothing to delete until it saves (part 3 spec §5).
     if (isUnsaved(event)) return;
@@ -2664,18 +2670,20 @@
     }
     // Ctrl+K / Ctrl+Shift+P (⌘ on Mac) toggles the command palette (#256),
     // including from plain inputs like the Tasks sidebar, without stacking over
-    // another modal.
+    // another modal. The key is only claimed when the palette opens or closes:
+    // in a modal's field Ctrl+K stays the text field's own (on macOS, delete to
+    // the end of the line).
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const chordKey = shortcutKeyFor(e.key, e.code);
       if ((chordKey === 'k' && !e.shiftKey) || (chordKey === 'p' && e.shiftKey)) {
+        const canOpen = !form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !settingsOpen
+          && !document.querySelector('[role="dialog"][aria-modal="true"]');
+        if (!paletteOpen && !canOpen) return;
         e.preventDefault();
+        // A held chord is one toggle, not a flicker.
         if (e.repeat) return;
-        if (paletteOpen) {
-          void closePalette();
-        } else if (!form && !pendingDelete && !searchOpen && !quickAdd && !helpOpen && !settingsOpen
-            && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
-          openPalette();
-        }
+        if (paletteOpen) void closePalette();
+        else openPalette();
         return;
       }
     }
@@ -3032,7 +3040,7 @@
   <CommandPalette
     rows={buildPaletteRows({
       view,
-      eventSelected: keyboardActive && listable(view) && eventAtCursor(keyboardDays, keyboardCursor) !== null,
+      eventSelected: selectedEvent() !== null,
       calendarGroups,
     })}
     onrun={(row) => { void runFromPalette(row); }}
