@@ -193,6 +193,9 @@ export type Harness = {
   /** The values `set_setting` was sent for one key, oldest first — what a
    *  spec reads where it once filtered `calls` by a per-setting command. */
   settingValues(key: string): any[];
+  /** What "Check now" hears from GitHub: a newer release, `null` for already
+   *  the latest (the default), or the backend's sentence for a failure. */
+  updateCheckAnswers(answer: { version: string; url: string } | null | { error: string }): void;
 };
 
 /** What the `export_event` stub answers. A spec sets it through
@@ -285,8 +288,13 @@ async function whenListening(event: string, polls = 300): Promise<void> {
   throw new Error(`nothing is listening for "${event}"`);
 }
 
+let updateCheckAnswer: { version: string; url: string } | null | { error: string } = null;
+
 const harness: Harness = {
   calls: [],
+  updateCheckAnswers(answer) {
+    updateCheckAnswer = answer;
+  },
   isFullscreen() {
     return fullscreen;
   },
@@ -1336,6 +1344,9 @@ export function installTauriStub(scenario: string): Harness {
         return fullscreen;
       // The backend resolves the address; the stub only records which was asked for.
       case 'open_project_link': return null;
+      case 'check_for_update':
+        if (updateCheckAnswer && 'error' in updateCheckAnswer) throw updateCheckAnswer.error;
+        return updateCheckAnswer;
       // `settings::set_setting`, played: one case, keyed as the backend's
       // `Setting` enum is. The refusals are the backend's own, mirrored so a
       // spec can watch the form surface them — a stub that accepted anything

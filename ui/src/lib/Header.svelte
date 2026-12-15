@@ -220,6 +220,13 @@
   /** What went wrong, in the sentence the backend chose for showing. Shown
    *  in the banner in place of the offer; cleared by trying again. */
   let updateError = $state<string | null>(null);
+  /** The banner's button and About's, after "Check now" finds one (#259):
+   *  one download, whichever was pressed. */
+  async function runUpdate() {
+    updating = true; updateError = null;
+    try { await onUpdate(); }
+    catch (e) { updateError = String(e); updating = false; }
+  }
   /** Where the system zone went, when it moved out from under this process. */
   const tzChange = $derived(status?.system_tz_change ?? null);
   /** Session-local like `updateDismissed` — living with the old zone until a
@@ -557,6 +564,12 @@
     initialTab={settingsTab}
     initialAccountForm={settingsForm}
     initialReconnect={settingsReconnect}
+    selfUpdate={status?.self_update ?? false}
+    {updating}
+    {updateError}
+    onupdate={runUpdate}
+    onwhatsnew={onWhatsNew}
+    onupdatefound={() => (updateDismissed = false)}
     onSignIn={() => {
       settingsOpen = false;
       onSignIn();
@@ -645,12 +658,7 @@
     {#if status?.self_update}
       <span>{updateError ?? `OmaCal ${update.version} is available.`}</span>
       <span class="notice-actions">
-        <button class="primary" disabled={updating}
-                onclick={async () => {
-                  updating = true; updateError = null;
-                  try { await onUpdate(); }
-                  catch (e) { updateError = String(e); updating = false; }
-                }}>
+        <button class="primary" disabled={updating} onclick={runUpdate}>
           {updating ? 'Updating…' : 'Update'}
         </button>
         <button onclick={onWhatsNew}>What's new</button>

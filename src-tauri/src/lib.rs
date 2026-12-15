@@ -1984,6 +1984,7 @@ pub fn run() {
             sync_now,
             update::open_latest_release,
             update::install_update,
+            update::check_for_update,
             commands::open_conference,
             commands::open_link,
             weather::get_weather,

@@ -63,6 +63,10 @@ export const openLatestRelease = () => invoke<void>('open_latest_release');
  *  just before the restart lands, so the button gets to say "Updating…";
  *  rejects with the sentence the banner should show. */
 export const installUpdate = () => invoke<void>('install_update');
+/** Settings → About → "Check now" (#259): asks GitHub at once. The newer
+ *  release, or `null` when this is the latest; rejects with the sentence to
+ *  show when the check could not find out, which is neither. */
+export const checkForUpdate = () => invoke<{ version: string; url: string } | null>('check_for_update');
 /** Restarts the app — the moved-zone banner's one action. The backend delays
  *  the re-exec long enough for this call to resolve, so the button can say
  *  "Restarting…" instead of dying mid-await. */
