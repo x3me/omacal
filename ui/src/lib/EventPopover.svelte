@@ -7,7 +7,8 @@
   import { calendarInk, type Calendar } from './calendars';
   import { exportEvent, openConference, openLink } from './api';
   import { clockFormat } from './clock.svelte';
-  import { formatClock } from './timefmt';
+  import { formatClock, secondClock } from './timefmt';
+  import { secondZone } from './secondzone.svelte';
   import { onMount, tick } from 'svelte';
   import { escapeCloses } from './dismiss.svelte';
   import { placePopover, type Rect } from './position';
@@ -185,6 +186,13 @@
     }
     return `${dayOfInstant(occurrenceStartMs)} · ${hhmm(occurrenceStartMs)}–${hhmm(occurrenceEndMs)}`;
   });
+
+  /** The occurrence on the second time zone's clock, when one is set — the
+   *  form's own echo line, on the card. Beside the date line rather than in
+   *  it, so copying the date and time still copies one clock. */
+  const second = $derived(detail.is_all_day
+    ? null
+    : secondClock(occurrenceStartMs, occurrenceEndMs, secondZone(), clockFormat()));
 
   // A neutral default so `.pop` renders (and so `offsetWidth`/`offsetHeight`
   // are measurable at all) before `onMount` below can place it for real.
@@ -627,7 +635,8 @@
   <p class="when"><button type="button" class="copyfield" aria-label="Copy date and time"
      data-copy-label="date and time"
      data-copy-value={whenLine} onclick={() => copyField(whenLine, 'date and time')}
-     >{whenLine}</button></p>
+     >{whenLine}</button>{#if second}<span class="zwhen" data-testid="popover-second-zone"
+     >{second.start}–{second.end} <small>{second.label}</small></span>{/if}</p>
   {#if cadence}<p class="cadence"><button type="button" class="copyfield" aria-label="Copy repeat schedule"
                        data-copy-label="repeat schedule" data-copy-value={cadence}
                        onclick={() => copyField(cadence!, 'repeat schedule')}
@@ -877,6 +886,8 @@
   .caldot:hover { border-color: var(--muted); }
   .caldot:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
   .when { color: var(--muted); font-size: 11px; margin: 0 0 8px; }
+  .zwhen { display: block; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .zwhen small { font-size: 9px; letter-spacing: .04em; opacity: .85; }
 
   /* `pre-wrap` on the text alone: on the whole block it also kept the line
      breaks of this markup between the heading and the text, and drew them as
