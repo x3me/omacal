@@ -1,7 +1,16 @@
 import { test, expect, type Page } from '@playwright/test';
 import { APP_MON, APP_NOW } from './fixtures';
-import { buildPaletteRows, filterPaletteRows, foldPaletteText } from '../src/lib/palette';
+import { buildCalendarRows, buildPaletteRows, filterPaletteRows, foldPaletteText } from '../src/lib/palette';
 import { MOD_LABEL, SHORTCUT_LIST, SHORTCUT_PALETTE } from '../src/lib/shortcuts';
+import type { Calendar } from '../src/lib/calendars';
+
+/** A calendar as the palette reads one: shown or hidden, tickable or not, and
+ *  named. Google's on `me@x.com` unless a spec says otherwise. */
+const cal = (o: Partial<Calendar> & { id: number; summary: string }): Calendar => ({
+  account_id: 1, account_email: 'me@x.com', provider: 'google', color_hex: null,
+  color_override: null, selected: true, sync_enabled: true, is_primary: false,
+  access_role: 'owner', supports_events: true, ...o,
+});
 
 test.describe('command palette rows and filtering', () => {
   test('every ShortcutId has a palette rule and the expected commands appear per view', () => {
@@ -13,6 +22,7 @@ test.describe('command palette rows and filtering', () => {
       view: 'week',
       eventSelected: false,
       calendarGroups: [],
+      calendars: [],
     });
     expect(weekRows.map((r) => r.id)).toEqual([
       'shortcut:day',
@@ -42,11 +52,11 @@ test.describe('command palette rows and filtering', () => {
     });
 
     for (const v of ['day', 'week', 'month'] as const) {
-      const ids = buildPaletteRows({ view: v, eventSelected: false, calendarGroups: [] }).map((r) => r.id);
+      const ids = buildPaletteRows({ view: v, eventSelected: false, calendarGroups: [], calendars: [] }).map((r) => r.id);
       expect(ids).toContain('shortcut:list');
     }
     for (const v of ['year', 'bigyear'] as const) {
-      const ids = buildPaletteRows({ view: v, eventSelected: false, calendarGroups: [] }).map((r) => r.id);
+      const ids = buildPaletteRows({ view: v, eventSelected: false, calendarGroups: [], calendars: [] }).map((r) => r.id);
       expect(ids).not.toContain('shortcut:list');
     }
   });
@@ -56,6 +66,7 @@ test.describe('command palette rows and filtering', () => {
       view: 'week',
       eventSelected: false,
       calendarGroups: [],
+      calendars: [],
     }).map((r) => r.id);
     expect(withoutSelection).not.toContain('shortcut:openSelected');
     expect(withoutSelection).not.toContain('shortcut:deleteSelected');
@@ -64,6 +75,7 @@ test.describe('command palette rows and filtering', () => {
       view: 'week',
       eventSelected: true,
       calendarGroups: [],
+      calendars: [],
     });
     expect(withSelection.find((r) => r.id === 'shortcut:openSelected')).toMatchObject({
       group: 'Doing things',
@@ -86,6 +98,7 @@ test.describe('command palette rows and filtering', () => {
       view: 'week',
       eventSelected: false,
       calendarGroups: groups,
+      calendars: [],
     }).filter((r) => r.action.kind === 'calendarGroup');
 
     expect(groupRows).toHaveLength(10);
@@ -103,6 +116,93 @@ test.describe('command palette rows and filtering', () => {
       label: null,
       action: { kind: 'calendarGroup', index: 9 },
     });
+  });
+
+  test('the calendars are one row among the commands, and only when there is a calendar to list', () => {
+    const rowsFor = (calendars: Calendar[]) => buildPaletteRows({
+      view: 'week',
+      eventSelected: false,
+      calendarGroups: [{ name: 'Work', calendarIds: [1] }],
+      calendars,
+    });
+
+    const rows = rowsFor([cal({ id: 1, summary: 'Team' }), cal({ id: 2, summary: 'Dana Ivanova', selected: false })]);
+    // One row however many calendars, ahead of the saved groups, and no
+    // calendar of its own among the commands.
+    expect(rows.slice(-3).map((r) => r.id)).toEqual(['chord:settings', 'calendars', 'group:0']);
+    expect(rows.find((r) => r.id === 'calendars')).toMatchObject({
+      group: 'Calendars',
+      text: 'Show or hide a calendar…',
+      label: null,
+      action: { kind: 'calendars' },
+    });
+    expect(filterPaletteRows(rows, 'team')).toEqual([]);
+    expect(filterPaletteRows(rows, 'cal')[0]?.id).toBe('calendars');
+
+    // A removed calendar and an "On this device" list have a disabled box:
+    // with only those, the row would open an empty list.
+    const none = rowsFor([
+      cal({ id: 3, summary: 'Old project', sync_enabled: false, selected: false }),
+      cal({ id: 4, summary: 'Chores', provider: 'local', sync_enabled: false }),
+    ]);
+    expect(none.slice(-2).map((r) => r.id)).toEqual(['chord:settings', 'group:0']);
+  });
+
+  test('each calendar whose box can be ticked gets a row that says what choosing it does', () => {
+    const rows = buildCalendarRows([
+      cal({ id: 1, summary: 'Team' }),
+      cal({ id: 2, summary: 'Dana Ivanova', selected: false }),
+      // Drawn in Menu → Calendars with a disabled box, so there is nothing
+      // for a row to do.
+      cal({ id: 3, summary: 'Old project', sync_enabled: false, selected: false }),
+      cal({ id: 4, summary: 'Chores', provider: 'local', sync_enabled: false }),
+    ]);
+
+    // The list's own order, and nothing but calendars.
+    expect(rows).toEqual([
+      {
+        id: 'calendar:1', group: 'Calendars', text: 'Hide calendar: Team', label: null,
+        keywords: ['me@x.com'], action: { kind: 'calendar', id: 1 },
+      },
+      {
+        id: 'calendar:2', group: 'Calendars', text: 'Show calendar: Dana Ivanova', label: null,
+        keywords: ['me@x.com'], action: { kind: 'calendar', id: 2 },
+      },
+    ]);
+  });
+
+  test('a name two calendars share says which account each is on, and no other name does', () => {
+    const rows = buildCalendarRows([
+      cal({ id: 1, summary: 'Birthdays' }),
+      cal({ id: 2, summary: 'Team' }),
+      cal({ id: 3, summary: 'Birthdays', account_id: 2, account_email: 'me@work.example' }),
+      // Not tickable, so it gets no row and makes no name a shared one.
+      cal({ id: 4, summary: 'Team', account_id: 2, account_email: 'me@work.example', sync_enabled: false }),
+    ]);
+
+    expect(rows.map((r) => r.text)).toEqual([
+      'Hide calendar: Birthdays (me@x.com)',
+      'Hide calendar: Team',
+      'Hide calendar: Birthdays (me@work.example)',
+    ]);
+  });
+
+  test('a calendar is found by its name, its account or the name its provider gave it', () => {
+    const rows = buildCalendarRows([
+      cal({ id: 1, summary: 'Dana', provider_summary: 'dana.ivanova@work.example', label_override: 'Dana' }),
+      cal({ id: 2, summary: 'Équipe', selected: false, account_id: 2, account_email: 'me@home.example' }),
+    ]);
+    const found = (q: string) => filterPaletteRows(rows, q).map((r) => r.id);
+
+    expect(found('dana')).toEqual(['calendar:1']);
+    expect(found('ivanova')).toEqual(['calendar:1']);
+    expect(found('equipe')).toEqual(['calendar:2']);
+    expect(found('home.example')).toEqual(['calendar:2']);
+    // The verb is the row's own text and nobody's keyword: "hide" lists what
+    // can be hidden, and a hidden calendar is not among it.
+    expect(found('hide')).toEqual(['calendar:1']);
+    expect(found('show')).toEqual(['calendar:2']);
+    expect(found('calendar')).toEqual(['calendar:1', 'calendar:2']);
   });
 
   test('filtering ranks word-prefix matches ahead of mid-word matches and preserves table order on ties', () => {
@@ -133,6 +233,7 @@ test.describe('command palette rows and filtering', () => {
       view: 'week',
       eventSelected: false,
       calendarGroups: [{ name: 'Équipe Café', calendarIds: [1] }],
+      calendars: [],
     });
 
     expect(filterPaletteRows(rows, 'equipe').map((r) => r.id)).toEqual(['group:0']);
@@ -300,6 +401,102 @@ test.describe('command palette in the app', () => {
         .map((c) => (c.args as { ids: number[] }).ids),
     );
     expect(calls[calls.length - 1]).toEqual([7, 8, 9]);
+  });
+
+  test('the calendars open as a list of their own, and choosing one hides it, then offers to show it', async ({ page }) => {
+    await page.clock.setFixedTime(APP_NOW);
+    await openReadyApp(page, 'calendar-groups');
+    const toggles = () => page.evaluate(() =>
+      window.__harness.calls
+        .filter((c) => c.cmd === 'set_calendar_selected')
+        .map((c) => c.args as { id: number; on: boolean }),
+    );
+    const calendarInput = palette(page).getByRole('combobox', { name: 'Type a calendar' });
+    const options = palette(page).getByRole('option');
+    /** Ctrl+K, then the row that opens the calendars, found by typing. */
+    const openCalendars = async () => {
+      await page.keyboard.press('Control+k');
+      await paletteInput(page).fill('cal');
+      await expect(options.first()).toHaveText(/Show or hide a calendar…/);
+      await page.keyboard.press('Enter');
+      await expect(calendarInput).toBeFocused();
+    };
+
+    // Among the commands a calendar's name finds nothing: the list is a step in.
+    await page.keyboard.press('Control+k');
+    await paletteInput(page).fill('team');
+    await expect(palette(page).getByText('No commands')).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    await openCalendars();
+    // The same panel, emptied of what found the row, listing calendars and
+    // nothing else. "Chores" is an On this device list, so it is not among them.
+    await expect(palette(page)).toBeVisible();
+    await expect(calendarInput).toHaveValue('');
+    await expect(palette(page).getByRole('listbox', { name: 'Calendars' })).toBeVisible();
+    await expect(options).toHaveText([
+      /Hide calendar: Holidays in Bulgaria/, /Hide calendar: Team/, /Hide calendar: Personal/,
+    ]);
+    await expect(toggles()).resolves.toEqual([]);
+
+    await calendarInput.fill('team');
+    await expect(options).toHaveText([/Hide calendar: Team/]);
+    await page.keyboard.press('Enter');
+    await expect(palette(page)).toHaveCount(0);
+    await expect.poll(toggles).toEqual([{ id: 8, on: false }]);
+
+    // Opened again it is the commands again, and the calendar list, read
+    // again since, offers the other half. A click works as Enter does.
+    await openCalendars();
+    await calendarInput.fill('chores');
+    await expect(palette(page).getByText('No calendars')).toBeVisible();
+    await calendarInput.fill('team');
+    await expect(options).toHaveText([/Show calendar: Team/]);
+    await options.first().click();
+    await expect(palette(page)).toHaveCount(0);
+    await expect.poll(toggles).toEqual([{ id: 8, on: false }, { id: 8, on: true }]);
+  });
+
+  test('the row that opens the calendars answers to a click, and Backspace on an empty field steps back', async ({ page }) => {
+    await page.clock.setFixedTime(APP_NOW);
+    await openReadyApp(page, 'calendar-groups');
+    const calendarInput = palette(page).getByRole('combobox', { name: 'Type a calendar' });
+
+    await page.keyboard.press('Control+k');
+    await palette(page).getByRole('option', { name: /Show or hide a calendar…/ }).click();
+    // The click took the focus to the row; typing has to land in the field.
+    await expect(calendarInput).toBeFocused();
+    await page.keyboard.press('Escape');
+
+    // Reached with the arrows it is far down the commands, and the list it
+    // opens still starts from its own top.
+    await page.keyboard.press('Control+k');
+    const at = await palette(page).getByRole('option').evaluateAll((rows) =>
+      rows.findIndex((row) => row.textContent?.includes('Show or hide a calendar')));
+    expect(at).toBeGreaterThan(2);
+    for (let i = 0; i < at; i++) await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await expect(calendarInput).toBeFocused();
+    await expect(calendarInput).toHaveAttribute('aria-activedescendant', 'command-palette-opt-0');
+
+    // With something typed, Backspace is the field's own.
+    await calendarInput.fill('t');
+    await page.keyboard.press('Backspace');
+    await expect(calendarInput).toHaveValue('');
+    await expect(palette(page).getByRole('listbox', { name: 'Calendars' })).toBeVisible();
+
+    // With nothing left, it takes back the step, to the commands from the top.
+    await page.keyboard.press('ArrowDown');
+    await expect(calendarInput).toHaveAttribute('aria-activedescendant', 'command-palette-opt-1');
+    await page.keyboard.press('Backspace');
+    await expect(paletteInput(page)).toBeFocused();
+    await expect(palette(page).getByRole('listbox', { name: 'Commands' })).toBeVisible();
+    await expect(paletteInput(page)).toHaveAttribute('aria-activedescendant', 'command-palette-opt-0');
+    await expect(palette(page).locator('#command-palette-opt-0')).toHaveText(/Day/);
+
+    // And there Backspace is nothing: the palette stays, on the commands.
+    await page.keyboard.press('Backspace');
+    await expect(palette(page).getByRole('listbox', { name: 'Commands' })).toBeVisible();
   });
 
   test('New event from the palette opens the form with no palette left behind', async ({ page }) => {
