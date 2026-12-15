@@ -1677,6 +1677,72 @@ test.describe('Header', () => {
     expect(values[0]).toBe(false);
   });
 
+  /** "Check now" (#259). Each answer says which one it is: the failure above
+   *  all, which must not read as being up to date. */
+  test('Check now says you have the latest, with the daily check off too', async ({ page }) => {
+    await page.goto(show('Header', 'connected'));
+    const modal = await openSettings(page, 'About');
+    const answer = modal.getByTestId('update-answer');
+    await expect(answer).toHaveText('');
+    await modal.getByRole('checkbox', { name: 'Check for updates' }).uncheck();
+
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    await expect(answer).toHaveText('You have the latest version.');
+    await expect(modal.getByRole('button', { name: 'Check now' })).toBeEnabled();
+    const asked = await page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: any) => c.cmd === 'check_for_update').length);
+    expect(asked).toBe(1);
+  });
+
+  test('Check now that cannot find out says so, and a later one can succeed', async ({ page }) => {
+    await page.goto(show('Header', 'connected'));
+    const modal = await openSettings(page, 'About');
+    const answer = modal.getByTestId('update-answer');
+    await page.evaluate(() => (window as any).__harness
+      .updateCheckAnswers({ error: 'Could not check for updates. Try again later.' }));
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    await expect(answer).toHaveText('Could not check for updates. Try again later.');
+
+    await page.evaluate(() => (window as any).__harness.updateCheckAnswers(null));
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    await expect(answer).toHaveText('You have the latest version.');
+  });
+
+  test('a packaged install hears of a newer version, with no Update button', async ({ page }) => {
+    await page.goto(show('Header', 'connected'));
+    const modal = await openSettings(page, 'About');
+    await page.evaluate(() => (window as any).__harness
+      .updateCheckAnswers({ version: '0.3.0', url: 'https://example.com' }));
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    const answer = modal.getByTestId('update-answer');
+    await expect(answer).toContainText('OmaCal 0.3.0 is available. Re-run the install command to update.');
+    await expect(answer.getByRole('button', { name: "What's new" })).toBeVisible();
+    await expect(answer.getByRole('button', { name: 'Update' })).toHaveCount(0);
+  });
+
+  /** The banner may have been dismissed, so the offer has to be here, and the
+   *  banner comes back. This fixture's update fails, which shows the pane
+   *  sharing the header's one update: its error, and the button standing up
+   *  again. */
+  test('Check now offers the update itself and brings a dismissed banner back', async ({ page }) => {
+    await page.goto(show('Header', 'updatefails'));
+    const banner = page.getByTestId('update-banner');
+    await banner.getByRole('button', { name: 'Dismiss update notice' }).click();
+    await expect(banner).toHaveCount(0);
+
+    const modal = await openSettings(page, 'About');
+    await page.evaluate(() => (window as any).__harness
+      .updateCheckAnswers({ version: '0.2.0', url: 'https://example.com' }));
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    const answer = modal.getByTestId('update-answer');
+    await expect(answer).toContainText('OmaCal 0.2.0 is available.');
+    await expect(banner).toHaveCount(1);
+
+    await answer.getByRole('button', { name: 'Update' }).click();
+    await expect(answer).toContainText('Could not reach the release server. Try again later.');
+    await expect(answer.getByRole('button', { name: 'Update' })).toBeEnabled();
+  });
+
   /**
    * Start-on-login (issue #22, and the background mode asked for alongside
    * it): the app used to register its launch entry on every single start, so
