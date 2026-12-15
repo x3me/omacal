@@ -2,17 +2,22 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { escapeCloses } from './dismiss.svelte';
-  import { filterPaletteRows, type PaletteRow } from './palette';
+  import type { Calendar } from './calendars';
+  import {
+    buildAddCalendarRows, buildCalendarRows, canAddCalendar, filterPaletteRows, type PaletteRow,
+  } from './palette';
 
   let {
     rows,
-    calendarRows = [],
+    calendars = [],
     onrun,
     onclose,
   }: {
     rows: readonly PaletteRow[];
-    /** The second list, which the `calendars` row among `rows` opens. */
-    calendarRows?: readonly PaletteRow[];
+    /** What the second list is drawn from, the one the `calendars` row among
+     *  `rows` opens. The calendars and not their rows, because that list
+     *  also answers what is typed: an address is offered as one to add. */
+    calendars?: readonly Calendar[];
     onrun: (row: PaletteRow) => void;
     onclose: () => void;
   } = $props();
@@ -28,10 +33,18 @@
    *  nothing moves under the pointer and Escape still closes all of it. */
   let listing = $state<'commands' | 'calendars'>('commands');
   const words = $derived(listing === 'calendars'
-    ? { field: 'Type a calendar', list: 'Calendars', none: 'No calendars' }
+    ? {
+        // Nothing else on screen says an address can be typed here.
+        field: canAddCalendar(calendars) ? 'Type a calendar, or an address to add one' : 'Type a calendar',
+        list: 'Calendars',
+        none: 'No calendars',
+      }
     : { field: 'Type a command', list: 'Commands', none: 'No commands' });
 
-  const matches = $derived(filterPaletteRows(listing === 'calendars' ? calendarRows : rows, query));
+  const calendarRows = $derived(buildCalendarRows(calendars));
+  const matches = $derived(listing === 'calendars'
+    ? [...filterPaletteRows(calendarRows, query), ...buildAddCalendarRows(calendars, query)]
+    : filterPaletteRows(rows, query));
   const activeIndex = $derived(matches.length === 0 ? -1 : Math.min(active, matches.length - 1));
 
   onMount(() => fieldEl?.focus());

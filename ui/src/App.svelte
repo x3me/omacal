@@ -34,7 +34,9 @@
   import { refreshTasks, setTaskRows, taskListRows, taskRows } from './lib/taskstore.svelte';
   import { isIcs } from './lib/importics';
   import { changedMeetings, declinedGuests, pendingInvites } from './lib/invites';
-  import { calendarColor, getCalendars, offerableCalendarId, setCalendarSelected, type Calendar } from './lib/calendars';
+  import {
+    addGoogleCalendar, calendarColor, getCalendars, offerableCalendarId, setCalendarSelected, type Calendar,
+  } from './lib/calendars';
   import { applyCalendarGroup, groupIndexForCode, saveCalendarGroups, type CalendarGroup } from './lib/calendargroups';
   import {
     createEvent, deleteEvent, getEventDetail, refreshEvent, updateEvent,
@@ -69,7 +71,7 @@
   import { setTemperatureUnit } from './lib/tempunit.svelte';
   import ShortcutSheet from './lib/ShortcutSheet.svelte';
   import CommandPalette from './lib/CommandPalette.svelte';
-  import { buildCalendarRows, buildPaletteRows, type PaletteAction, type PaletteRow } from './lib/palette';
+  import { buildPaletteRows, type PaletteAction, type PaletteRow } from './lib/palette';
   import { SHORTCUT_LIST, shortcutKeyFor, type ShortcutId } from './lib/shortcuts';
   import Filmstrip from './lib/Filmstrip.svelte';
   import WeekGrid from './lib/WeekGrid.svelte';
@@ -1001,6 +1003,8 @@
       // a sync removed it in the instant between; then there is nothing to do.
       const c = calendars.find((c) => c.id === action.id);
       if (c) void toggleCalendarShown(c);
+    } else if (action.kind === 'addCalendar') {
+      void addCalendarByAddress(action.accountId, action.address);
     } else if (action.kind === 'calendarGroup') {
       void applyGroup(action.index);
     }
@@ -1110,6 +1114,41 @@
       await setCalendarSelected(c.id, !c.selected);
     } catch (err) {
       error = `${c.summary} · ${String(err)}`;
+    }
+    await handleCalendarChange();
+  }
+
+  /** Set while a calendar is being added by its address, so the status light
+   *  says so: the request to Google and the calendar's first sync take a few
+   *  seconds, and until its events arrive nothing else on screen moves. Its
+   *  own flag and not `syncing`, which `syncCalendar` clears when *its* sync
+   *  ends. */
+  let addingCalendar = $state(false);
+
+  /** Adds the calendar at `address` to a Google account, shown: the palette's
+   *  "Add calendar" row. A colleague's calendar, which is in no list here
+   *  until it is added once. Not local: the backend adds it to the Google
+   *  account's own calendar list when it is not there (`add_by_address`).
+   *
+   *  Its events come with a sync of that one calendar, which the backend
+   *  queues behind any sync already running (`sync_one_calendar` takes the
+   *  same turn). A sync that fails is the sync's failure and is reported as
+   *  one: the calendar was added, and the reload shows it either way. */
+  async function addCalendarByAddress(accountId: number, address: string) {
+    addingCalendar = true;
+    try {
+      let id: number;
+      try {
+        id = await addGoogleCalendar(accountId, address);
+      } catch (err) {
+        // No refresh after a refusal, as with a group: a reload clears
+        // `error`, and nothing was added for it to show.
+        error = `${address} · ${String(err)}`;
+        return;
+      }
+      await syncNow(id).catch((e) => { syncError = String(e); });
+    } finally {
+      addingCalendar = false;
     }
     await handleCalendarChange();
   }
@@ -2897,7 +2936,7 @@
     {invites}
     {declines}
     {changes}
-    {syncing}
+    syncing={syncing || addingCalendar}
     oninvitesanswered={refreshAfterResponse}
     oninvitesdismissed={refreshAfterDismissal}
     onpick={pick}
@@ -3051,7 +3090,7 @@
       calendarGroups,
       calendars,
     })}
-    calendarRows={buildCalendarRows(calendars)}
+    {calendars}
     onrun={(row) => { void runFromPalette(row); }}
     onclose={() => { void closePalette(); }}
   />
