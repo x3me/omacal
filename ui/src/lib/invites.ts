@@ -31,7 +31,17 @@ export type PendingInvite = {
    *  series' first, whose popover's "This event" would answer for it. Its
    *  `event_id` is an exception's when that occurrence was moved. `null`
    *  when the backend cannot read the rule. */
-  next: { event_id: number; start_ms: number; end_ms: number; date: string | null } | null;
+  next: NextOccurrence | null;
+};
+
+/** One occurrence, where a tray click lands. `date`/`end_date` are its
+ *  calendar-zone first and last days (inclusive) for an all-day one. */
+export type NextOccurrence = {
+  event_id: number;
+  start_ms: number;
+  end_ms: number;
+  date: string | null;
+  end_date: string | null;
 };
 
 export const pendingInvites = () => invoke<PendingInvite[]>('pending_invites');
@@ -113,6 +123,11 @@ export type ChangeNotice = {
   respond_start_ms: number | null;
   /** Decided on the Rust side, same gate as the popover's buttons. */
   can_respond: boolean;
+  /** Where a click on a move lands: for a moved series the next occurrence,
+   *  **not** `new_start_ms`, the master's own start, which can be years
+   *  back. `null` for a cancellation, and for a series whose rule the
+   *  backend cannot read. */
+  next: NextOccurrence | null;
 };
 
 export const changedMeetings = () => invoke<ChangeNotice[]>('changed_meetings');

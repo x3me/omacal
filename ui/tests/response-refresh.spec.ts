@@ -19,7 +19,7 @@ async function open(page: Page) {
   const w = week();
   const invites = w.days[0].events.slice(0, 2).map(e => ({id: e.id, title: e.title, start_ms: e.start_ms, end_ms: e.end_ms,
     is_all_day: false, start_date: null, end_date: null, organizer_email: 'host@example.com', color: '#5b8def', can_respond: true,
-    next: {event_id: e.id, start_ms: e.start_ms, end_ms: e.end_ms, date: null}}));
+    next: {event_id: e.id, start_ms: e.start_ms, end_ms: e.end_ms, date: null, end_date: null}}));
   await page.evaluate(async data => { window.__harness.setResponseData(data); await window.__harness.emit('sync-finished', null); }, {week: w, invites});
   await expect(block(page, 'Standup')).toHaveCount(2);
 }

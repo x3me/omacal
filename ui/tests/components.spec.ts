@@ -7395,6 +7395,26 @@ test.describe('Header invitation tray: a row jumps to its date', () => {
     ]);
   });
 
+  test('a rescheduled series lands on its next occurrence, not the master\'s first', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-change'));
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show Weekly sync on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 81, startMs: MON + 35 * H, endMs: MON + 36 * H, allDayDate: null },
+    ]);
+  });
+
+  test('a repeating invitation\'s date line names its next occurrence', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    const row = (title: string) => page.getByTestId('invite-row').filter({ hasText: title });
+    // MON + 36 h is Tuesday 2 January, 12:00; the series' first is a year
+    // back, and the row must not read as that.
+    await expect(row('Weekly sync')).toContainText('Tue, Jan 2 · 12:00 – 13:00');
+    // With no next occurrence known, the row keeps its own date.
+    await expect(row('Odd series')).toContainText('Sat, Dec 2');
+  });
+
   test('a cancellation lands on the slot it vacated, with nothing to open', async ({ page }) => {
     await page.goto(show('Header', 'with-changes'));
     await page.getByRole('button', { name: /rescheduled/ }).click();

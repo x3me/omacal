@@ -60,7 +60,7 @@ pub struct NextOccurrence {
 
 /// What [`series_next_occurrence`] found ahead of `now`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ahead {
+pub(crate) enum Ahead {
     /// Nothing left: the series is over and leaves the lists (#238).
     Gone,
     At(NextOccurrence),
@@ -68,6 +68,21 @@ enum Ahead {
     /// or more overridden slots than the expansion's cap. Listed (#238
     /// review), with no occurrence to jump to.
     Unknown,
+}
+
+/// A recurring master row, as [`series_next_occurrence`] reads it: the
+/// invitation readers and the change ledger (`changes.rs`) select it under
+/// different column names, so each hands over its own.
+pub(crate) struct SeriesMaster<'a> {
+    pub id: i64,
+    pub calendar_id: i64,
+    pub gid: &'a str,
+    pub start_utc: i64,
+    pub end_utc: i64,
+    pub start_tz: &'a str,
+    pub calendar_tz: &'a str,
+    pub is_all_day: bool,
+    pub rule: &'a str,
 }
 
 /// How far ahead a recurring master is checked for a remaining occurrence
@@ -78,27 +93,29 @@ const SERIES_HORIZON_MS: i64 = 10 * 366 * 24 * 3_600_000;
 /// from its own rule (skipping slots replaced by a cancelled or moved
 /// exception) or a non-cancelled exception row, whichever starts first.
 /// [`Ahead::Gone`] is what takes an ended series off both lists (#238).
-async fn series_next_occurrence(
+pub(crate) async fn series_next_occurrence(
     pool: &SqlitePool,
-    row: &sqlx::sqlite::SqliteRow,
-    rule: &str,
+    master: &SeriesMaster<'_>,
     now_ms: i64,
 ) -> anyhow::Result<Ahead> {
-    let master_id: i64 = row.get("id");
-    let calendar_id: i64 = row.get("calendar_id");
-    let master_gid: String = row.get("google_id");
-    let start_utc: i64 = row.get("start_utc");
-    let end_utc: i64 = row.get("end_utc");
-    let start_tz: String = row.get("start_tz");
-    let calendar_tz: String = row.get("timezone");
-    let is_all_day = row.get::<i64, _>("is_all_day") != 0;
+    let &SeriesMaster {
+        id: master_id,
+        calendar_id,
+        gid: master_gid,
+        start_utc,
+        end_utc,
+        start_tz,
+        calendar_tz,
+        is_all_day,
+        rule,
+    } = master;
 
     let exceptions: Vec<(i64, String, i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT id, status, start_utc, end_utc, original_start_utc FROM events
           WHERE calendar_id = ?1 AND recurring_event_id = ?2",
     )
     .bind(calendar_id)
-    .bind(&master_gid)
+    .bind(master_gid)
     .fetch_all(pool)
     .await?;
 
@@ -146,7 +163,7 @@ async fn series_next_occurrence(
     let to_ms = now_ms.saturating_add(SERIES_HORIZON_MS);
     let duration_ms = (end_utc - start_utc).max(0);
 
-    for tz in [start_tz.as_str(), calendar_tz.as_str(), "UTC"] {
+    for tz in [start_tz, calendar_tz, "UTC"] {
         let series = omacal_core::recur::Series {
             dtstart_ms: start_utc,
             dtstart_tz: tz,
@@ -237,11 +254,24 @@ async fn invites_from_rows(
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let next = match row.get::<Option<String>, _>("recurrence") {
-            Some(rule) => match series_next_occurrence(pool, row, &rule, now_ms).await? {
-                Ahead::Gone => continue,
-                Ahead::At(next) => Some(next),
-                Ahead::Unknown => None,
-            },
+            Some(rule) => {
+                let master = SeriesMaster {
+                    id: row.get("id"),
+                    calendar_id: row.get("calendar_id"),
+                    gid: row.get("google_id"),
+                    start_utc: row.get("start_utc"),
+                    end_utc: row.get("end_utc"),
+                    start_tz: row.get("start_tz"),
+                    calendar_tz: row.get("timezone"),
+                    is_all_day: row.get::<i64, _>("is_all_day") != 0,
+                    rule: &rule,
+                };
+                match series_next_occurrence(pool, &master, now_ms).await? {
+                    Ahead::Gone => continue,
+                    Ahead::At(next) => Some(next),
+                    Ahead::Unknown => None,
+                }
+            }
             None => Some(NextOccurrence {
                 event_id: row.get("id"),
                 start_utc: row.get("start_utc"),

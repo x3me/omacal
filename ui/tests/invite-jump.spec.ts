@@ -30,7 +30,7 @@ async function open(page: Page, data: Record<string, unknown>) {
 test('an invitation takes the calendar to its date and its popover shows', async ({ page }) => {
   await open(page, { invites: [invite({
     id: APP_ONE_OFF_ID, title: 'Board prep', start_ms: LATER, end_ms: LATER + H,
-    next: { event_id: APP_ONE_OFF_ID, start_ms: LATER, end_ms: LATER + H, date: null },
+    next: { event_id: APP_ONE_OFF_ID, start_ms: LATER, end_ms: LATER + H, date: null, end_date: null },
   })] });
   const before = await page.locator('h1').textContent();
   await page.getByRole('button', { name: 'Show Board prep on the calendar' }).click();
@@ -51,7 +51,7 @@ test('a repeating invitation lands on its next occurrence, and This one answers 
   const firstEver = APP_SERIES_DTSTART - 52 * 7 * DAY;
   await open(page, { invites: [invite({
     id: APP_SERIES_ID, title: 'Standup', start_ms: firstEver, end_ms: firstEver + H / 2,
-    next: { event_id: APP_SERIES_ID, start_ms: LATER, end_ms: LATER + H / 2, date: null },
+    next: { event_id: APP_SERIES_ID, start_ms: LATER, end_ms: LATER + H / 2, date: null, end_date: null },
   })] });
   await page.getByRole('button', { name: 'Show Standup on the calendar' }).click();
 
@@ -75,7 +75,7 @@ test('an all-day invitation lands on its calendar-zone day and its popover shows
   await open(page, { invites: [invite({
     id: APP_ALLDAY_ID, title: 'Diwali', is_all_day: true,
     start_ms: mar4, end_ms: mar4 + DAY, start_date: '2024-03-04', end_date: '2024-03-04',
-    next: { event_id: APP_ALLDAY_ID, start_ms: mar4, end_ms: mar4 + DAY, date: '2024-03-04' },
+    next: { event_id: APP_ALLDAY_ID, start_ms: mar4, end_ms: mar4 + DAY, date: '2024-03-04', end_date: '2024-03-04' },
   })] });
   await page.getByRole('button', { name: 'Show Diwali on the calendar' }).click();
 

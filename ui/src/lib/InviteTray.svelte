@@ -97,6 +97,12 @@
     }
     return `${day(inv.start_ms)} · ${hhmm(inv.start_ms)} – ${hhmm(inv.end_ms)}`;
   }
+  /** An invitation's date line names the occurrence its click lands on —
+   *  for a series the next one, not the first, which can be years back. */
+  const inviteWhen = (inv: PendingInvite): string => when(inv.next
+    ? { is_all_day: inv.is_all_day, start_date: inv.next.date, end_date: inv.next.end_date,
+        start_ms: inv.next.start_ms, end_ms: inv.next.end_ms }
+    : inv);
 
   async function acknowledgeInvite(inv: PendingInvite) {
     ackedInvites = [...ackedInvites, inv.id];
@@ -248,13 +254,18 @@
     eventId: null, startMs: d.start_ms, endMs: d.end_ms,
     allDayDate: d.is_all_day ? d.start_date : null,
   });
-  /** A move lands on its *new* slot — the one the user is being asked
-   *  about — and a cancellation on the slot it vacated, the only one it has. */
-  const changeJump = (c: ChangeNotice): TrayJump => c.kind === 'moved' && c.new_start_ms !== null
-    ? { eventId: c.event_id, startMs: c.new_start_ms, endMs: c.new_end_ms ?? c.new_start_ms,
-        allDayDate: c.is_all_day ? c.new_start_date : null }
-    : { eventId: null, startMs: c.old_start_ms, endMs: c.old_end_ms ?? c.old_start_ms,
-        allDayDate: c.is_all_day ? c.old_start_date : null };
+  /** A move lands on the occurrence it is about — for a moved series the
+   *  next one, never the master's first (#247) — and a cancellation on the
+   *  slot it vacated, the only one it has. A move whose occurrence the
+   *  backend could not name lands on its new slot with no popover. */
+  const changeJump = (c: ChangeNotice): TrayJump => c.next
+    ? { eventId: c.next.event_id, startMs: c.next.start_ms, endMs: c.next.end_ms,
+        allDayDate: c.next.date }
+    : c.kind === 'moved' && c.new_start_ms !== null
+      ? { eventId: null, startMs: c.new_start_ms, endMs: c.new_end_ms ?? c.new_start_ms,
+          allDayDate: c.is_all_day ? c.new_start_date : null }
+      : { eventId: null, startMs: c.old_start_ms, endMs: c.old_end_ms ?? c.old_start_ms,
+          allDayDate: c.is_all_day ? c.old_start_date : null };
 
   escapeCloses(() => open, () => (open = false));
 </script>
@@ -313,7 +324,7 @@
                       title="Show on the calendar" aria-label="Show {inv.title ?? '(no title)'} on the calendar"
                       onclick={() => jump(inviteJump(inv))}>
                 <span class="title">{inv.title ?? '(no title)'}</span>
-                <span class="meta">{when(inv)}</span>
+                <span class="meta">{inviteWhen(inv)}</span>
                 {#if inv.organizer_email}
                   <span class="meta">from {inv.organizer_email}</span>
                 {/if}

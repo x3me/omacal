@@ -9,6 +9,7 @@
 //! a move that has since moved *back* is no move at all.
 
 use crate::events::Attendee;
+use crate::invites::{series_next_occurrence, Ahead, NextOccurrence, SeriesMaster};
 use sqlx::{Row, SqlitePool};
 
 /// One meeting that changed under the user, ready for the tray.
@@ -43,6 +44,14 @@ pub struct ChangedMeeting {
     pub provider: String,
     pub access_role: String,
     pub attendees: Vec<Attendee>,
+    /// Where the tray's click lands (#247): the occurrence the move is about.
+    /// For a moved one-off or exception, the row itself. For a moved series,
+    /// the first occurrence ending after `now` (the invitations' rule,
+    /// [`series_next_occurrence`]), **not** `new_start_utc`, the master's own
+    /// start, which for a weekly meeting from 2023 is in 2023 and whose
+    /// popover's "This one" would answer for it. `None` for a cancellation,
+    /// and for a series whose rule cannot be read.
+    pub next: Option<NextOccurrence>,
 }
 
 /// Whether `organizer` is the user: the account's own address, or the
@@ -66,6 +75,7 @@ pub async fn changed_meetings(
         "SELECT ec.calendar_id, ec.gid, ec.series_gid, ec.kind, ec.summary,
                 ec.organizer_email, ec.is_all_day, ec.old_start_utc, ec.old_end_utc,
                 e.id AS event_id, e.recurring_event_id AS cur_parent,
+                e.start_tz AS cur_start_tz, e.is_all_day AS cur_is_all_day,
                 e.attendees_json,
                 e.start_utc AS cur_start, e.end_utc AS cur_end, e.status AS cur_status,
                 e.recurrence AS cur_recurrence, e.summary AS cur_summary,
@@ -134,6 +144,7 @@ pub async fn changed_meetings(
             provider: row.get("provider"),
             access_role: row.get("access_role"),
             attendees: Vec::new(),
+            next: None,
         };
 
         if kind == "moved" {
@@ -160,11 +171,36 @@ pub async fn changed_meetings(
                 continue; // already over; nothing to adjust for
             }
             let parent: Option<String> = row.get("cur_parent");
+            let event_id: i64 = row.get("event_id");
+            let next = match recurring.as_deref() {
+                // A moved series: the occurrence ahead, from the same walk the
+                // invitations take, so a series with nothing left is over.
+                Some(rule) if parent.is_none() => {
+                    let master = SeriesMaster {
+                        id: event_id,
+                        calendar_id: base.calendar_id,
+                        gid: &base.gid,
+                        start_utc: cur_start,
+                        end_utc: cur_end,
+                        start_tz: row.get("cur_start_tz"),
+                        calendar_tz: &base.calendar_timezone,
+                        is_all_day: row.get::<i64, _>("cur_is_all_day") != 0,
+                        rule,
+                    };
+                    match series_next_occurrence(pool, &master, now_ms).await? {
+                        Ahead::Gone => continue,
+                        Ahead::At(next) => Some(next),
+                        Ahead::Unknown => None,
+                    }
+                }
+                _ => Some(NextOccurrence { event_id, start_utc: cur_start, end_utc: cur_end }),
+            };
             out.push(ChangedMeeting {
                 new_start_utc: Some(cur_start),
                 new_end_utc: Some(cur_end),
-                event_id: row.get("event_id"),
+                event_id: Some(event_id),
                 respond_all: recurring.is_some() && parent.is_none(),
+                next,
                 attendees: row
                     .get::<Option<String>, _>("attendees_json")
                     .and_then(|s| serde_json::from_str(&s).ok())
@@ -519,6 +555,60 @@ mod tests {
         assert_eq!(found[0].kind, "moved");
         assert_eq!(found[0].old_start_utc, NOW + 26 * HOUR);
         assert_eq!(found[0].new_start_utc, Some(NOW + 30 * HOUR));
+    }
+
+    /// A rescheduled series lands on its next occurrence (#247 review), not
+    /// the master's own start: for a weekly meeting from 2023 that is in
+    /// 2023, and its popover's "This one" would answer for it. A moved
+    /// occurrence lands on itself; a series with nothing left is not news.
+    #[tokio::test]
+    async fn a_moved_row_names_the_occurrence_it_is_about() {
+        let pool = seeded_pool().await;
+        let day = 24 * HOUR;
+        let week = 7 * day;
+
+        // Weekly, 60 weeks old, two days off-phase; moved an hour later.
+        let mut old = attended("old", NOW + 2 * day - 60 * week);
+        old.recurrence = Some("RRULE:FREQ=WEEKLY".into());
+        let old_id = upsert_event(&pool, &old).await.unwrap();
+        old.start_utc += HOUR;
+        old.end_utc += HOUR;
+        upsert_event(&pool, &old).await.unwrap();
+
+        // The same, its next occurrence moved a day earlier.
+        let mut swapped = attended("swapped", NOW + 2 * day - 60 * week);
+        swapped.recurrence = Some("RRULE:FREQ=WEEKLY".into());
+        upsert_event(&pool, &swapped).await.unwrap();
+        swapped.start_utc += HOUR;
+        swapped.end_utc += HOUR;
+        upsert_event(&pool, &swapped).await.unwrap();
+        let mut exc = attended("swapped_x", NOW + day);
+        exc.recurring_event_id = Some("swapped".into());
+        exc.original_start_utc = Some(NOW + 2 * day + HOUR);
+        let exc_id = upsert_event(&pool, &exc).await.unwrap();
+
+        // Ended long ago, then moved: nothing ahead to adjust for.
+        let mut ended = attended("ended", NOW - 60 * week);
+        ended.recurrence = Some("RRULE:FREQ=WEEKLY;COUNT=3".into());
+        upsert_event(&pool, &ended).await.unwrap();
+        ended.start_utc += HOUR;
+        ended.end_utc += HOUR;
+        upsert_event(&pool, &ended).await.unwrap();
+
+        // A one-off lands on itself.
+        let one_id = upsert_event(&pool, &attended("one", NOW + HOUR)).await.unwrap();
+        upsert_event(&pool, &attended("one", NOW + 2 * HOUR)).await.unwrap();
+
+        let found = changed_meetings(&pool, NOW).await.unwrap();
+        let next_of = |g: &str| found.iter().find(|m| m.gid == g).expect("listed").next;
+        let at = |event_id, start_utc: i64| {
+            Some(NextOccurrence { event_id, start_utc, end_utc: start_utc + HOUR })
+        };
+        assert_eq!(next_of("old"), at(old_id, NOW + 2 * day + HOUR));
+        assert_eq!(next_of("swapped"), at(exc_id, NOW + day));
+        assert_eq!(next_of("swapped_x"), at(exc_id, NOW + day));
+        assert_eq!(next_of("one"), at(one_id, NOW + 2 * HOUR));
+        assert!(found.iter().all(|m| m.gid != "ended"), "an ended series is not news");
     }
 
     /// The materials an answer needs (2026-08-21): a moved row carries the

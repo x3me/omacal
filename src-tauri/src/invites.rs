@@ -294,6 +294,20 @@ pub(crate) struct NextOccurrence {
     pub start_ms: i64,
     pub end_ms: i64,
     pub date: Option<String>,
+    /// The last day it covers, inclusive — for the row's date line.
+    pub end_date: Option<String>,
+}
+
+impl NextOccurrence {
+    fn new(n: omacal_store::NextOccurrence, is_all_day: bool, cal_tz: &str) -> Self {
+        let (date, end_date) = if is_all_day {
+            let (s, e) = crate::write::all_day_span_dates(n.start_utc, n.end_utc, cal_tz);
+            (Some(s), Some(e))
+        } else {
+            (None, None)
+        };
+        Self { event_id: n.event_id, start_ms: n.start_utc, end_ms: n.end_utc, date, end_date }
+    }
 }
 
 fn to_pending(c: &InviteCandidate, demo: bool) -> PendingInvite {
@@ -319,14 +333,7 @@ fn to_pending(c: &InviteCandidate, demo: bool) -> PendingInvite {
         // unanswered) but carry none, since no RSVP write exists for them.
         can_respond: c.provider == "google"
             && crate::events::can_respond(demo, &c.access_role, &c.attendees),
-        next: c.next.map(|n| NextOccurrence {
-            event_id: n.event_id,
-            start_ms: n.start_utc,
-            end_ms: n.end_utc,
-            date: c
-                .is_all_day
-                .then(|| crate::write::date_in_zone(n.start_utc, &c.calendar_timezone)),
-        }),
+        next: c.next.map(|n| NextOccurrence::new(n, c.is_all_day, &c.calendar_timezone)),
     }
 }
 
@@ -483,6 +490,11 @@ pub(crate) struct ChangeNotice {
     /// The popover's own gate, decided here like `PendingInvite`'s: buttons
     /// appear exactly where an answer can actually be sent.
     pub can_respond: bool,
+    /// Where the tray's click lands (#247), see
+    /// [`omacal_store::ChangedMeeting::next`]: for a moved series the next
+    /// occurrence, never the master's first. `None` for a cancellation and
+    /// for a series whose rule cannot be read.
+    pub next: Option<NextOccurrence>,
 }
 
 const DAY_MS: i64 = 24 * 3_600_000;
@@ -532,6 +544,9 @@ pub(crate) async fn changed_meetings_impl(
                 respond_scope: if m.respond_all { "all".into() } else { "this".into() },
                 respond_start_ms: m.new_start_utc,
                 can_respond,
+                next: m
+                    .next
+                    .map(|n| NextOccurrence::new(n, m.is_all_day, &m.calendar_timezone)),
             }
         })
         .collect())
@@ -937,6 +952,7 @@ mod tests {
         let r = to_pending(&c, false).next.expect("passed through");
         assert_eq!(r.event_id, 99, "a moved occurrence is its own row");
         assert_eq!(r.date.as_deref(), Some("2026-08-18"));
+        assert_eq!(r.end_date.as_deref(), Some("2026-08-18"), "one day, last day inclusive");
 
         c.next = None;
         assert_eq!(to_pending(&c, false).next, None, "unknown stays unknown");
