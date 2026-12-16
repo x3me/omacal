@@ -3064,6 +3064,68 @@ test.describe('App', () => {
     expect(new Date(args.fields.when.startMs).getUTCHours()).toBe(14);
   });
 
+  /** A hint is drawn on its button, and the Create button is the accent's
+   *  fill, which no theme chose its `--muted` against: Enter was under 1.4:1
+   *  in every built-in theme and Space under 3.8:1 (reported 2026-12-16 on
+   *  Omarchy's Nord: 1.19:1 and 2.98:1). Measured the way the screen
+   *  composites it: the hint's ink through its own opacity, over the fills
+   *  beneath it. Nord is not a built-in, so it is stated here as
+   *  `theme::parse_colors` makes it from Omarchy's `colors.toml`. */
+  test("quick-add's key hints read on their buttons in every theme", async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    await quick.getByLabel('Describe the event').fill('Lunch tomorrow noon');
+    // A disabled button fades everything on it, label and hint alike, which
+    // is a different statement from the one made here.
+    await expect(quick.getByRole('button', { name: 'Continue editing' })).toBeEnabled();
+    await expect(quick.getByRole('button', { name: /^Create event/ })).toBeEnabled();
+
+    const builtIn: { appearance: string; palette: Record<string, unknown> }[] =
+      await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('appearance_previews'));
+    const themes = [
+      { appearance: 'nord', palette: { bg: '#2e3440', surface: '#353b47', text: '#d8dee9',
+                                       muted: '#adb5c4', accent: '#81a1c1', is_dark: true } },
+      ...builtIn,
+    ];
+    // A list that came back empty would pass the loop without looking.
+    expect(themes.length).toBeGreaterThan(8);
+    for (const { appearance, palette } of themes) {
+      await page.evaluate((p) => window.__harness.emit('theme-changed', p), palette);
+      const hints = await quick.locator('footer kbd').evaluateAll((els) => {
+        // Bytes and an alpha, from either form an engine computes a colour
+        // in: `rgb()`/`rgba()`, or `color(srgb r g b / a)` for a `color-mix`.
+        const parse = (css: string) => {
+          const n = (css.match(/[\d.]+/g) ?? []).map(Number);
+          const scale = css.startsWith('color(') ? 255 : 1;
+          return [n[0] * scale, n[1] * scale, n[2] * scale, n[3] ?? 1];
+        };
+        const over = (fg: number[], bg: number[]) =>
+          [...[0, 1, 2].map((i) => fg[i] * fg[3] + bg[i] * (1 - fg[3])), 1];
+        const lum = (c: number[]) => {
+          const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        return els.map((el) => {
+          const above: Element[] = [];
+          for (let e = el.parentElement; e; e = e.parentElement) above.unshift(e);
+          const ground = above.reduce(
+            (g, e) => over(parse(getComputedStyle(e).backgroundColor), g), [0, 0, 0, 1]);
+          const style = getComputedStyle(el);
+          const ink = parse(style.color);
+          ink[3] *= Number(style.opacity);
+          const [hi, lo] = [lum(over(ink, ground)), lum(ground)].sort((x, y) => y - x);
+          return { key: el.textContent, ratio: (hi + 0.05) / (lo + 0.05),
+                   drawn: `${style.color} at ${style.opacity} on ${ground.slice(0, 3).map(Math.round)}` };
+        });
+      });
+      expect(hints.map((h) => h.key), appearance).toEqual(['Space', 'Enter']);
+      for (const h of hints) {
+        expect(h.ratio, `${appearance}: ${h.key} is ${h.drawn}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
   test('the header entry point opens quick-add too', async ({ page }) => {
     await writable(page);
     await page.getByRole('button', { name: 'Quick add event' }).click();
