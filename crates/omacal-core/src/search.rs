@@ -50,6 +50,38 @@ pub fn nearest(occurrences: &[Interval], now_ms: i64) -> Option<Interval> {
         })
 }
 
+/// What a search looks in. A plain query looks in titles, and always has; a
+/// prefix asks for something else by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Field {
+    Title,
+    Location,
+}
+
+/// Which field `query` asks for, and the words to look for in it (#267).
+///
+/// One prefix, at the front, in any case: `location: office` looks in
+/// locations, and everything else in titles. `title:` says the default out
+/// loud, which is what finds a title that itself begins "Location:", as
+/// `title:location: office`.
+///
+/// The words come back trimmed, and can be empty: `location:` on its own has
+/// named a field and asked nothing of it yet. That is the caller's to answer
+/// with nothing, exactly as an empty query is.
+pub fn parse(query: &str) -> (Field, &str) {
+    let query = query.trim();
+    for (prefix, field) in [("title:", Field::Title), ("location:", Field::Location)] {
+        // `get`, not a slice: a query's sixth byte can be the middle of a
+        // character, and slicing there is a panic on a keystroke.
+        let named = query.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix));
+        if named {
+            return (field, query[prefix.len()..].trim());
+        }
+    }
+    (Field::Title, query)
+}
+
 /// One search result: an event, and the occurrence of it being offered.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +99,9 @@ pub struct Hit {
     /// lands. Read from the instant in the machine's zone instead, a calendar
     /// ahead of it showed the day before. `None` for a timed occurrence.
     pub all_day_date: Option<String>,
+    /// Where the event is, as stored, whichever field was searched. A
+    /// `location:` result is explained by this and not by its title.
+    pub location: Option<String>,
 }
 
 /// `hits`, ordered nearest to `now_ms` first (spec §4).
@@ -135,6 +170,43 @@ mod tests {
         assert_eq!(nearest(&[at(3 * DAY), at(-3 * DAY)], NOW), Some(at(-3 * DAY)));
     }
 
+    #[test]
+    fn a_prefix_names_the_field_and_a_plain_query_is_a_title() {
+        assert_eq!(parse("board review"), (Field::Title, "board review"));
+        assert_eq!(parse("location: office"), (Field::Location, "office"));
+        assert_eq!(parse("location:office"), (Field::Location, "office"));
+        assert_eq!(parse("  LOCATION:  Main Office "), (Field::Location, "Main Office"));
+        assert_eq!(parse("title: standup"), (Field::Title, "standup"));
+        assert_eq!(parse("  "), (Field::Title, ""));
+    }
+
+    /// Nothing but the front of the query names a field, and only once. The
+    /// second line is the way to find a title that begins with the prefix.
+    #[test]
+    fn only_the_first_prefix_counts() {
+        assert_eq!(parse("new location: office"), (Field::Title, "new location: office"));
+        assert_eq!(parse("title:location: office"), (Field::Title, "location: office"));
+        assert_eq!(parse("location of the party"), (Field::Title, "location of the party"));
+    }
+
+    #[test]
+    fn a_prefix_alone_asks_for_nothing() {
+        assert_eq!(parse("location:"), (Field::Location, ""));
+        assert_eq!(parse("Location:   "), (Field::Location, ""));
+        assert_eq!(parse("title:"), (Field::Title, ""));
+    }
+
+    /// The overlay searches on every keystroke, so each of these is a thing
+    /// somebody's query is for a moment. The prefix lengths fall inside a
+    /// character in both.
+    #[test]
+    fn a_query_that_is_not_ascii_does_not_panic() {
+        assert_eq!(parse("ăăăăăă"), (Field::Title, "ăăăăăă"));
+        assert_eq!(parse("aăăăăăăă"), (Field::Title, "aăăăăăăă"));
+        assert_eq!(parse("среща"), (Field::Title, "среща"));
+        assert_eq!(parse("location:София"), (Field::Location, "София"));
+    }
+
     fn hit(id: i64, offset: i64) -> Hit {
         Hit {
             event_id: id,
@@ -142,6 +214,7 @@ mod tests {
             start_ms: NOW + offset,
             end_ms: NOW + offset + HOUR,
             all_day_date: None,
+            location: None,
         }
     }
 

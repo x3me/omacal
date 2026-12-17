@@ -1,3 +1,4 @@
+use omacal_core::search::Field;
 use sqlx::{Row, SqlitePool};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -509,51 +510,6 @@ pub async fn exceptions_from(
     .await?)
 }
 
-/// Events overlapping `[from_ms, to_ms)` on selected calendars, plus every
-/// recurring master on a selected calendar. Masters are returned unconditionally
-/// because their stored `start_utc` is the series start, which may be years
-/// before the requested window; expansion happens in `omacal-core::expand`.
-///
-/// Cancelled rows are excluded — *except* cancelled exceptions. A cancelled
-/// exception is the only record that a particular occurrence of a series was
-/// deleted; drop it and the master expands into that slot forever. It is
-/// returned so the renderer can suppress that occurrence, and renders nothing
-/// itself.
-///
-/// An exception is also matched on `original_start_utc`, not only on its own
-/// times: an instance dragged out of the window still has to suppress the slot
-/// it left behind.
-/// Every event whose **title** contains `query`, on a calendar the user
-/// displays, newest sync state and all.
-///
-/// **`c.selected = 1`, exactly as [`events_in_window`] does it**, and for a
-/// reason search shares with notifications rather than one of its own: a result
-/// on a hidden calendar is one the user cannot land on. Click it, the view
-/// jumps to its date, and nothing is drawn — because hiding it is what they
-/// asked for. A result you cannot land on is worse than no result.
-///
-/// **Titles only** (search spec §2): `summary` and nothing else. Narrower than
-/// it could be, and chosen so every result is explicable from what was typed.
-/// Widening is additive — title matches are a strict subset of any broader
-/// rule — so location or guests can be added later without invalidating this.
-///
-/// **`%` and `_` in the query are escaped**, which is not pedantry: `LIKE`
-/// reads them as wildcards, so searching for a literal `50%` would otherwise
-/// match every event in the database and searching `a_b` would match `axb`.
-/// A user typing a percent sign means a percent sign; there is no query
-/// language here (§2) and this is what keeps that true.
-///
-/// **Case and accents are folded** — the query and the column both through
-/// [`omacal_core::fold`], the column via the `fold_ci` SQL function — so
-/// `usa intrare` finds `ușă intrare` and `BOARD` finds `Board`. See
-/// [`omacal_core::fold`] for what is deliberately left alone (Turkish `ı`,
-/// `ß`, `ł`, `ø`). The pool must come from [`crate::connect`],
-/// [`crate::connect_readonly`] or [`crate::connect_memory`], which register
-/// `fold_ci`; a pool built some other way would answer `no such function`.
-///
-/// Recurring masters are returned as the single row they are. Resolving which
-/// *occurrence* to show is [`omacal_core::search`]'s, against a clock the
-/// caller supplies.
 /// One person the user has met with, distilled from every synced guest list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KnownGuest {
@@ -642,7 +598,52 @@ pub async fn known_locations(pool: &SqlitePool) -> anyhow::Result<Vec<KnownLocat
         .collect())
 }
 
-pub async fn search_events(pool: &SqlitePool, query: &str) -> anyhow::Result<Vec<StoredEvent>> {
+/// Every event whose `field` contains `query`, on a calendar the user
+/// displays, newest sync state and all.
+///
+/// **`c.selected = 1`, exactly as [`events_in_window`] does it**, and for a
+/// reason search shares with notifications rather than one of its own: a result
+/// on a hidden calendar is one the user cannot land on. Click it, the view
+/// jumps to its date, and nothing is drawn — because hiding it is what they
+/// asked for. A result you cannot land on is worse than no result.
+///
+/// **One field, the one that was asked for** (search spec §2): a title unless
+/// the query named another, so every result is explicable from what was typed.
+/// The two fields share this one query and differ in the column alone, or the
+/// rules below would come to hold for one and not the other.
+///
+/// **A cancelled occurrence is not a result**, for the hidden calendar's
+/// reason: nothing is drawn where it was. [`events_in_window`] returns those
+/// rows because they suppress a slot of their series; nothing is suppressed
+/// here.
+///
+/// **`%` and `_` in the query are escaped**, which is not pedantry: `LIKE`
+/// reads them as wildcards, so searching for a literal `50%` would otherwise
+/// match every event in the database and searching `a_b` would match `axb`.
+/// A user typing a percent sign means a percent sign; there is no query
+/// language here (§2) and this is what keeps that true.
+///
+/// **Case and accents are folded** — the query and the column both through
+/// [`omacal_core::fold`], the column via the `fold_ci` SQL function — so
+/// `usa intrare` finds `ușă intrare` and `BOARD` finds `Board`. See
+/// [`omacal_core::fold`] for what is deliberately left alone (Turkish `ı`,
+/// `ß`, `ł`, `ø`). The pool must come from [`crate::connect`],
+/// [`crate::connect_readonly`] or [`crate::connect_memory`], which register
+/// `fold_ci`; a pool built some other way would answer `no such function`.
+///
+/// Recurring masters are returned as the single row they are. Resolving which
+/// *occurrence* to show is [`omacal_core::search`]'s, against a clock the
+/// caller supplies.
+pub async fn search_events(
+    pool: &SqlitePool,
+    field: Field,
+    query: &str,
+) -> anyhow::Result<Vec<StoredEvent>> {
+    // Never the query's own text: this goes into the SQL as it is.
+    let column = match field {
+        Field::Title => "e.summary",
+        Field::Location => "e.location",
+    };
     // Fold the query exactly as `fold_ci` folds the column, so `usa` finds
     // `ușă`, and lowercase is not a separate concern. The wildcards are escaped
     // *after* folding: `fold` leaves `%`, `_` and `\` alone, so the two
@@ -662,15 +663,30 @@ pub async fn search_events(pool: &SqlitePool, query: &str) -> anyhow::Result<Vec
          FROM events e
          JOIN calendars c ON c.id = e.calendar_id
          WHERE c.selected = 1
-           AND (e.status != 'cancelled' OR e.recurring_event_id IS NOT NULL)
-           AND e.summary IS NOT NULL
-           AND fold_ci(e.summary) LIKE ?1 ESCAPE '\\'"
+           AND e.status != 'cancelled'
+           AND {column} IS NOT NULL
+           AND fold_ci({column}) LIKE ?1 ESCAPE '\\'"
     );
 
     let rows = sqlx::query(&sql).bind(pattern).fetch_all(pool).await?;
     Ok(rows.iter().map(row_to_event).collect())
 }
 
+/// Events overlapping `[from_ms, to_ms)` on selected calendars, plus every
+/// recurring master on a selected calendar. Masters are returned unconditionally
+/// because their stored `start_utc` is the series start, which may be years
+/// before the requested window; expansion happens in `omacal-core::expand`.
+///
+/// Cancelled rows are excluded — *except* cancelled exceptions. A cancelled
+/// exception is the only record that a particular occurrence of a series was
+/// deleted; drop it and the master expands into that slot forever. It is
+/// returned so the renderer can suppress that occurrence, and renders nothing
+/// itself.
+///
+/// An exception is also matched on `original_start_utc`, not only on its own
+/// times: an instance dragged out of the window still has to suppress the slot
+/// it left behind.
+///
 /// Masters are not date-bounded here. A series' own start says nothing about
 /// when it still occurs, and a long history keeps every series that ever
 /// did. `omacal_core::recur::expand` skips a rule that has already ended, so
@@ -1024,13 +1040,58 @@ mod tests {
         upsert_event(&pool, &e).await.unwrap();
 
         for q in ["usa", "USA intrare", "ușă", "garnituri usa"] {
-            let hits = search_events(&pool, q).await.unwrap();
+            let hits = search_events(&pool, Field::Title, q).await.unwrap();
             assert_eq!(hits.len(), 1, "query {q:?} should find the accented title");
         }
-        assert!(search_events(&pool, "garage").await.unwrap().is_empty());
+        assert!(search_events(&pool, Field::Title, "garage").await.unwrap().is_empty());
         // The percent sign is still a character, not a wildcard, now that the
         // query is folded before it is escaped.
-        assert!(search_events(&pool, "%").await.unwrap().is_empty());
+        assert!(search_events(&pool, Field::Title, "%").await.unwrap().is_empty());
+    }
+
+    /// A location is matched by the title's own rules: case and accents
+    /// folded, and a wildcard character meaning itself.
+    #[tokio::test]
+    async fn a_location_is_searched_by_the_same_rules_as_a_title() {
+        let pool = connect_memory().await.unwrap();
+        let cal = seed(&pool).await;
+        let mut e = ev(cal, "place", 0, 3_600_000);
+        e.location = Some("Cafenea Înțelept, București".into());
+        upsert_event(&pool, &e).await.unwrap();
+        upsert_event(&pool, &ev(cal, "nowhere", 0, 3_600_000)).await.unwrap();
+
+        for q in ["intelept", "BUCURESTI", "București"] {
+            let hits = search_events(&pool, Field::Location, q).await.unwrap();
+            assert_eq!(hits.len(), 1, "query {q:?} should find the accented place");
+            assert_eq!(hits[0].google_id, "place");
+        }
+        for q in ["%", "_", "cluj"] {
+            assert!(search_events(&pool, Field::Location, q).await.unwrap().is_empty(), "query {q:?}");
+        }
+    }
+
+    /// A CalDAV server sends one occurrence called off as a whole event with a
+    /// title and a place, and its row is kept to suppress that slot. It is
+    /// drawn nowhere, so a result for it is one nobody could land on. The
+    /// moved occurrence beside it is drawn, and is found.
+    #[tokio::test]
+    async fn a_cancelled_occurrence_is_not_a_search_result() {
+        let pool = connect_memory().await.unwrap();
+        let cal = seed(&pool).await;
+        for (gid, title, status) in [("off", "Standup off", "cancelled"), ("moved", "Standup moved", "confirmed")] {
+            let mut e = ev(cal, gid, 1_000, 2_000);
+            e.summary = Some(title.into());
+            e.location = Some("Room 4".into());
+            e.status = status.into();
+            e.recurring_event_id = Some("master".into());
+            e.original_start_utc = Some(1_000);
+            upsert_event(&pool, &e).await.unwrap();
+        }
+
+        for (field, q) in [(Field::Title, "standup"), (Field::Location, "room 4")] {
+            let hits = search_events(&pool, field, q).await.unwrap();
+            assert_eq!(hits.iter().map(|h| h.google_id.as_str()).collect::<Vec<_>>(), ["moved"], "{field:?}");
+        }
     }
 
     fn att(email: &str, name: Option<&str>) -> Attendee {

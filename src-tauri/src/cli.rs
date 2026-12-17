@@ -26,6 +26,7 @@
 //! tested; the runtime, the file open and the printing are the thin
 //! untested shell.
 
+use omacal_core::search::{Field, Hit};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
@@ -45,7 +46,9 @@ USAGE
                                            each person's answer, join link,
                                            organizer, description
   omacal search <query> [--json]           event and task titles, nearest
-                                           first (tasks by due date)
+                                           first (tasks by due date);
+                                           \"location: office\" looks at
+                                           where events are instead
   omacal calendars [--json]                every calendar, with ids
   omacal tasks [--all] [--json]            what still needs doing, with ids
   omacal tasks lists [--json]              the lists a task can go on, with ids
@@ -193,7 +196,8 @@ pub(crate) fn command_catalog() -> Vec<CommandInfo> {
             description: "answer an invitation; a No on your own meeting needs --keep-meeting",
             flags: &["--scope", "--occurrence", "--keep-meeting", "--json"] },
         CommandInfo { name: "search", usage: "search <query>", writes: false,
-            description: "event and task titles; events nearest first, tasks by due date",
+            description: "event and task titles, or event locations with \"location: office\"; \
+                events nearest first, tasks by due date",
             flags: &["--json"] },
         CommandInfo { name: "calendars", usage: "calendars", writes: false,
             description: "every calendar with ids and accounts",
@@ -353,10 +357,13 @@ pub(crate) fn parse(argv: &[String]) -> Option<Result<Invocation, String>> {
                 .filter(|a| !a.starts_with("--"))
                 .map(|a| a.as_str())
                 .collect();
-            if query.is_empty() {
+            let query = query.join(" ");
+            // `location:` alone names a field and asks nothing of it. "No
+            // matches" would be an answer to a question nobody finished.
+            if omacal_core::search::parse(&query).1.is_empty() {
                 return Some(Err("usage: omacal search <query>".into()));
             }
-            build(Command::Search { query: query.join(" ") })
+            build(Command::Search { query })
         }
         _ => None,
     }
@@ -812,6 +819,18 @@ pub(crate) fn task_json(row: &omacal_store::TaskRow, now_ms: i64, tz: &jiff::tz:
     }
 }
 
+/// What a search line calls an event: its title, and for a search by location
+/// the place it matched on, without which the line does not say why it is
+/// there. On one line, because a CalDAV address is often several.
+fn hit_label(field: Field, h: &Hit) -> String {
+    match (field, h.location.as_deref()) {
+        (Field::Location, Some(place)) => {
+            format!("{} @ {}", h.title, place.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+        _ => h.title.clone(),
+    }
+}
+
 /// The date a search hit's task line leads with, `!` when it is late. A task
 /// with no due date has no date to name, so the line says so rather than
 /// starting blank.
@@ -1253,7 +1272,7 @@ pub(crate) fn run(inv: Invocation) -> i32 {
                                     .map(|t| t.to_zoned(tz.clone()).strftime("%Y-%m-%d %H:%M").to_string())
                                     .unwrap_or_default(),
                             };
-                            println!("{when}  {}  (event {})", h.title, h.event_id);
+                            println!("{when}  {}  (event {})", hit_label(results.field, h), h.event_id);
                         }
                         // A blank line only when both kinds are present: it
                         // separates two sections, it does not decorate one.
@@ -1928,6 +1947,28 @@ mod tests {
         let inv = parse(&argv("search weekly ops review")).unwrap().unwrap();
         assert_eq!(inv.command, Command::Search { query: "weekly ops review".into() });
         assert!(matches!(parse(&argv("search --json")), Some(Err(_))));
+
+        let inv = parse(&argv("search location: main office --json")).unwrap().unwrap();
+        assert_eq!(inv.command, Command::Search { query: "location: main office".into() });
+        assert!(matches!(parse(&argv("search location: --json")), Some(Err(_))));
+    }
+
+    /// A line found by its place says the place, on one line; a line found by
+    /// its title is the title, as it always was.
+    #[test]
+    fn a_search_line_names_the_place_only_when_that_is_what_matched() {
+        let hit = |location: Option<&str>| Hit {
+            event_id: 1,
+            title: "Standup".into(),
+            start_ms: 0,
+            end_ms: 0,
+            all_day_date: None,
+            location: location.map(Into::into),
+        };
+        let h = hit(Some("Main Office\n12 Vitosha Blvd"));
+        assert_eq!(hit_label(Field::Location, &h), "Standup @ Main Office 12 Vitosha Blvd");
+        assert_eq!(hit_label(Field::Title, &h), "Standup");
+        assert_eq!(hit_label(Field::Location, &hit(None)), "Standup");
     }
 
     /// The expansion path against a real store: a one-off, a daily series

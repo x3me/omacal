@@ -10,6 +10,7 @@
 // and no build-time aliasing — the app imports the real `@tauri-apps/api`.
 
 import type { WeekPayload, MonthPayload, YearPayload, BigYearPayload } from '../../src/lib/api';
+import type { Hit } from '../../src/lib/search';
 import type { AppStatus } from '../../src/lib/status';
 import type { Calendar } from '../../src/lib/calendars';
 import type { PendingInvite, DeclineNotice, ChangeNotice } from '../../src/lib/invites';
@@ -1018,18 +1019,18 @@ function saveSettings(s: StubSettings): StubSettings {
  * the same order and the ordering assertion would say nothing. The Rust side
  * owns the real ordering; this exists so the overlay can be driven.
  */
-const SEARCHABLE = [
+const SEARCHABLE: Hit[] = [
   {
     eventId: APP_SERIES_ID, title: 'Standup',
-    startMs: APP_SERIES_OCCURRENCE, endMs: APP_SERIES_OCCURRENCE + 30 * 60_000, allDayDate: null,
+    startMs: APP_SERIES_OCCURRENCE, endMs: APP_SERIES_OCCURRENCE + 30 * 60_000, allDayDate: null, location: null,
   },
   {
     eventId: APP_ONE_OFF_ID, title: 'Board prep',
-    startMs: APP_ONE_OFF_START, endMs: APP_ONE_OFF_START + 60 * 60_000, allDayDate: null,
+    startMs: APP_ONE_OFF_START, endMs: APP_ONE_OFF_START + 60 * 60_000, allDayDate: null, location: null,
   },
   {
     eventId: APP_GUESTS_ID, title: 'Standup review',
-    startMs: APP_NOW - 48 * 3_600_000, endMs: APP_NOW - 47 * 3_600_000, allDayDate: null,
+    startMs: APP_NOW - 48 * 3_600_000, endMs: APP_NOW - 47 * 3_600_000, allDayDate: null, location: null,
   },
   // **A different month from the one the app opens on**, which is what makes
   // "the calendar moves to that date" witnessable at all: every other entry
@@ -1037,7 +1038,7 @@ const SEARCHABLE = [
   // one moves nothing and a version that never moved would pass.
   {
     eventId: APP_SOLO_SERIES_ID, title: 'Dentist',
-    startMs: APP_NOW + 45 * 24 * 3_600_000, endMs: APP_NOW + 45 * 24 * 3_600_000 + 3_600_000, allDayDate: null,
+    startMs: APP_NOW + 45 * 24 * 3_600_000, endMs: APP_NOW + 45 * 24 * 3_600_000 + 3_600_000, allDayDate: null, location: null,
   },
   // An all-day event on an Auckland calendar: its 14 February is 13 February
   // 11:00 UTC, and the suite runs in UTC, so a result dated from `startMs`
@@ -1046,13 +1047,25 @@ const SEARCHABLE = [
     // Its own id: a query matching it and Dentist ("e") would otherwise
     // hand the overlay's keyed list two equal keys.
     eventId: 9_901, title: 'Valentines dinner',
-    startMs: Date.UTC(2024, 1, 13, 11), endMs: Date.UTC(2024, 1, 14, 11), allDayDate: '2024-02-14',
+    startMs: Date.UTC(2024, 1, 13, 11), endMs: Date.UTC(2024, 1, 14, 11), allDayDate: '2024-02-14', location: null,
   },
   // New Year's Day on a Sofia calendar: its midnight is 22:00 UTC on 31
   // December, the year before, so a year read off `startMs` in UTC is 2024.
   {
     eventId: 9_902, title: 'New Year party',
-    startMs: Date.UTC(2024, 11, 31, 22), endMs: Date.UTC(2025, 0, 1, 22), allDayDate: '2025-01-01',
+    startMs: Date.UTC(2024, 11, 31, 22), endMs: Date.UTC(2025, 0, 1, 22), allDayDate: '2025-01-01', location: null,
+  },
+  // One event at a place, and one with the place's name in its title and no
+  // location at all: a search that looked in both would return the pair.
+  {
+    eventId: 9_903, title: 'Offsite',
+    startMs: APP_NOW + 72 * 3_600_000, endMs: APP_NOW + 73 * 3_600_000, allDayDate: null,
+    location: 'Harbour Hall\n12 Quay St',
+  },
+  {
+    eventId: 9_904, title: 'Harbour cleanup',
+    startMs: APP_NOW + 96 * 3_600_000, endMs: APP_NOW + 97 * 3_600_000, allDayDate: null,
+    location: null,
   },
 ];
 
@@ -1255,13 +1268,18 @@ export function installTauriStub(scenario: string): Harness {
       // than in the app — a stub that answered the same list for every query
       // could not tell a superseded response from a current one.
       case 'search': {
-        const q = String(args.query ?? '').trim().toLowerCase();
+        // `omacal_core::search::parse`: a prefix names the field.
+        const [, prefix, rest] = /^(title:|location:)?(.*)$/s
+          .exec(String(args.query ?? '').trim().toLowerCase())!;
+        const field = prefix === 'location:' ? 'location' as const : 'title' as const;
+        const q = rest.trim();
         const events = q === ''
           ? []
-          : SEARCHABLE.filter((h) => h.title.toLowerCase().includes(q));
-        // Open tasks only, title only — the backend's own rules, so an overlay
-        // spec drives the real contract and not a looser stub.
-        const tasks = q === ''
+          : SEARCHABLE.filter((h) => h[field]?.toLowerCase().includes(q));
+        // Open tasks only, title only, and none for a place — the backend's
+        // own rules, so an overlay spec drives the real contract and not a
+        // looser stub.
+        const tasks = q === '' || field === 'location'
           ? []
           : taskRows
               .filter((t) => !t.completed && t.summary.toLowerCase().includes(q))
@@ -1272,7 +1290,7 @@ export function installTauriStub(scenario: string): Harness {
                 overdue: false, completed: t.completed,
                 list: t.calendar, listId: t.calendarId, canWrite: t.canWrite,
               }));
-        const results = { events, tasks };
+        const results = { field, term: q, events, tasks };
         if (holdSearchOnce) {
           holdSearchOnce = false;
           return new Promise((resolve) => {

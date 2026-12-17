@@ -16,6 +16,8 @@ export type Hit = {
    *  zone: what the result names and where a jump lands. `startMs` read in
    *  this webview's zone can be the day before. `null` when timed. */
   allDayDate: string | null;
+  /** Where the event is, as stored, whichever field was searched. */
+  location: string | null;
 };
 
 /**
@@ -48,8 +50,19 @@ export type TaskHit = {
  * Mirrors `omacal::search::SearchResults`. **Two arrays, not one list**: an
  * event is ordered by distance from today, a task by its due date, so the two
  * kinds travel side by side and the overlay draws two sections.
+ *
+ * `field` and `term` are how the backend read the query: `location: office`
+ * is `location` and `office`. Nothing here reads the prefix a second time.
  */
-export type SearchResults = { events: Hit[]; tasks: TaskHit[] };
+export type SearchResults = {
+  field: 'title' | 'location';
+  term: string;
+  events: Hit[];
+  tasks: TaskHit[];
+};
+
+/** Nothing searched for, so nothing found. */
+export const noResults = (): SearchResults => ({ field: 'title', term: '', events: [], tasks: [] });
 
 /**
  * What choosing a result hands up. The two kinds land differently — an event
@@ -60,7 +73,8 @@ export type Pick = { kind: 'event'; hit: Hit } | { kind: 'task'; hit: TaskHit };
 
 /**
  * Titles containing `query`, on calendars the user displays: events nearest
- * first, open tasks by due date.
+ * first, open tasks by due date. `location: office` asks for the events whose
+ * location contains it instead, and no tasks.
  *
  * A lookup and nothing else (spec §7): no write path, no network, and no
  * second way to reach an event's detail — choosing a result opens the popover
