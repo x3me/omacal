@@ -69,7 +69,7 @@
   import { setTemperatureUnit } from './lib/tempunit.svelte';
   import ShortcutSheet from './lib/ShortcutSheet.svelte';
   import CommandPalette from './lib/CommandPalette.svelte';
-  import { buildPaletteRows, type PaletteAction, type PaletteRow } from './lib/palette';
+  import { buildCalendarRows, buildPaletteRows, type PaletteAction, type PaletteRow } from './lib/palette';
   import { SHORTCUT_LIST, shortcutKeyFor, type ShortcutId } from './lib/shortcuts';
   import Filmstrip from './lib/Filmstrip.svelte';
   import WeekGrid from './lib/WeekGrid.svelte';
@@ -996,9 +996,16 @@
     } else if (action.kind === 'settings') {
       settingsTab = 'General';
       settingsOpen = true;
-    } else {
+    } else if (action.kind === 'calendar') {
+      // The row was drawn from this same list, so the calendar is here unless
+      // a sync removed it in the instant between; then there is nothing to do.
+      const c = calendars.find((c) => c.id === action.id);
+      if (c) void toggleCalendarShown(c);
+    } else if (action.kind === 'calendarGroup') {
       void applyGroup(action.index);
     }
+    // `calendars` is not here: it opens the palette's own second list, and
+    // the palette keeps it.
   }
 
   async function runFromPalette(row: PaletteRow) {
@@ -3042,7 +3049,9 @@
       view,
       eventSelected: selectedEvent() !== null,
       calendarGroups,
+      calendars,
     })}
+    calendarRows={buildCalendarRows(calendars)}
     onrun={(row) => { void runFromPalette(row); }}
     onclose={() => { void closePalette(); }}
   />
