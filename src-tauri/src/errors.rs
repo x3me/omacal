@@ -131,6 +131,14 @@ const SAFE_EXACT: &[&str] = &[
     "account has no primary calendar",
     // src-tauri/src/lib.rs:174. Fixed literal, no interpolation.
     "Google returned no refresh token — revoke the app's access and retry",
+    // src-tauri/src/calendars.rs — `add_google_calendar`'s three refusals:
+    // what was typed is no address, Google knows no calendar there, the
+    // account is not Google's. Fixed literals raised by `ensure!` and
+    // `anyhow!` with nothing interpolated (the address stays out of all
+    // three) and reached by a bare `?`.
+    crate::calendars::NOT_A_CALENDAR_ADDRESS,
+    crate::calendars::NO_CALENDAR_AT_ADDRESS,
+    crate::calendars::NOT_A_GOOGLE_ACCOUNT,
     // src-tauri/src/events.rs — `event_detail_impl`'s missing-row branch (also
     // reached from `respond_impl`/`refresh_impl`'s own lookup), and
     // `respond_impl`'s two guard checks. All three are reached only through
@@ -598,6 +606,13 @@ mod tests {
             "state mismatch — possible CSRF, sign-in aborted",
             "account has no primary calendar",
             "Google returned no refresh token — revoke the app's access and retry",
+            // Checked against the rule: adding a calendar by its address
+            // refuses with three fixed literals. None repeats the address
+            // back, and `add_google_calendar`'s `.map_err(user_facing)` adds
+            // no context.
+            crate::calendars::NOT_A_CALENDAR_ADDRESS,
+            crate::calendars::NO_CALENDAR_AT_ADDRESS,
+            crate::calendars::NOT_A_GOOGLE_ACCOUNT,
             "that event is no longer here",
             "this calendar cannot be answered from OmaCal",
             "you are not a guest on this event",

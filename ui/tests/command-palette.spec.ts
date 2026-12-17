@@ -1,6 +1,9 @@
 import { test, expect, type Page } from '@playwright/test';
 import { APP_MON, APP_NOW } from './fixtures';
-import { buildCalendarRows, buildPaletteRows, filterPaletteRows, foldPaletteText } from '../src/lib/palette';
+import { ADDED_CALENDAR_ID } from './harness/tauri';
+import {
+  buildAddCalendarRows, buildCalendarRows, buildPaletteRows, canAddCalendar, filterPaletteRows, foldPaletteText,
+} from '../src/lib/palette';
 import { MOD_LABEL, SHORTCUT_LIST, SHORTCUT_PALETTE } from '../src/lib/shortcuts';
 import type { Calendar } from '../src/lib/calendars';
 
@@ -203,6 +206,93 @@ test.describe('command palette rows and filtering', () => {
     expect(found('hide')).toEqual(['calendar:1']);
     expect(found('show')).toEqual(['calendar:2']);
     expect(found('calendar')).toEqual(['calendar:1', 'calendar:2']);
+  });
+
+  test('an address typed into the calendar list is offered as a calendar to add, and nothing else typed is', () => {
+    const calendars = [cal({ id: 1, summary: 'Team' })];
+    const offered = (typed: string) => buildAddCalendarRows(calendars, typed);
+
+    expect(offered('dana@work.example')).toEqual([{
+      id: 'add-calendar:1', group: 'Calendars', text: 'Add calendar: dana@work.example', label: null,
+      keywords: [], action: { kind: 'addCalendar', accountId: 1, address: 'dana@work.example' },
+    }]);
+    // What surrounds the address is not part of it.
+    expect(offered('  dana@work.example ').map((r) => r.action)).toEqual([
+      { kind: 'addCalendar', accountId: 1, address: 'dana@work.example' },
+    ]);
+    // A holiday calendar's id is an address too.
+    expect(offered('en.usa#holiday@group.v.calendar.google.com').map((r) => r.text)).toEqual([
+      'Add calendar: en.usa#holiday@group.v.calendar.google.com',
+    ]);
+
+    // The backend refuses each of these as no address (`is_calendar_address`).
+    for (const typed of ['', 'dana', 'dana@', '@work.example', 'dana@work', 'dana@.example', 'dana@work.',
+      'dana ivanova@work.example', 'dana@work.example@work.example']) {
+      expect(offered(typed), typed).toEqual([]);
+    }
+  });
+
+  test('a calendar is added to a Google account, and there has to be one', () => {
+    const others = [
+      cal({ id: 1, summary: 'Home', provider: 'caldav', account_email: 'me@dav.example' }),
+      cal({ id: 2, summary: 'Chores', provider: 'local', account_id: 2, account_email: '', sync_enabled: false }),
+    ];
+    expect(buildAddCalendarRows(others, 'dana@work.example')).toEqual([]);
+    expect(canAddCalendar(others)).toBe(false);
+    expect(canAddCalendar([])).toBe(false);
+
+    // The account is asked, not the calendar: one whose only calendar here
+    // was removed still takes another.
+    const google = [...others, cal({ id: 3, summary: 'Old', account_id: 3, sync_enabled: false })];
+    expect(canAddCalendar(google)).toBe(true);
+    expect(buildAddCalendarRows(google, 'dana@work.example').map((r) => r.action)).toEqual([
+      { kind: 'addCalendar', accountId: 3, address: 'dana@work.example' },
+    ]);
+  });
+
+  test('each Google account is offered the address, its own domain first, and named when there are several', () => {
+    const calendars = [
+      cal({ id: 1, summary: 'Personal', account_email: 'me@home.example' }),
+      cal({ id: 2, summary: 'Birthdays', account_email: 'me@home.example' }),
+      cal({ id: 3, summary: 'Home', provider: 'caldav', account_id: 2, account_email: 'me@dav.example' }),
+      cal({ id: 4, summary: 'Work', account_id: 3, account_email: 'me@work.example' }),
+    ];
+    const offered = (typed: string) => buildAddCalendarRows(calendars, typed).map((r) => [r.id, r.text]);
+
+    // A colleague's address: the account on their domain is the first row,
+    // the one Enter takes. One row an account, however many calendars it has.
+    expect(offered('Dana@WORK.example')).toEqual([
+      ['add-calendar:3', 'Add calendar: Dana@WORK.example (on me@work.example)'],
+      ['add-calendar:1', 'Add calendar: Dana@WORK.example (on me@home.example)'],
+    ]);
+    // Nobody's domain: the list's own order.
+    expect(offered('dana@other.example')).toEqual([
+      ['add-calendar:1', 'Add calendar: dana@other.example (on me@home.example)'],
+      ['add-calendar:3', 'Add calendar: dana@other.example (on me@work.example)'],
+    ]);
+  });
+
+  test('an account that already lists the address is not offered it again, unless that calendar was removed', () => {
+    const listed = (over: Partial<Calendar> = {}) => [
+      cal({ id: 1, summary: 'Personal' }),
+      // Relabelled here, and still the address to Google.
+      cal({ id: 2, summary: 'Dana', provider_summary: 'dana@work.example', label_override: 'Dana', ...over }),
+      cal({ id: 3, summary: 'Work', account_id: 2, account_email: 'me@work.example' }),
+    ];
+    const accounts = (calendars: Calendar[], typed: string) =>
+      buildAddCalendarRows(calendars, typed).map((r) => r.action.kind === 'addCalendar' && r.action.accountId);
+
+    // Only the account that lacks it, still named: there are two accounts.
+    expect(buildAddCalendarRows(listed(), 'Dana@Work.Example').map((r) => r.text)).toEqual([
+      'Add calendar: Dana@Work.Example (on me@work.example)',
+    ]);
+    // With no label the name is the address itself.
+    expect(accounts(listed({ summary: 'dana@work.example', provider_summary: undefined, label_override: null }),
+      'dana@work.example')).toEqual([2]);
+    // Removed here, its box cannot be ticked: adding it is how it comes back.
+    expect(accounts(listed({ sync_enabled: false, selected: false }), 'dana@work.example')).toEqual([2, 1]);
+    // Another address finds nothing listed.
+    expect(accounts(listed(), 'eve@work.example')).toEqual([2, 1]);
   });
 
   test('filtering ranks word-prefix matches ahead of mid-word matches and preserves table order on ties', () => {
@@ -497,6 +587,134 @@ test.describe('command palette in the app', () => {
     // And there Backspace is nothing: the palette stays, on the commands.
     await page.keyboard.press('Backspace');
     await expect(palette(page).getByRole('listbox', { name: 'Commands' })).toBeVisible();
+  });
+
+  test('an address typed into the calendar list adds that calendar, shows it and syncs it', async ({ page }) => {
+    await page.clock.setFixedTime(APP_NOW);
+    await openReadyApp(page, 'calendar-groups');
+    const calendarInput = palette(page).getByRole('combobox', { name: 'Type a calendar' });
+    const options = palette(page).getByRole('option');
+    const calls = (cmd: string) => page.evaluate((cmd) =>
+      window.__harness.calls.filter((c) => c.cmd === cmd).map((c) => c.args), cmd);
+    const openCalendars = async () => {
+      await page.keyboard.press('Control+k');
+      await paletteInput(page).fill('cal');
+      await page.keyboard.press('Enter');
+      await expect(calendarInput).toBeFocused();
+    };
+
+    // Among the commands an address is nothing: adding is the calendar list's.
+    await page.keyboard.press('Control+k');
+    await paletteInput(page).fill('dana@work.example');
+    await expect(palette(page).getByText('No commands')).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    await openCalendars();
+    // The field is the one place that says an address can be typed.
+    await expect(calendarInput).toHaveAttribute('placeholder', 'Type a calendar, or an address to add one…');
+    // The offer comes after what the address found: every calendar of this
+    // account answers to the account's address, and none is named by it.
+    await calendarInput.fill('me@x.com');
+    await expect(options).toHaveText([
+      /Hide calendar: Holidays in Bulgaria/, /Hide calendar: Team/, /Hide calendar: Personal/,
+      /Add calendar: me@x\.com\s*$/,
+    ]);
+    await calendarInput.fill('dana@work.example');
+    await expect(options).toHaveText([/Add calendar: dana@work\.example\s*$/]);
+    await expect(palette(page).getByText('No calendars')).toHaveCount(0);
+    await expect(calls('add_google_calendar')).resolves.toEqual([]);
+
+    // Held, so what the screen says in the meantime can be read.
+    await page.evaluate(() => window.__harness.holdNextCalendarCall('add_google_calendar'));
+    await page.keyboard.press('Enter');
+    await expect(palette(page)).toHaveCount(0);
+    await expect.poll(() => calls('add_google_calendar')).toEqual([{ accountId: 1, address: 'dana@work.example' }]);
+    await expect(page.getByRole('img', { name: 'Syncing now' })).toBeVisible();
+    await expect(calls('sync_now')).resolves.toEqual([]);
+
+    // Added: that calendar is synced, alone, and the light goes back.
+    await page.evaluate((id) => window.__harness.releaseCalendarCall('add_google_calendar', id), ADDED_CALENDAR_ID);
+    await expect.poll(() => calls('sync_now')).toEqual([{ calendarId: ADDED_CALENDAR_ID }]);
+    await expect(page.getByRole('img', { name: 'Syncing now' })).toHaveCount(0);
+    await expect(page.locator('.err')).toHaveCount(0);
+
+    // It is in the list now, shown, and its address is not offered again.
+    await openCalendars();
+    await calendarInput.fill('dana@work.example');
+    await expect(options).toHaveText([/Hide calendar: dana@work\.example\s*$/]);
+  });
+
+  test('a refused add says which address and why, and syncs nothing', async ({ page }) => {
+    await page.clock.setFixedTime(APP_NOW);
+    await openReadyApp(page, 'calendar-groups');
+    const calendarInput = palette(page).getByRole('combobox', { name: 'Type a calendar' });
+    const options = palette(page).getByRole('option');
+    const openCalendars = async () => {
+      await page.keyboard.press('Control+k');
+      await paletteInput(page).fill('cal');
+      await page.keyboard.press('Enter');
+      await expect(calendarInput).toBeFocused();
+    };
+    await page.evaluate(() => window.__harness.failNextCalendarCall(
+      'add_google_calendar', 'Google has no calendar at that address that this account can see.'));
+
+    await openCalendars();
+    await calendarInput.fill('nobody@work.example');
+    // A click works as Enter does.
+    await options.filter({ hasText: 'Add calendar: nobody@work.example' }).click();
+
+    await expect(palette(page)).toHaveCount(0);
+    await expect(page.locator('.err')).toContainText(
+      'nobody@work.example · Google has no calendar at that address that this account can see.');
+    await expect(page.getByRole('img', { name: 'Syncing now' })).toHaveCount(0);
+    expect(await page.evaluate(() => window.__harness.calls.filter((c) => c.cmd === 'sync_now').length)).toBe(0);
+
+    // Nothing was added, so the address is still one to add.
+    await openCalendars();
+    await calendarInput.fill('nobody@work.example');
+    await expect(options).toHaveText([/Add calendar: nobody@work\.example\s*$/]);
+  });
+
+  test('a first sync that fails is reported as a sync failure, and the calendar is kept', async ({ page }) => {
+    await page.clock.setFixedTime(APP_NOW);
+    await openReadyApp(page, 'calendar-groups');
+    const calendarInput = palette(page).getByRole('combobox', { name: 'Type a calendar' });
+    const openCalendars = async () => {
+      await page.keyboard.press('Control+k');
+      await paletteInput(page).fill('cal');
+      await page.keyboard.press('Enter');
+      await expect(calendarInput).toBeFocused();
+    };
+
+    await openCalendars();
+    await calendarInput.fill('dana@work.example');
+    await page.evaluate(() => window.__harness.holdNextSync());
+    await page.keyboard.press('Enter');
+    await expect.poll(() => page.evaluate(() => window.__harness.calls.filter((c) => c.cmd === 'sync_now').length)).toBe(1);
+    // Still the one piece of work as far as the light goes.
+    await expect(page.getByRole('img', { name: 'Syncing now' })).toBeVisible();
+    await page.evaluate(() => window.__harness.rejectSync('The server answered 503 Service Unavailable'));
+
+    // The sync's own words, without the address: the add did not fail.
+    await expect(page.locator('.err')).toHaveText(/^\s*The server answered 503 Service Unavailable/);
+    await openCalendars();
+    await calendarInput.fill('dana@work.example');
+    await expect(palette(page).getByRole('option')).toHaveText([/Hide calendar: dana@work\.example\s*$/]);
+  });
+
+  test('with no Google account the calendar list offers no address to add', async ({ page }) => {
+    await page.clock.setFixedTime(APP_NOW);
+    await openReadyApp(page, 'uncoloured-lists');
+    const calendarInput = palette(page).getByRole('combobox', { name: 'Type a calendar', exact: true });
+
+    await page.keyboard.press('Control+k');
+    await paletteInput(page).fill('cal');
+    await page.keyboard.press('Enter');
+    await expect(calendarInput).toBeFocused();
+    await expect(calendarInput).toHaveAttribute('placeholder', 'Type a calendar…');
+    await calendarInput.fill('dana@work.example');
+    await expect(palette(page).getByText('No calendars')).toBeVisible();
+    await expect(palette(page).getByRole('option')).toHaveCount(0);
   });
 
   test('New event from the palette opens the form with no palette left behind', async ({ page }) => {

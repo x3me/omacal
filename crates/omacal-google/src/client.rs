@@ -129,6 +129,70 @@ impl CalendarClient {
         Ok(title.summary)
     }
 
+    /// This account's own entry for calendar `id` in its calendar list, or
+    /// `None` when the calendar is not in the list (Google's 404).
+    ///
+    /// What adding a calendar by its address asks first. A calendar already
+    /// in the list needs nothing written to Google, only recording here, and
+    /// that is a calendar subscribed to in Google Calendar since the account
+    /// last signed in: the list is read at sign-in alone.
+    pub async fn calendar_list_entry(&self, id: &str) -> Result<Option<model::Calendar>, ApiError> {
+        let resp = self
+            .http
+            .get(format!("{}/users/me/calendarList/{}", self.base_url, urlencoding_path(id)))
+            .bearer_auth(&self.access_token)
+            .send()
+            .await
+            .map_err(|e| ApiError::Transport(e.to_string()))?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(ApiError::Http(format!("{}", resp.status())));
+        }
+        resp.json::<model::Calendar>().await.map(Some).map_err(|e| ApiError::Transport(e.to_string()))
+    }
+
+    /// Adds calendar `id` to this account's calendar list
+    /// (`calendarList.insert`) and returns the new entry, or `None` when
+    /// Google knows no such calendar.
+    ///
+    /// **A change to the Google account, not to this install**: the calendar
+    /// then shows in Google Calendar on the web and on the user's phone too.
+    /// The `calendar` scope the app already holds covers it.
+    ///
+    /// Google answers 404 both for an address that is no calendar and for one
+    /// this account may not see at all, and says which in neither case, so
+    /// the two are one answer here as well. Only `id` is sent: every other
+    /// field of the entry (its colour, whether it is hidden) is Google's
+    /// default for a calendar added from its own "Subscribe to calendar".
+    pub async fn subscribe_to_calendar(&self, id: &str) -> Result<Option<model::Calendar>, ApiError> {
+        let resp = self
+            .http
+            .post(format!("{}/users/me/calendarList", self.base_url))
+            .bearer_auth(&self.access_token)
+            .json(&serde_json::json!({ "id": id }))
+            .send()
+            .await
+            .map_err(|e| ApiError::Transport(e.to_string()))?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            // As `write_failed`: the reason is for the log, the status for
+            // the screen.
+            let status = resp.status();
+            match google_reason(&resp.text().await.unwrap_or_default()) {
+                Some(reason) => tracing::warn!(%status, %reason, "Google refused to add a calendar to the list"),
+                None => tracing::warn!(%status, "Google refused to add a calendar to the list"),
+            }
+            return Err(ApiError::Http(format!("{status}")));
+        }
+        resp.json::<model::Calendar>().await.map(Some).map_err(|e| ApiError::Transport(e.to_string()))
+    }
+
     /// One page of events.
     ///
     /// `singleEvents=false` is deliberate (spec §5): we store recurring masters
@@ -559,6 +623,79 @@ mod tests {
         assert_eq!(cals[0].id, "primary");
         assert_eq!(cals[0].time_zone.as_deref(), Some("Europe/Sofia"));
         assert!(cals[0].primary);
+    }
+
+    /// The entry is asked for by the calendar's id, percent-encoded (an id is
+    /// an address, and a holiday calendar's has a `#` in it), and a calendar
+    /// that is not in the list is an answer, not a failure.
+    #[tokio::test]
+    async fn a_calendar_list_entry_is_read_by_its_encoded_id_and_a_404_is_none() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/me/calendarList/en.bulgarian%23holiday%40group.v.calendar.google.com"))
+            .and(header("authorization", "Bearer at-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "en.bulgarian#holiday@group.v.calendar.google.com", "summary": "Holidays in Bulgaria",
+                "backgroundColor": "#16a765", "timeZone": "Europe/Sofia", "accessRole": "reader"
+            })))
+            .mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/users/me/calendarList/dana%40work.example"))
+            .respond_with(ResponseTemplate::new(404).set_body_string(r#"{"error":{"code":404,"message":"Not Found"}}"#))
+            .mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/users/me/calendarList/down%40work.example"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server).await;
+
+        let c = CalendarClient::new(server.uri(), "at-1");
+        let listed = c.calendar_list_entry("en.bulgarian#holiday@group.v.calendar.google.com").await.unwrap().unwrap();
+        assert_eq!(listed.summary, "Holidays in Bulgaria");
+        assert_eq!(listed.access_role, "reader");
+        assert!(c.calendar_list_entry("dana@work.example").await.unwrap().is_none());
+        // Any other refusal is one: "not in the list" must not be read off it.
+        match c.calendar_list_entry("down@work.example").await {
+            Err(ApiError::Http(status)) => assert_eq!(status, "503 Service Unavailable"),
+            other => panic!("expected an http error, got {other:?}"),
+        }
+    }
+
+    /// `calendarList.insert`: a POST to the list itself with the id alone in
+    /// the body, answered with the entry. A 404 is Google knowing no such
+    /// calendar, and any other refusal keeps its status.
+    #[tokio::test]
+    async fn subscribing_posts_the_id_alone_and_a_404_is_no_such_calendar() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/users/me/calendarList"))
+            .and(header("authorization", "Bearer at-1"))
+            .and(body_json_string(r#"{"id":"dana@work.example"}"#))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "dana@work.example", "summary": "dana@work.example",
+                "backgroundColor": "#9fc6e7", "timeZone": "Europe/Sofia", "accessRole": "freeBusyReader"
+            })))
+            .expect(1)
+            .mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/users/me/calendarList"))
+            .and(body_json_string(r#"{"id":"nobody@work.example"}"#))
+            .respond_with(ResponseTemplate::new(404).set_body_string(r#"{"error":{"code":404,"message":"Not Found"}}"#))
+            .mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/users/me/calendarList"))
+            .and(body_json_string(r#"{"id":"limit@work.example"}"#))
+            .respond_with(ResponseTemplate::new(403).set_body_string(r#"{"error":{"code":403,"message":"Rate Limit Exceeded"}}"#))
+            .mount(&server).await;
+
+        let c = CalendarClient::new(server.uri(), "at-1");
+        let added = c.subscribe_to_calendar("dana@work.example").await.unwrap().unwrap();
+        assert_eq!(added.id, "dana@work.example");
+        assert_eq!(added.access_role, "freeBusyReader");
+        assert!(c.subscribe_to_calendar("nobody@work.example").await.unwrap().is_none());
+        match c.subscribe_to_calendar("limit@work.example").await {
+            Err(ApiError::Http(status)) => assert_eq!(status, "403 Forbidden", "the reason stays out of the shown error"),
+            other => panic!("expected an http error, got {other:?}"),
+        }
     }
 
     #[tokio::test]
