@@ -14,7 +14,7 @@
   import { pendingChangeCount } from './pending.svelte';
   import SettingsModal from './SettingsModal.svelte';
   import ViewSwitcher, { type View } from './ViewSwitcher.svelte';
-  import type { ChangeNotice, DeclineNotice, PendingInvite } from './invites';
+  import type { ChangeNotice, DeclineNotice, PendingInvite, TrayJump } from './invites';
 
   let {
     status, anchorMs, weekStartMs, weekStartsToday = false, weekDays = 7,
@@ -27,7 +27,7 @@
     groups = [], onapplygroup = () => {}, onsavegroups = async () => {},
     onPrev, onNext, onToday, onQuickAdd, onSearch, onSignIn, onSync, oncalendarchange, ontasks, onshortcuts,
     onWhatsNew, onRestart, onUpdate,
-    invites = [], declines = [], changes = [], oninvitesanswered = () => {}, oninvitesdismissed = () => {},
+    invites = [], declines = [], changes = [], oninvitesanswered = () => {}, oninvitesdismissed = () => {}, oninvitejump = () => {},
     settingsOpen = $bindable(false),
     settingsTab = $bindable<'General' | 'Accounts' | 'About'>('General'),
     open = $bindable(false),
@@ -115,6 +115,8 @@
     oninvitesanswered?: () => void;
     /** A local notice dismissal needs a refetch, not a provider sync. */
     oninvitesdismissed?: () => void;
+    /** A tray row was clicked: App moves the calendar to its date. */
+    oninvitejump?: (to: TrayJump) => void;
     /** Opens the latest release's page — the update notice's one action.
      *  Passed in like every other invoke, so this component stays free of
      *  Tauri imports. */
@@ -220,6 +222,13 @@
   /** What went wrong, in the sentence the backend chose for showing. Shown
    *  in the banner in place of the offer; cleared by trying again. */
   let updateError = $state<string | null>(null);
+  /** The banner's button and About's, after "Check now" finds one (#259):
+   *  one download, whichever was pressed. */
+  async function runUpdate() {
+    updating = true; updateError = null;
+    try { await onUpdate(); }
+    catch (e) { updateError = String(e); updating = false; }
+  }
   /** Where the system zone went, when it moved out from under this process. */
   const tzChange = $derived(status?.system_tz_change ?? null);
   /** Session-local like `updateDismissed` — living with the old zone until a
@@ -415,7 +424,7 @@
     <!-- Before the sync light: the one header element that asks for an
          action, so it sits where the eye already checks state. Renders
          nothing at inbox-zero — see InviteTray. -->
-    <InviteTray {invites} {declines} {changes} onanswered={oninvitesanswered} ondismissed={oninvitesdismissed} />
+    <InviteTray {invites} {declines} {changes} onanswered={oninvitesanswered} ondismissed={oninvitesdismissed} onjump={oninvitejump} />
 
     <!-- **Spec §2: a light, not a sentence.** `is this stale?` is a question
          answered by glancing, so the state stays in the header while the words
@@ -557,6 +566,12 @@
     initialTab={settingsTab}
     initialAccountForm={settingsForm}
     initialReconnect={settingsReconnect}
+    selfUpdate={status?.self_update ?? false}
+    {updating}
+    {updateError}
+    onupdate={runUpdate}
+    onwhatsnew={onWhatsNew}
+    onupdatefound={() => (updateDismissed = false)}
     onSignIn={() => {
       settingsOpen = false;
       onSignIn();
@@ -645,12 +660,7 @@
     {#if status?.self_update}
       <span>{updateError ?? `OmaCal ${update.version} is available.`}</span>
       <span class="notice-actions">
-        <button class="primary" disabled={updating}
-                onclick={async () => {
-                  updating = true; updateError = null;
-                  try { await onUpdate(); }
-                  catch (e) { updateError = String(e); updating = false; }
-                }}>
+        <button class="primary" disabled={updating} onclick={runUpdate}>
           {updating ? 'Updating…' : 'Update'}
         </button>
         <button onclick={onWhatsNew}>What's new</button>

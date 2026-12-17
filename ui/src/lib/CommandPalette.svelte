@@ -2,14 +2,22 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { escapeCloses } from './dismiss.svelte';
-  import { filterPaletteRows, type PaletteRow } from './palette';
+  import type { Calendar } from './calendars';
+  import {
+    buildAddCalendarRows, buildCalendarRows, canAddCalendar, filterPaletteRows, type PaletteRow,
+  } from './palette';
 
   let {
     rows,
+    calendars = [],
     onrun,
     onclose,
   }: {
     rows: readonly PaletteRow[];
+    /** What the second list is drawn from, the one the `calendars` row among
+     *  `rows` opens. The calendars and not their rows, because that list
+     *  also answers what is typed: an address is offered as one to add. */
+    calendars?: readonly Calendar[];
     onrun: (row: PaletteRow) => void;
     onclose: () => void;
   } = $props();
@@ -19,7 +27,24 @@
   let fieldEl: HTMLInputElement | undefined = $state();
   let listEl: HTMLDivElement | undefined = $state();
 
-  const matches = $derived(filterPaletteRows(rows, query));
+  /** Which list is up: the commands, or the calendars one of them opens. The
+   *  calendars are a step in so that the palette opens on the commands alone
+   *  (see `buildPaletteRows`); it is the same panel and the same field, so
+   *  nothing moves under the pointer and Escape still closes all of it. */
+  let listing = $state<'commands' | 'calendars'>('commands');
+  const words = $derived(listing === 'calendars'
+    ? {
+        // Nothing else on screen says an address can be typed here.
+        field: canAddCalendar(calendars) ? 'Type a calendar, or an address to add one' : 'Type a calendar',
+        list: 'Calendars',
+        none: 'No calendars',
+      }
+    : { field: 'Type a command', list: 'Commands', none: 'No commands' });
+
+  const calendarRows = $derived(buildCalendarRows(calendars));
+  const matches = $derived(listing === 'calendars'
+    ? [...filterPaletteRows(calendarRows, query), ...buildAddCalendarRows(calendars, query)]
+    : filterPaletteRows(rows, query));
   const activeIndex = $derived(matches.length === 0 ? -1 : Math.min(active, matches.length - 1));
 
   onMount(() => fieldEl?.focus());
@@ -42,8 +67,26 @@
       active = Math.max(activeIndex - 1, 0);
     } else if (e.key === 'Enter' && matches.length > 0 && !e.isComposing) {
       e.preventDefault();
-      onrun(matches[activeIndex]);
+      run(matches[activeIndex]);
+    } else if (e.key === 'Backspace' && query === '' && listing === 'calendars') {
+      // Nothing left to delete, so the key takes back the step that led here.
+      e.preventDefault();
+      listing = 'commands';
+      active = 0;
     }
+  }
+
+  function run(row: PaletteRow) {
+    if (row.action.kind === 'calendars') {
+      // What was typed found the row; it is not a calendar's name.
+      listing = 'calendars';
+      query = '';
+      active = 0;
+      // A click on the row took the focus with it.
+      fieldEl?.focus();
+      return;
+    }
+    onrun(row);
   }
 </script>
 
@@ -61,8 +104,8 @@
     aria-autocomplete="list"
     aria-controls="command-palette-list"
     aria-activedescendant={activeIndex >= 0 ? `command-palette-opt-${activeIndex}` : undefined}
-    aria-label="Type a command"
-    placeholder="Type a command…"
+    aria-label={words.field}
+    placeholder="{words.field}…"
     autocomplete="off"
     spellcheck="false"
   />
@@ -72,7 +115,7 @@
     id="command-palette-list"
     class="list"
     role="listbox"
-    aria-label="Commands"
+    aria-label={words.list}
     hidden={matches.length === 0}
   >
     {#each matches as row, i (row.id)}
@@ -84,7 +127,7 @@
         id="command-palette-opt-{i}"
         role="option"
         aria-selected={activeIndex === i}
-        onclick={() => onrun(row)}
+        onclick={() => run(row)}
       >
         <span class="group">{row.group}</span>
         <span class="text">{row.text}</span>
@@ -94,7 +137,7 @@
   </div>
 
   {#if matches.length === 0}
-    <p class="none">No commands</p>
+    <p class="none">{words.none}</p>
   {/if}
 </div>
 

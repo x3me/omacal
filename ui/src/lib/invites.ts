@@ -26,6 +26,22 @@ export type PendingInvite = {
   /** Whether Yes/Maybe/No can actually be sent — the popover's own gate,
    *  decided on the Rust side. A CalDAV invitation lists without buttons. */
   can_respond: boolean;
+  /** The occurrence the invitation is next about, where a click on its row
+   *  lands (#247): for a series the next one ahead, **not** `start_ms`, the
+   *  series' first, whose popover's "This event" would answer for it. Its
+   *  `event_id` is an exception's when that occurrence was moved. `null`
+   *  when the backend cannot read the rule. */
+  next: NextOccurrence | null;
+};
+
+/** One occurrence, where a tray click lands. `date`/`end_date` are its
+ *  calendar-zone first and last days (inclusive) for an all-day one. */
+export type NextOccurrence = {
+  event_id: number;
+  start_ms: number;
+  end_ms: number;
+  date: string | null;
+  end_date: string | null;
 };
 
 export const pendingInvites = () => invoke<PendingInvite[]>('pending_invites');
@@ -39,6 +55,20 @@ export const dismissInvite = (eventId: number) =>
  * conventions as `PendingInvite`; `calendar_id`/`gid`/`email` are the stable
  * ids the × records its acknowledgement under.
  */
+/** Where a tray row takes the calendar when clicked: the row's own date,
+ *  and its event's popover when there is an event left to open. `eventId`
+ *  is null for a decline (the notice names a guest, not a local row) and for
+ *  a cancellation (the event is gone); those land on the date alone.
+ *  `allDayDate` is the calendar-zone `yyyy-mm-dd` for all-day rows, so the
+ *  jump lands on the day the row says rather than whichever day the instant
+ *  falls on here — the same rule search results follow. */
+export type TrayJump = {
+  eventId: number | null;
+  startMs: number;
+  endMs: number;
+  allDayDate: string | null;
+};
+
 export type DeclineNotice = {
   calendar_id: number;
   gid: string;
@@ -93,6 +123,11 @@ export type ChangeNotice = {
   respond_start_ms: number | null;
   /** Decided on the Rust side, same gate as the popover's buttons. */
   can_respond: boolean;
+  /** Where a click on a move lands: for a moved series the next occurrence,
+   *  **not** `new_start_ms`, the master's own start, which can be years
+   *  back. `null` for a cancellation, and for a series whose rule the
+   *  backend cannot read. */
+  next: NextOccurrence | null;
 };
 
 export const changedMeetings = () => invoke<ChangeNotice[]>('changed_meetings');

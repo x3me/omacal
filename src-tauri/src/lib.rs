@@ -719,6 +719,10 @@ async fn sign_in_impl(pool: &SqlitePool, demo: bool, cancelled: std::sync::Arc<s
 /// nothing refreshes the calendar list on a timer. A calendar whose defaults
 /// change in Google's own settings keeps the values from the last sign-in
 /// until the account is re-connected.
+///
+/// One caller besides sign-in: `calendars::add_by_address`, for the single
+/// calendar it adds. It wants both of the user's switches on, and sets them
+/// itself after this, so the rule above holds for it too.
 async fn upsert_calendar(
     pool: &SqlitePool,
     account_id: i64,
@@ -1984,6 +1988,7 @@ pub fn run() {
             sync_now,
             update::open_latest_release,
             update::install_update,
+            update::check_for_update,
             commands::open_conference,
             commands::open_link,
             weather::get_weather,
@@ -1993,6 +1998,7 @@ pub fn run() {
             import::run_ics_import,
             calendars::get_calendars,
             calendars::set_calendar_selected,
+            calendars::add_google_calendar,
             calendars::set_calendars_shown,
             calendars::set_calendar_sync,
             calendars::set_calendar_color,

@@ -180,6 +180,14 @@ pub(crate) fn focus_should_check(last_ms: i64, now_ms: i64) -> bool {
     last_ms == 0 || !(last_ms <= now_ms && now_ms - last_ms < FOCUS_CHECK_FLOOR_MS)
 }
 
+/// What the endpoint says about `current`: the newer release, or `None` when
+/// this is the latest. An error is "could not find out", which is neither —
+/// the loop shrugs it off, and [`check_for_update`] must say so.
+async fn ask(endpoint: &str, current: &str) -> anyhow::Result<Option<UpdateNotice>> {
+    let (tag, url) = fetch_latest(endpoint).await?;
+    Ok(notice_for(current, &tag, &url))
+}
+
 /// One check: ask, compare, store, and say so. The stamp is written on
 /// every attempt — success or not — so a failing endpoint is retried on the
 /// ticker's schedule, not hammered on every focus. A *new* notice also
@@ -187,36 +195,62 @@ pub(crate) fn focus_should_check(last_ms: i64, now_ms: i64) -> bool {
 /// window sits open: `get_status` is only re-read when something tells the
 /// webview to, and the daily ticker's discovery used to wait for whatever
 /// refetch happened along next.
-async fn check_once(app: &AppHandle, current: &str) {
+async fn check_once(app: &AppHandle, current: &str) -> anyhow::Result<Option<UpdateNotice>> {
     app.state::<crate::AppState>()
         .update_checked_at
         .store(crate::now_ms(), std::sync::atomic::Ordering::Relaxed);
-    match fetch_latest(LATEST_RELEASE_ENDPOINT).await {
-        Ok((tag, url)) => {
-            if let Some(n) = notice_for(current, &tag, &url) {
-                tracing::info!(version = %n.version, "a newer release exists");
-                let state = app.state::<crate::AppState>();
-                let mut slot = state.update.lock().expect("update notice poisoned");
-                let is_news = slot.as_ref() != Some(&n);
-                *slot = Some(n);
-                drop(slot);
-                if is_news {
-                    use tauri::Emitter;
-                    let _ = app.emit("update-notice", ());
-                }
-            }
+    let found = ask(LATEST_RELEASE_ENDPOINT, current).await?;
+    if let Some(n) = &found {
+        tracing::info!(version = %n.version, "a newer release exists");
+        let state = app.state::<crate::AppState>();
+        let mut slot = state.update.lock().expect("update notice poisoned");
+        let is_news = slot.as_ref() != Some(n);
+        *slot = Some(n.clone());
+        drop(slot);
+        if is_news {
+            use tauri::Emitter;
+            let _ = app.emit("update-notice", ());
         }
-        Err(e) => tracing::debug!(%e, "update check failed; retrying later"),
     }
+    Ok(found)
+}
+
+/// [`check_once`] for the two callers nobody is waiting on.
+///
+/// A failed check is `debug!`, not `warn!` — being offline is a normal state
+/// for a laptop and this is the one loop with nothing at stake; retrying
+/// later is the whole plan.
+async fn check_quietly(app: &AppHandle, current: &str) {
+    if let Err(e) = check_once(app, current).await {
+        tracing::debug!(%e, "update check failed; retrying later");
+    }
+}
+
+/// What a manual check says when it could not find out. Not "could not reach
+/// the server": a rate-limited answer from GitHub lands here too.
+const COULD_NOT_CHECK: &str = "Could not check for updates. Try again later.";
+
+/// Settings → About → "Check now" (#259): the same question the daily loop
+/// asks, asked by hand and answered out loud. `None` is "you have the latest".
+///
+/// Not behind the user's own switch, which turns off the checks OmaCal makes
+/// by itself; pressing the button is asking. Demo still refuses, because demo
+/// makes no network traffic whoever asks.
+#[tauri::command]
+pub(crate) async fn check_for_update(app: AppHandle) -> Result<Option<UpdateNotice>, String> {
+    if !may_check(app.state::<crate::AppState>().demo, true) {
+        return Err("Demo mode does not check for updates.".into());
+    }
+    let current = app.package_info().version.to_string();
+    check_once(&app, &current).await.map_err(|e| {
+        tracing::warn!(%e, "manual update check failed");
+        COULD_NOT_CHECK.to_string()
+    })
 }
 
 /// Starts the daily check. **Untested**, like `sync_loop::spawn`: everything
 /// it decides is decided by the pure functions above; what is left is a
 /// ticker and a mutex write.
-///
-/// A failed check is `debug!`, not `warn!` — being offline is a normal state
-/// for a laptop and this is the one loop with nothing at stake; retrying
-/// later is the whole plan.
 pub(crate) fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let (demo, current) = {
@@ -234,7 +268,7 @@ pub(crate) fn spawn(app: AppHandle) {
             // Read each tick, so the switch takes effect without a restart.
             let pool = app.state::<crate::AppState>().pool.clone();
             if may_check(demo, crate::settings::update_check(&pool).await) {
-                check_once(&app, &current).await;
+                check_quietly(&app, &current).await;
             }
         }
     });
@@ -261,7 +295,7 @@ pub(crate) fn check_on_focus(app: &AppHandle) {
         {
             return;
         }
-        check_once(&app, &current).await;
+        check_quietly(&app, &current).await;
     });
 }
 
@@ -458,6 +492,33 @@ mod tests {
         assert!(!may_self_update(true, false, true), "demo offered to make network traffic");
         assert!(!may_self_update(false, true, true), "demo on macOS offered network traffic");
         assert!(!may_self_update(false, false, true));
+    }
+
+    /// The three answers "Check now" gives (#259), through the real fetch: a
+    /// newer release, the latest already, and could-not-find-out — which must
+    /// never read as "you are up to date".
+    #[tokio::test]
+    async fn a_check_tells_newer_from_latest_from_could_not_find_out() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": "v6.19.0", "html_url": "https://example.com/v6.19.0",
+            })))
+            .mount(&server)
+            .await;
+        // GitHub's answer to a rate-limited address.
+        Mock::given(method("GET"))
+            .and(path("/limited"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let latest = format!("{}/latest", server.uri());
+        let newer = ask(&latest, "6.18.0").await.unwrap().expect("a newer release");
+        assert_eq!((newer.version.as_str(), newer.url.as_str()), ("6.19.0", "https://example.com/v6.19.0"));
+        assert_eq!(ask(&latest, "6.19.0").await.unwrap(), None, "already the latest");
+        assert!(ask(&format!("{}/limited", server.uri()), "6.18.0").await.is_err());
     }
 
     /// Through the real fetch path, with the one header the whole feature

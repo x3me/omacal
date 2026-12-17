@@ -33,8 +33,10 @@
   import { setTaskCompleted, updateTask } from './lib/tasks';
   import { refreshTasks, setTaskRows, taskListRows, taskRows } from './lib/taskstore.svelte';
   import { isIcs } from './lib/importics';
-  import { changedMeetings, declinedGuests, pendingInvites } from './lib/invites';
-  import { calendarColor, getCalendars, offerableCalendarId, setCalendarSelected, type Calendar } from './lib/calendars';
+  import { changedMeetings, declinedGuests, pendingInvites, type TrayJump } from './lib/invites';
+  import {
+    addGoogleCalendar, calendarColor, getCalendars, offerableCalendarId, setCalendarSelected, type Calendar,
+  } from './lib/calendars';
   import { applyCalendarGroup, groupIndexForCode, saveCalendarGroups, type CalendarGroup } from './lib/calendargroups';
   import {
     createEvent, deleteEvent, getEventDetail, refreshEvent, updateEvent,
@@ -996,9 +998,18 @@
     } else if (action.kind === 'settings') {
       settingsTab = 'General';
       settingsOpen = true;
-    } else {
+    } else if (action.kind === 'calendar') {
+      // The row was drawn from this same list, so the calendar is here unless
+      // a sync removed it in the instant between; then there is nothing to do.
+      const c = calendars.find((c) => c.id === action.id);
+      if (c) void toggleCalendarShown(c);
+    } else if (action.kind === 'addCalendar') {
+      void addCalendarByAddress(action.accountId, action.address);
+    } else if (action.kind === 'calendarGroup') {
       void applyGroup(action.index);
     }
+    // `calendars` is not here: it opens the palette's own second list, and
+    // the palette keeps it.
   }
 
   async function runFromPalette(row: PaletteRow) {
@@ -1103,6 +1114,41 @@
       await setCalendarSelected(c.id, !c.selected);
     } catch (err) {
       error = `${c.summary} · ${String(err)}`;
+    }
+    await handleCalendarChange();
+  }
+
+  /** Set while a calendar is being added by its address, so the status light
+   *  says so: the request to Google and the calendar's first sync take a few
+   *  seconds, and until its events arrive nothing else on screen moves. Its
+   *  own flag and not `syncing`, which `syncCalendar` clears when *its* sync
+   *  ends. */
+  let addingCalendar = $state(false);
+
+  /** Adds the calendar at `address` to a Google account, shown: the palette's
+   *  "Add calendar" row. A colleague's calendar, which is in no list here
+   *  until it is added once. Not local: the backend adds it to the Google
+   *  account's own calendar list when it is not there (`add_by_address`).
+   *
+   *  Its events come with a sync of that one calendar, which the backend
+   *  queues behind any sync already running (`sync_one_calendar` takes the
+   *  same turn). A sync that fails is the sync's failure and is reported as
+   *  one: the calendar was added, and the reload shows it either way. */
+  async function addCalendarByAddress(accountId: number, address: string) {
+    addingCalendar = true;
+    try {
+      let id: number;
+      try {
+        id = await addGoogleCalendar(accountId, address);
+      } catch (err) {
+        // No refresh after a refusal, as with a group: a reload clears
+        // `error`, and nothing was added for it to show.
+        error = `${address} · ${String(err)}`;
+        return;
+      }
+      await syncNow(id).catch((e) => { syncError = String(e); });
+    } finally {
+      addingCalendar = false;
     }
     await handleCalendarChange();
   }
@@ -1771,10 +1817,17 @@
    */
   async function goToHit(hit: { eventId: number; startMs: number; endMs: number; allDayDate?: string | null }) {
     searchOpen = false;
+    goToDate(hit.startMs, hit.allDayDate);
+    await openOccurrence(hit.eventId, hit.startMs, hit.endMs, keyboardAnchor());
+  }
+
+  /** Moves every view to the day of `startMs`, in the view the user is
+   *  already in — search's jump, shared with the invitation tray's. */
+  function goToDate(startMs: number, allDayDate?: string | null) {
     // An all-day hit lands on its own date (its calendar's, from the
     // backend), not on whichever day its instant falls in this zone.
-    const civil = hit.allDayDate?.split('-').map(Number);
-    anchorMs = civil ? new Date(civil[0], civil[1] - 1, civil[2]).getTime() : dayStart(hit.startMs);
+    const civil = allDayDate?.split('-').map(Number);
+    anchorMs = civil ? new Date(civil[0], civil[1] - 1, civil[2]).getTime() : dayStart(startMs);
     // The jump lands on the hit itself: a week panned off its alignment, or
     // a Year view on another year, kept its old offset and could show a
     // window without the hit's day in it.
@@ -1785,7 +1838,15 @@
     yearNum = Math.min(Math.max(hitYear, YEAR_MIN), YEAR_MAX);
     const thisYear = new Date().getFullYear();
     if (hitYear >= thisYear && hitYear <= thisYear + 1) bigYearNum = hitYear;
-    await openOccurrence(hit.eventId, hit.startMs, hit.endMs, keyboardAnchor());
+  }
+
+  /** An invitation-tray row was clicked: the calendar goes to its day so
+   *  the user can see what else is on it, and the event's popover opens
+   *  when there is an event to open — a decline names a guest, not a local
+   *  row, and a cancelled meeting is gone, so those land on the day alone. */
+  async function goToTrayRow(to: TrayJump) {
+    if (to.eventId === null) { goToDate(to.startMs, to.allDayDate); return; }
+    await goToHit({ eventId: to.eventId, startMs: to.startMs, endMs: to.endMs, allDayDate: to.allDayDate });
   }
 
   /** A search result, of whichever kind. An event moves the calendar and opens
@@ -2890,9 +2951,10 @@
     {invites}
     {declines}
     {changes}
-    {syncing}
+    syncing={syncing || addingCalendar}
     oninvitesanswered={refreshAfterResponse}
     oninvitesdismissed={refreshAfterDismissal}
+    oninvitejump={(to) => { void goToTrayRow(to); }}
     onpick={pick}
     bind:open={pickerOpen}
   />
@@ -3042,7 +3104,9 @@
       view,
       eventSelected: selectedEvent() !== null,
       calendarGroups,
+      calendars,
     })}
+    {calendars}
     onrun={(row) => { void runFromPalette(row); }}
     onclose={() => { void closePalette(); }}
   />

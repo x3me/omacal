@@ -5,7 +5,8 @@
   import type { ColorSegment } from './combined';
   import { clockFormat } from './clock.svelte';
   import { RESIZE_EDGE_PX, beganDrag, hasResizeEdges } from './drag';
-  import { formatClock } from './timefmt';
+  import { formatClock, secondClock } from './timefmt';
+  import { secondZone } from './secondzone.svelte';
   import type { EventCopy, UiEvent, Placed } from './api';
   import type { Calendar } from './calendars';
   import type { Rect } from './position';
@@ -94,6 +95,9 @@
   const showTime = $derived(minutes >= 90);
 
   const hhmm = (ms: number) => formatClock(ms, clockFormat());
+  /** The same span on the second time zone's clock, when one is set. Off
+   *  `shown*`, so a dragged block moves both of its clocks. */
+  const second = $derived(secondClock(shownStartMs, shownEndMs, secondZone(), clockFormat()));
 
   // Location is the thing you act on when you are walking somewhere. A guest
   // count belongs here too, but attendees are not stored yet, and a hardcoded
@@ -231,7 +235,7 @@
     left:calc({left}% + 3px); width:calc({width}% - 6px);
     --cal:{event.color}; z-index:{placed.column + 1};
   "
-  aria-label="{event.title}, {hhmm(shownStartMs)} to {hhmm(shownEndMs)}{meta ? `, ${meta}` : ''}{event.all_guests_declined ? ', everyone declined' : ''}{isFree(event) ? ', free' : ''}{isPrivate(event) ? ', private' : ''}{event.copies?.length ? `, ${event.copies.length} calendar copies` : calendarName ? `, ${calendarName}` : ''}"
+  aria-label="{event.title}, {hhmm(shownStartMs)} to {hhmm(shownEndMs)}{second ? `, ${second.start} ${second.label}` : ''}{meta ? `, ${meta}` : ''}{event.all_guests_declined ? ', everyone declined' : ''}{isFree(event) ? ', free' : ''}{isPrivate(event) ? ', private' : ''}{event.copies?.length ? `, ${event.copies.length} calendar copies` : calendarName ? `, ${calendarName}` : ''}"
   onclick={open}
   onpointerup={(e) => {
     if (e.button !== 2 || !rightPress) return;
@@ -271,7 +275,13 @@
        from readers because the button's label already ends ", private". -->
   {#if isPrivate(event)}<span class="lock" aria-hidden="true"><LockGlyph /></span>{/if}
   <b>{event.title}</b>
-  {#if showTime}<em>{hhmm(shownStartMs)} – {hhmm(shownEndMs)}</em>{/if}
+  <!-- The start alone on the second clock: the length is already said, and
+       a whole second range would not fit a week column. The hover card and
+       the popover have the room and give both ends. -->
+  {#if showTime && second}
+    <em class="zoned"><span>{hhmm(shownStartMs)} – {hhmm(shownEndMs)}</span>
+      <span class="second">({second.start} {second.label})</span></em>
+  {:else if showTime}<em>{hhmm(shownStartMs)} – {hhmm(shownEndMs)}</em>{/if}
   <!-- Words, not a mark. A strike through the title and a ✕ in the corner
        were both tried and both looked like damage to the block rather than
        news about the meeting (2026-09-04). This line says it where the
@@ -286,7 +296,7 @@
     <span class="tip" class:below={!tip.above} aria-hidden="true"
           style="left:{tip.x}px; top:{tip.y}px; --cal:{tip.color};">
       <b class="tt">{event.title}</b>
-      <span class="tw">{hhmm(shownStartMs)} – {hhmm(shownEndMs)}{meta ? ` · ${meta}` : ''}</span>
+      <span class="tw">{hhmm(shownStartMs)} – {hhmm(shownEndMs)}{second ? ` (${second.start} – ${second.end} ${second.label})` : ''}{meta ? ` · ${meta}` : ''}</span>
       {#if isUnsaved(event)}<span class="tw">Saving…</span>{/if}
       {#if tipCalendar}<span class="calendar-line"><i class="calendar-dot"></i><span class="calendar-label">{tipCalendar.summary}</span></span>{/if}
     </span>
@@ -484,6 +494,12 @@
           text-overflow: ellipsis; }
   .ev em { font-style: normal; display: block; font-size: 10.5px; opacity: var(--event-sub-opacity, .62);
            line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* Two clocks on one line where the column has room, and the second one on a
+     line of its own where it does not. Each is whole or ellipsed, never broken
+     in the middle of a time. */
+  .ev em.zoned { white-space: normal; }
+  .ev em.zoned > span { display: inline-block; max-width: 100%; vertical-align: bottom;
+           white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   .rs { position: absolute; top: 1px; right: 4px; font-size: 9px;
         font-style: normal; font-weight: 700; opacity: .8; }

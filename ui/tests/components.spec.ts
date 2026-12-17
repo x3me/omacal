@@ -1677,6 +1677,72 @@ test.describe('Header', () => {
     expect(values[0]).toBe(false);
   });
 
+  /** "Check now" (#259). Each answer says which one it is: the failure above
+   *  all, which must not read as being up to date. */
+  test('Check now says you have the latest, with the daily check off too', async ({ page }) => {
+    await page.goto(show('Header', 'connected'));
+    const modal = await openSettings(page, 'About');
+    const answer = modal.getByTestId('update-answer');
+    await expect(answer).toHaveText('');
+    await modal.getByRole('checkbox', { name: 'Check for updates' }).uncheck();
+
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    await expect(answer).toHaveText('You have the latest version.');
+    await expect(modal.getByRole('button', { name: 'Check now' })).toBeEnabled();
+    const asked = await page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: any) => c.cmd === 'check_for_update').length);
+    expect(asked).toBe(1);
+  });
+
+  test('Check now that cannot find out says so, and a later one can succeed', async ({ page }) => {
+    await page.goto(show('Header', 'connected'));
+    const modal = await openSettings(page, 'About');
+    const answer = modal.getByTestId('update-answer');
+    await page.evaluate(() => (window as any).__harness
+      .updateCheckAnswers({ error: 'Could not check for updates. Try again later.' }));
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    await expect(answer).toHaveText('Could not check for updates. Try again later.');
+
+    await page.evaluate(() => (window as any).__harness.updateCheckAnswers(null));
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    await expect(answer).toHaveText('You have the latest version.');
+  });
+
+  test('a packaged install hears of a newer version, with no Update button', async ({ page }) => {
+    await page.goto(show('Header', 'connected'));
+    const modal = await openSettings(page, 'About');
+    await page.evaluate(() => (window as any).__harness
+      .updateCheckAnswers({ version: '0.3.0', url: 'https://example.com' }));
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    const answer = modal.getByTestId('update-answer');
+    await expect(answer).toContainText('OmaCal 0.3.0 is available. Re-run the install command to update.');
+    await expect(answer.getByRole('button', { name: "What's new" })).toBeVisible();
+    await expect(answer.getByRole('button', { name: 'Update' })).toHaveCount(0);
+  });
+
+  /** The banner may have been dismissed, so the offer has to be here, and the
+   *  banner comes back. This fixture's update fails, which shows the pane
+   *  sharing the header's one update: its error, and the button standing up
+   *  again. */
+  test('Check now offers the update itself and brings a dismissed banner back', async ({ page }) => {
+    await page.goto(show('Header', 'updatefails'));
+    const banner = page.getByTestId('update-banner');
+    await banner.getByRole('button', { name: 'Dismiss update notice' }).click();
+    await expect(banner).toHaveCount(0);
+
+    const modal = await openSettings(page, 'About');
+    await page.evaluate(() => (window as any).__harness
+      .updateCheckAnswers({ version: '0.2.0', url: 'https://example.com' }));
+    await modal.getByRole('button', { name: 'Check now' }).click();
+    const answer = modal.getByTestId('update-answer');
+    await expect(answer).toContainText('OmaCal 0.2.0 is available.');
+    await expect(banner).toHaveCount(1);
+
+    await answer.getByRole('button', { name: 'Update' }).click();
+    await expect(answer).toContainText('Could not reach the release server. Try again later.');
+    await expect(answer.getByRole('button', { name: 'Update' })).toBeEnabled();
+  });
+
   /**
    * Start-on-login (issue #22, and the background mode asked for alongside
    * it): the app used to register its launch entry on every single start, so
@@ -7314,5 +7380,113 @@ test.describe('the ICS import panel', () => {
     await p.getByRole('button', { name: 'Import 2' }).click();
     await expect(p.getByText('2 events imported.')).toBeVisible();
     await expect(p.getByRole('button', { name: 'Done' })).toBeVisible();
+  });
+});
+
+test.describe('Header invitation tray: a row jumps to its date', () => {
+  const jumps = (page: Page) => page.evaluate(() => (window as any).__inviteJumps);
+  const tray = (page: Page) => page.getByRole('group', { name: 'Pending invitations' });
+  const H = 3_600_000;
+
+  test('an invitation hands App its event and start, closes the tray, and answers nothing', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show NVP sync meeting on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 901, startMs: MON + 34 * H, endMs: MON + 35 * H, allDayDate: null },
+    ]);
+    await expect(tray(page)).toHaveCount(0);
+    // Looking is not dealing with it: no RSVP, no dismissal, and the badge
+    // still counts both.
+    const cmds = await page.evaluate(() => window.__harness.calls.map(c => c.cmd));
+    expect(cmds).not.toContain('respond_to_event');
+    expect(cmds).not.toContain('dismiss_invite');
+    await expect(page.getByRole('button', { name: '2 pending invitations' })).toBeVisible();
+  });
+
+  test('an all-day invitation lands on its calendar-zone day, not its instant', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show Team offsite on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 902, startMs: MON + 24 * H, endMs: MON + 96 * H, allDayDate: '2024-01-30' },
+    ]);
+  });
+
+  test('a repeating invitation hands up its next occurrence, not the series\' first', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show Weekly sync on the calendar' }).click();
+    // 950, not 911: that occurrence was moved, so it is its own row.
+    expect(await jumps(page)).toEqual([
+      { eventId: 950, startMs: MON + 36 * H, endMs: MON + 37 * H, allDayDate: null },
+    ]);
+  });
+
+  test('a series with no known next occurrence lands on its row\'s date and names no event', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show Odd series on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: null, startMs: MON - 30 * 24 * H, endMs: MON - 30 * 24 * H + H, allDayDate: null },
+    ]);
+  });
+
+  test('Yes and × answer or dismiss without jumping', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByTestId('invite-row').nth(0).getByRole('button', { name: 'Yes', exact: true }).click();
+    await page.getByRole('button', { name: 'Dismiss invitation to Team offsite' }).click();
+    expect(await jumps(page)).toEqual([]);
+  });
+
+  test('a decline lands on the meeting\'s day with no event to open', async ({ page }) => {
+    await page.goto(show('Header', 'with-declines'));
+    await page.getByRole('button', { name: '1 pending invitation, 2 declines' }).click();
+    await page.getByRole('button', { name: 'Show Weekly ops on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: null, startMs: MON + 58 * H, endMs: MON + 59 * H, allDayDate: null },
+    ]);
+  });
+
+  test('a reschedule lands on its new slot, the one being asked about', async ({ page }) => {
+    await page.goto(show('Header', 'with-changes'));
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show NVP sync on the calendar' }).click();
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show Offsite on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 71, startMs: MON + 58 * H, endMs: MON + 59 * H, allDayDate: null },
+      { eventId: 72, startMs: MON + 96 * H, endMs: MON + 120 * H, allDayDate: '2024-02-02' },
+    ]);
+  });
+
+  test('a rescheduled series lands on its next occurrence, not the master\'s first', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-change'));
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show Weekly sync on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 81, startMs: MON + 35 * H, endMs: MON + 36 * H, allDayDate: null },
+    ]);
+  });
+
+  test('a repeating invitation\'s date line names its next occurrence', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    const row = (title: string) => page.getByTestId('invite-row').filter({ hasText: title });
+    // MON + 36 h is Tuesday 2 January, 12:00; the series' first is a year
+    // back, and the row must not read as that.
+    await expect(row('Weekly sync')).toContainText('Tue, Jan 2 · 12:00 – 13:00');
+    // With no next occurrence known, the row keeps its own date.
+    await expect(row('Odd series')).toContainText('Sat, Dec 2');
+  });
+
+  test('a cancellation lands on the slot it vacated, with nothing to open', async ({ page }) => {
+    await page.goto(show('Header', 'with-changes'));
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show Retro on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: null, startMs: MON + 80 * H, endMs: MON + 81 * H, allDayDate: null },
+    ]);
   });
 });

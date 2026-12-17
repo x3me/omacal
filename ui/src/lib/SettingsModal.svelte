@@ -29,6 +29,7 @@
   import type { TemperatureUnit } from './temperature';
   import type { WeekStartDay } from './weekstart';
   import { MOD_LABEL } from './shortcuts';
+  import { checkForUpdate } from './status';
 
   async function changeVisibleHours(start: number, end: number) {
     try { settings = await setSetting('visibleHours', { start, end }); onsettingschange?.(settings); }
@@ -78,6 +79,8 @@
     initialTab = 'General',
     initialAccountForm = null,
     initialReconnect = null,
+    selfUpdate = false, updating = false, updateError = null,
+    onupdate = () => {}, onwhatsnew = () => {}, onupdatefound = () => {},
   }: {
     /** The connected accounts, from `AppStatus`. Read only — this modal adds
      *  one through `onSignIn` and cannot remove one, because nothing can yet. */
@@ -106,6 +109,16 @@
     /** The CalDAV account to open the Reconnect form for, by email: the
      *  reconnect banner's account, when there is exactly one. */
     initialReconnect?: string | null;
+    /** The header banner's own update state and actions, for the release
+     *  "Check now" finds (#259). The header keeps them, so the banner and
+     *  this pane can never be running two downloads. */
+    selfUpdate?: boolean;
+    updating?: boolean;
+    updateError?: string | null;
+    onupdate?: () => void;
+    onwhatsnew?: () => void;
+    /** A check by hand found a release: a banner dismissed earlier returns. */
+    onupdatefound?: () => void;
     /** Live appearance preview. Separate from `onsettingschange`: dragging a
      *  range should repaint the calendar behind this modal without causing
      *  every unrelated settings reaction (including a weather cache read). */
@@ -1062,6 +1075,22 @@
    *  note. Only a failure has anything to say here: a browser coming up is its
    *  own confirmation. */
   let aboutNote = $state<string | null>(null);
+  /** "Check now" (#259): in flight, then what it found. A failure is an
+   *  answer of its own, never "you have the latest". */
+  let checking = $state(false);
+  let checked = $state<{ newer: string | null } | { failed: string } | null>(null);
+  async function checkNow() {
+    checking = true; checked = null;
+    try {
+      const found = await checkForUpdate();
+      checked = { newer: found?.version ?? null };
+      if (found) onupdatefound();
+    } catch (e) {
+      checked = { failed: String(e).replace(/^Error: /, '') };
+    } finally {
+      checking = false;
+    }
+  }
   /** The backend holds the addresses; this names which of the two it wants.
    *  `open_conference`'s rule, and `open_latest_release`'s before it: a page
    *  that can only name a link cannot point the browser somewhere of its own. */
@@ -2288,18 +2317,43 @@
           <a href="https://omacal.app" onclick={e => { e.preventDefault(); openLink('site'); }}>omacal.app</a>
           <button type="button" onclick={() => { onclose(); onshortcuts?.(); }}>Keyboard shortcuts</button>
         </div>
-        <label class="check section-start">
-          <input
-            type="checkbox"
-            checked={settings?.updateCheck ?? true}
-            disabled={!settings}
-            onchange={(e) => toggleUpdateCheck(e.currentTarget.checked)}
-          />
-          Check for updates
-        </label>
+        <div class="updates section-start">
+          <label class="check">
+            <input
+              type="checkbox"
+              checked={settings?.updateCheck ?? true}
+              disabled={!settings}
+              onchange={(e) => toggleUpdateCheck(e.currentTarget.checked)}
+            />
+            Check for updates
+          </label>
+          <!-- Live with the box unticked: that turns off the checks OmaCal
+               makes by itself, and pressing this is asking. -->
+          <button type="button" disabled={checking} onclick={checkNow}>
+            {checking ? 'Checking…' : 'Check now'}
+          </button>
+        </div>
+        <!-- Always in the page, so a screen reader hears the answer land. -->
+        <div class="found" role="status" data-testid="update-answer">
+          {#if checked && 'failed' in checked}
+            <span class="failed">{checked.failed}</span>
+          {:else if checked?.newer && selfUpdate}
+            <span class:failed={updateError}>{updateError ?? `OmaCal ${checked.newer} is available.`}</span>
+            <button type="button" disabled={updating} onclick={() => onupdate()}>
+              {updating ? 'Updating…' : 'Update'}
+            </button>
+            <button type="button" onclick={() => onwhatsnew()}>What's new</button>
+          {:else if checked?.newer}
+            <span>OmaCal {checked.newer} is available. Re-run the install command to update.</span>
+            <button type="button" onclick={() => onwhatsnew()}>What's new</button>
+          {:else if checked}
+            <span>You have the latest version.</span>
+          {/if}
+        </div>
         <p class="hint">
-          Once a day, asks GitHub's public release list whether a newer
-          version is out. GitHub sees the version and your IP address.
+          Once a day, or when you press Check now, asks GitHub's public
+          release list whether a newer version is out. GitHub sees the version
+          and your IP address.
         </p>
         {#if aboutNote}<p class="note err" role="alert" data-testid="about-note">{aboutNote}</p>{/if}
       </div>
@@ -2457,6 +2511,11 @@
   .about .links button:hover { color: var(--text); }
   .about .links button:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
   .about a { color: var(--accent); }
+  .about .updates, .about .found { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .about .updates { margin-top: 24px; }
+  .about .found { font-size: 12px; margin: 6px 0; }
+  .about .found:empty { margin: 0; }
+  .about .found .failed { color: var(--error); }
   .appearance-section { align-self: stretch; display: flex; flex-direction: column;
                         gap: 14px; padding: 8px 0 16px; margin-top: 16px; }
   .appearance-section + .appearance-section {

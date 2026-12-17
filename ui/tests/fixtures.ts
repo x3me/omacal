@@ -2649,6 +2649,7 @@ export const FIXTURES: Record<string, Record<string, any>> = {
         start_ms: MON + (34 + i) * H, end_ms: MON + (35 + i) * H,
         is_all_day: false, start_date: null, end_date: null,
         organizer_email: 'ana@example.com', color: '#5b8def', can_respond: true,
+        next: { event_id: id, start_ms: MON + (34 + i) * H, end_ms: MON + (35 + i) * H, date: null, end_date: null },
       })),
     },
     /** Two unanswered invitations: one answerable Google invite (buttons)
@@ -2667,12 +2668,41 @@ export const FIXTURES: Record<string, Record<string, any>> = {
           start_ms: MON + 34 * 3_600_000, end_ms: MON + 35 * 3_600_000,
           is_all_day: false, start_date: null, end_date: null,
           organizer_email: 'ana@x.com', color: '#5b8def', can_respond: true,
+          next: { event_id: 901, start_ms: MON + 34 * 3_600_000, end_ms: MON + 35 * 3_600_000, date: null, end_date: null },
         },
         {
           id: 902, title: 'Team offsite',
           start_ms: MON + 24 * 3_600_000, end_ms: MON + 96 * 3_600_000,
           is_all_day: true, start_date: '2024-01-30', end_date: '2024-02-01',
           organizer_email: 'ops@x.com', color: '#e2a03f', can_respond: false,
+          next: { event_id: 902, start_ms: MON + 24 * 3_600_000, end_ms: MON + 96 * 3_600_000, date: '2024-01-30', end_date: '2024-02-01' },
+        },
+      ],
+    },
+    /** Repeating invitations, the case #248's review caught: a weekly series
+     *  that began a year before the fixture week, whose next occurrence is a
+     *  *moved* one (its own row, 950), and a series whose rule the backend
+     *  could not read (`next: null`). The row's `start_ms` is the series'
+     *  first, which is exactly where the tray must not land. */
+    'with-series-invites': {
+      ...header({
+        accounts: ['me@x.com'], last_sync_ms: FIVE_MIN_AGO, demo: false, overlay_titlebar: false,
+      }),
+      invites: [
+        {
+          id: 911, title: 'Weekly sync',
+          start_ms: MON - 52 * 7 * 24 * 3_600_000 + 34 * 3_600_000,
+          end_ms: MON - 52 * 7 * 24 * 3_600_000 + 35 * 3_600_000,
+          is_all_day: false, start_date: null, end_date: null,
+          organizer_email: 'ana@x.com', color: '#5b8def', can_respond: true,
+          next: { event_id: 950, start_ms: MON + 36 * 3_600_000, end_ms: MON + 37 * 3_600_000, date: null, end_date: null },
+        },
+        {
+          id: 912, title: 'Odd series',
+          start_ms: MON - 30 * 24 * 3_600_000, end_ms: MON - 30 * 24 * 3_600_000 + 3_600_000,
+          is_all_day: false, start_date: null, end_date: null,
+          organizer_email: 'ana@x.com', color: '#5b8def', can_respond: true,
+          next: null,
         },
       ],
     },
@@ -2690,6 +2720,7 @@ export const FIXTURES: Record<string, Record<string, any>> = {
           start_ms: MON + 34 * 3_600_000, end_ms: MON + 35 * 3_600_000,
           is_all_day: false, start_date: null, end_date: null,
           organizer_email: 'ana@x.com', color: '#5b8def', can_respond: true,
+          next: { event_id: 901, start_ms: MON + 34 * 3_600_000, end_ms: MON + 35 * 3_600_000, date: null, end_date: null },
         },
       ],
       declines: [
@@ -2733,6 +2764,7 @@ export const FIXTURES: Record<string, Record<string, any>> = {
           // Answerable: a moved exception, so the RSVP covers this occurrence.
           event_id: 71, respond_scope: 'this' as const,
           respond_start_ms: MON + 58 * 3_600_000, can_respond: true,
+          next: { event_id: 71, start_ms: MON + 58 * 3_600_000, end_ms: MON + 59 * 3_600_000, date: null, end_date: null },
         },
         {
           calendar_id: 1, gid: 'offsite', kind: 'moved' as const, title: 'Offsite',
@@ -2744,6 +2776,7 @@ export const FIXTURES: Record<string, Record<string, any>> = {
           // the backend decides, and the row must honour with no buttons.
           event_id: 72, respond_scope: 'all' as const,
           respond_start_ms: MON + 96 * 3_600_000, can_respond: false,
+          next: { event_id: 72, start_ms: MON + 96 * 3_600_000, end_ms: MON + 120 * 3_600_000, date: '2024-02-02', end_date: '2024-02-02' },
         },
         {
           calendar_id: 1, gid: 'retro', kind: 'cancelled' as const, title: 'Retro',
@@ -2752,7 +2785,7 @@ export const FIXTURES: Record<string, Record<string, any>> = {
           new_start_ms: null, new_end_ms: null,
           old_start_date: null, new_start_date: null, color: '#e2a03f',
           event_id: null, respond_scope: 'this' as const,
-          respond_start_ms: null, can_respond: false,
+          respond_start_ms: null, can_respond: false, next: null,
         },
         {
           calendar_id: 1, gid: 'townhall', kind: 'cancelled' as const, title: 'Townhall',
@@ -2761,7 +2794,30 @@ export const FIXTURES: Record<string, Record<string, any>> = {
           new_start_ms: null, new_end_ms: null,
           old_start_date: null, new_start_date: null, color: '#5b8def',
           event_id: null, respond_scope: 'this' as const,
-          respond_start_ms: null, can_respond: false,
+          respond_start_ms: null, can_respond: false, next: null,
+        },
+      ],
+    },
+    /** A rescheduled *series*, the case #248's second review caught: a
+     *  weekly meeting from a year before the fixture week, moved an hour.
+     *  `new_start_ms` is the master's own start, a year back; `next` is the
+     *  occurrence ahead, where the click must land. */
+    'with-series-change': {
+      ...header({
+        accounts: ['me@x.com'], last_sync_ms: FIVE_MIN_AGO, demo: false, overlay_titlebar: false,
+      }),
+      changes: [
+        {
+          calendar_id: 1, gid: 'weekly', kind: 'moved' as const, title: 'Weekly sync',
+          is_all_day: false,
+          old_start_ms: MON - 52 * 7 * 24 * 3_600_000 + 34 * 3_600_000,
+          old_end_ms: MON - 52 * 7 * 24 * 3_600_000 + 35 * 3_600_000,
+          new_start_ms: MON - 52 * 7 * 24 * 3_600_000 + 35 * 3_600_000,
+          new_end_ms: MON - 52 * 7 * 24 * 3_600_000 + 36 * 3_600_000,
+          old_start_date: null, new_start_date: null, color: '#5b8def',
+          event_id: 81, respond_scope: 'all' as const,
+          respond_start_ms: MON - 52 * 7 * 24 * 3_600_000 + 35 * 3_600_000, can_respond: true,
+          next: { event_id: 81, start_ms: MON + 35 * 3_600_000, end_ms: MON + 36 * 3_600_000, date: null, end_date: null },
         },
       ],
     },

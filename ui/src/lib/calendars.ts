@@ -107,6 +107,16 @@ export const setCalendarSync = (id: number, on: boolean) =>
   invoke<number>('set_calendar_sync', { id, on });
 
 /**
+ * Adds the calendar at `address` to Google account `accountId`, shown, and
+ * resolves to its id. **Not local**: a calendar the account had not subscribed
+ * to is added to its calendar list at Google, so it shows in Google Calendar
+ * on the web and on the phone too. Its events come with a sync of that
+ * calendar (`syncNow(id)`), which is the caller's to ask for.
+ */
+export const addGoogleCalendar = (accountId: number, address: string) =>
+  invoke<number>('add_google_calendar', { accountId, address });
+
+/**
  * Sets or clears a calendar's colour, **locally and only locally**.
  *
  * `null` clears the override, and the calendar follows Google's colour again —

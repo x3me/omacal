@@ -130,14 +130,18 @@ export function zoneGutterLabel(ms: number, tz: string, format: TimeFormat): str
  * turn and the first proper abbreviation wins. A zone none of them can
  * name falls back to its IANA city (`Asia/Tokyo` → `Tokyo`), which still
  * orients better than the offset that caused the pile-up.
+ *
+ * `atMs` is the instant being named, for a caller that has one: a July
+ * meeting read in December is at `EEST`, whatever Sofia is on today. The
+ * gutter's caption names a ruler rather than an instant and leaves it out.
  */
-export function zoneAbbrev(tz: string): string {
+export function zoneAbbrev(tz: string, atMs: number = Date.now()): string {
   const city = () => tz.split('/').pop()?.replace(/_/g, ' ') ?? tz;
   for (const locale of ['en-US', 'en-GB', 'en-IN']) {
     try {
       const name = dateTimeFormat(locale, {
         timeZone: tz, timeZoneName: 'short',
-      }).formatToParts(new Date()).find((p) => p.type === 'timeZoneName')?.value;
+      }).formatToParts(new Date(atMs)).find((p) => p.type === 'timeZoneName')?.value;
       if (name && /^[A-Z]{2,5}$/.test(name)) return name;
     } catch {
       // An unknown zone throws for every locale alike; the city is all
@@ -146,6 +150,36 @@ export function zoneAbbrev(tz: string): string {
     }
   }
   return city();
+}
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/**
+ * An event's span on the second zone's clock, for the surfaces that print its
+ * main-zone time: `start` (`18:00`), `end` and the zone's `label`.
+ *
+ * `start` carries a weekday when the event starts on another day over there:
+ * 22:00 on Tuesday in Sofia is `Wed 01:30` in India, and a bare `01:30` beside
+ * a Tuesday reads as that morning.
+ *
+ * `null` when there is nothing to add: the feature is off, the engine does not
+ * know the zone, or both clocks read the same.
+ */
+export function secondClock(
+  startMs: number, endMs: number, tz: string | null, format: TimeFormat,
+): { start: string; end: string; label: string } | null {
+  if (!tz) return null;
+  const there = zoneParts(startMs, tz);
+  if (!there) return null;
+  const here = new Date(startMs);
+  const day = dateTimeFormat('en-US', { timeZone: tz, weekday: 'short' }).format(here);
+  const sameDay = day === WEEKDAYS[here.getDay()];
+  if (sameDay && there.h === here.getHours() && there.m === here.getMinutes()) return null;
+  return {
+    start: `${sameDay ? '' : `${day} `}${zoneClock(startMs, tz, format)}`,
+    end: zoneClock(endMs, tz, format),
+    label: zoneAbbrev(tz, startMs),
+  };
 }
 
 /**

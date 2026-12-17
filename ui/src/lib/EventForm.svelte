@@ -199,7 +199,7 @@
     const start = zoneClock(span.startMs, tz, clockFormat());
     const end = zoneClock(span.endMs, tz, clockFormat());
     // Both or neither: a zone the engine refuses renders nothing, not "–".
-    return start && end ? { start, end, label: zoneAbbrev(tz) } : null;
+    return start && end ? { start, end, label: zoneAbbrev(tz, span.startMs) } : null;
   });
 
   /** Set by a refused save, cleared by the next edit. Deliberately not derived

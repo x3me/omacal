@@ -109,13 +109,13 @@ export type Harness = {
   failNextSetting(key: string, message: string): void;
   /** Make the next call to `set_calendar_selected` or `set_calendar_sync` reject —
    *  what a CalendarPopover spec uses to drive the failed-toggle path. */
-  failNextCalendarCall(cmd: 'set_calendar_selected' | 'set_calendars_shown' | 'set_calendar_sync' | 'set_task_completed', message: string): void;
+  failNextCalendarCall(cmd: 'set_calendar_selected' | 'set_calendars_shown' | 'set_calendar_sync' | 'set_task_completed' | 'add_google_calendar', message: string): void;
   /** Park the *next* call to this calendar command instead of answering it —
    *  what a CalendarPopover spec uses to prove a second row's toggle doesn't
    *  free up a first row whose own call is still pending. */
-  holdNextCalendarCall(cmd: 'set_calendar_selected' | 'set_calendars_shown' | 'set_calendar_sync' | 'set_task_completed'): void;
+  holdNextCalendarCall(cmd: 'set_calendar_selected' | 'set_calendars_shown' | 'set_calendar_sync' | 'set_task_completed' | 'add_google_calendar'): void;
   /** Answer the parked call for this command, then let its `.then` chain run. */
-  releaseCalendarCall(cmd: 'set_calendar_selected' | 'set_calendars_shown' | 'set_calendar_sync' | 'set_task_completed', value: unknown): Promise<void>;
+  releaseCalendarCall(cmd: 'set_calendar_selected' | 'set_calendars_shown' | 'set_calendar_sync' | 'set_task_completed' | 'add_google_calendar', value: unknown): Promise<void>;
   /** Park the *next* `event_detail`, `refresh_event`, or `respond_to_event`
    *  call for this exact event id instead of answering it — what a
    *  `WeekGrid` spec uses to drive the supersession guard (open one block
@@ -193,6 +193,9 @@ export type Harness = {
   /** The values `set_setting` was sent for one key, oldest first — what a
    *  spec reads where it once filtered `calls` by a per-setting command. */
   settingValues(key: string): any[];
+  /** What "Check now" hears from GitHub: a newer release, `null` for already
+   *  the latest (the default), or the backend's sentence for a failure. */
+  updateCheckAnswers(answer: { version: string; url: string } | null | { error: string }): void;
 };
 
 /** What the `export_event` stub answers. A spec sets it through
@@ -205,6 +208,9 @@ let pickAnswer: string | null = '/home/u/Downloads/webinars.ics';
  *  it came from here and not from the stack the app already had. */
 let omarchyFont: string | null = 'Fake Mono';
 
+/** The id `add_google_calendar` gives a calendar it had not seen, clear of
+ *  every fixture's. */
+export const ADDED_CALENDAR_ID = 50;
 /** What `set_calendar_sync(id, false)` reports removing, absent a forced failure. */
 export const CALENDAR_SYNC_REMOVED = 143;
 
@@ -285,8 +291,13 @@ async function whenListening(event: string, polls = 300): Promise<void> {
   throw new Error(`nothing is listening for "${event}"`);
 }
 
+let updateCheckAnswer: { version: string; url: string } | null | { error: string } = null;
+
 const harness: Harness = {
   calls: [],
+  updateCheckAnswers(answer) {
+    updateCheckAnswer = answer;
+  },
   isFullscreen() {
     return fullscreen;
   },
@@ -1336,6 +1347,9 @@ export function installTauriStub(scenario: string): Harness {
         return fullscreen;
       // The backend resolves the address; the stub only records which was asked for.
       case 'open_project_link': return null;
+      case 'check_for_update':
+        if (updateCheckAnswer && 'error' in updateCheckAnswer) throw updateCheckAnswer.error;
+        return updateCheckAnswer;
       // `settings::set_setting`, played: one case, keyed as the backend's
       // `Setting` enum is. The refusals are the backend's own, mirrored so a
       // spec can watch the form surface them — a stub that accepted anything
@@ -1482,6 +1496,26 @@ export function installTauriStub(scenario: string): Harness {
           for (const c of groupCalendars) if (c.sync_enabled) c.selected = (args.ids as number[]).includes(c.id);
         }
         return calendarResult(cmd, undefined);
+      // Mirrors `add_by_address`: afterwards the calendar is in the list,
+      // shown and syncing, under the name Google gives a person's calendar
+      // (their address), and adding it again finds that row. A call told to
+      // fail adds nothing, as a refusal by Google would not.
+      case 'add_google_calendar': {
+        const address = String(args.address);
+        let added = groupCalendars.find((c) => c.account_id === args.accountId && c.provider_summary === address);
+        if (failCalendarOnce?.cmd !== cmd) {
+          if (!added) {
+            added = {
+              ...APP_WRITE_CALENDARS[1], id: ADDED_CALENDAR_ID, account_id: Number(args.accountId),
+              summary: address, provider_summary: address, access_role: 'freeBusyReader', color_hex: '#9fc6e7',
+            };
+            groupCalendars.push(added);
+          }
+          added.selected = true;
+          added.sync_enabled = true;
+        }
+        return calendarResult(cmd, added?.id ?? ADDED_CALENDAR_ID);
+      }
       case 'set_calendar_sync':
         return calendarResult(cmd, CALENDAR_SYNC_REMOVED);
       case 'sync_now':
