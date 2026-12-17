@@ -289,6 +289,13 @@ impl CalDavClient {
         self.base.as_str()
     }
 
+    /// Whether `url` is on this account's own site: the rule that decides
+    /// which hosts may see its credentials ([`same_site`]), asked of an
+    /// address that did not just come from the server.
+    pub fn is_own_site(&self, url: &str) -> bool {
+        Url::parse(url).is_ok_and(|u| same_site(&self.base, &u))
+    }
+
     /// Resolves an href from a multistatus against `context`, refusing hosts
     /// outside the original site.
     fn resolve(&self, context: &Url, href: &str) -> anyhow::Result<Url> {

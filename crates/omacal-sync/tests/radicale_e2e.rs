@@ -767,7 +767,7 @@ async fn the_calendar_list_follows_collections_made_and_deleted_after_connecting
     .await
     .unwrap();
     let at_connect = client.discover().await.expect("discovery");
-    omacal_sync::caldav::upsert_collections(&pool, 1, &at_connect, "UTC").await.unwrap();
+    omacal_sync::caldav::record_collections(&pool, 1, &client, &at_connect, "UTC").await.unwrap();
     let names = |pool: sqlx::SqlitePool| async move {
         sqlx::query_as::<_, (String, i64, i64)>(
             "SELECT summary, supports_events, supports_tasks FROM calendars ORDER BY summary",

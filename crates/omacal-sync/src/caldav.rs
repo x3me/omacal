@@ -549,7 +549,9 @@ pub async fn sync_caldav_calendar(
     Ok(outcome)
 }
 
-/// Records the collections a discovery listed for one account.
+/// One row per collection, on the address it was listed under. Only
+/// [`record_collections`] calls it: a listing whose account moved host has to
+/// have its rows moved first, or each calendar gets a second one (#260).
 ///
 /// Like the Google upsert: the provider's fields update, the user's
 /// (`selected`, `sync_enabled`, the label and colour overrides) are never in
@@ -562,7 +564,7 @@ pub async fn sync_caldav_calendar(
 /// in is the only defensible guess. A known row that publishes none keeps the
 /// zone it has: this runs on every sync now, and re-guessing would move a
 /// traveller's all-day dates to wherever the laptop was last opened.
-pub async fn upsert_collections(
+async fn upsert_collections(
     pool: &SqlitePool,
     account_id: i64,
     calendars: &[DiscoveredCalendar],
@@ -618,8 +620,127 @@ fn log_kind(e: &CalDavError) -> String {
 pub struct CollectionsRefresh {
     /// Collections the listing named that the account had no row for.
     pub added: usize,
-    /// Rows deleted because their collection is gone from the server.
+    /// Rows deleted because their collection is gone from the server, or
+    /// because they were a second row for a collection that has one.
     pub removed: usize,
+    /// Rows moved in place to the host the listing now names them under.
+    pub moved: usize,
+}
+
+/// The scheme and path of a collection URL, which is what identifies the
+/// collection once the host can change under it. `None` for a URL that does
+/// not parse, which then matches nothing.
+fn collection_path(url: &str) -> Option<(String, String)> {
+    let u = url::Url::parse(url).ok()?;
+    Some((u.scheme().to_string(), u.path().to_string()))
+}
+
+/// Makes calendar `keep` the one row for the collection now listed at `new`:
+/// its `twins` fold into it, and it and the absolute resource hrefs of its
+/// events and tasks move from `old` to `new`. One commit, and the twins go
+/// first, since one of them may hold the address the row is moving to.
+///
+/// Only the prefix that is the old collection URL is replaced: an href that
+/// somehow does not start with it is left for the next fetch to rewrite.
+async fn rehome_collection(
+    pool: &SqlitePool,
+    keep: i64,
+    twins: &[i64],
+    old: &str,
+    new: &str,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    for twin in twins {
+        omacal_store::fold_calendar(&mut tx, *twin, keep).await?;
+    }
+    if old != new {
+        sqlx::query("UPDATE calendars SET google_id = ?2 WHERE id = ?1")
+            .bind(keep)
+            .bind(new)
+            .execute(&mut *tx)
+            .await?;
+        for table in ["events", "tasks"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET caldav_href = ?2 || substr(caldav_href, length(?3) + 1)
+                 WHERE calendar_id = ?1 AND substr(caldav_href, 1, length(?3)) = ?3"
+            ))
+            .bind(keep)
+            .bind(new)
+            .bind(old)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Records what a discovery listed for one account: what connecting (and
+/// reconnecting) does, and the first half of every [`refresh_collections`].
+///
+/// **A collection listed under another host of the same site is the same
+/// collection, not a new one.** iCloud moves an account between partition
+/// hosts (`p122-caldav.icloud.com` → `p23-caldav.icloud.com`) and keeps every
+/// path. Matched on the whole URL, each calendar got a second row, both
+/// synced, and every event showed twice; and the old row was never removed,
+/// because the old host still answers its probe (#260). So before anything is
+/// added, the row a listed path already has moves to the listed address,
+/// keeping its id, the user's choices, its sync token and its events.
+///
+/// An account that was already split has several rows for one path. The
+/// oldest is kept, being the one the user's name, colour, default calendar
+/// and groups are on, and the others fold into it
+/// ([`omacal_store::fold_calendar`]). Except that a synced row is kept over
+/// one the user removed, whatever their age: whoever removed one of two
+/// copies wanted one copy, not none.
+///
+/// A path listed on two hosts at once is two collections, and stays so. So is
+/// a row on another site: accounts are keyed by email, and the same email
+/// reconnected to another server may well find the same path there.
+pub async fn record_collections(
+    pool: &SqlitePool,
+    account_id: i64,
+    client: &CalDavClient,
+    listed: &[DiscoveredCalendar],
+    fallback_tz: &str,
+) -> anyhow::Result<CollectionsRefresh> {
+    let mut stored: Vec<(i64, String, bool)> = sqlx::query_as(
+        "SELECT id, google_id, sync_enabled FROM calendars WHERE account_id = ?1 ORDER BY id",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out = CollectionsRefresh::default();
+
+    for cal in listed {
+        let Some(path) = collection_path(&cal.url) else { continue };
+        if listed.iter().any(|c| c.url != cal.url && collection_path(&c.url).as_ref() == Some(&path)) {
+            continue;
+        }
+        let same: Vec<(i64, String, bool)> = stored
+            .iter()
+            .filter(|(_, url, _)| collection_path(url).as_ref() == Some(&path) && client.is_own_site(url))
+            .cloned()
+            .collect();
+        let Some((keep, old, _)) = same.iter().min_by_key(|(id, _, synced)| (!synced, *id)) else { continue };
+        let twins: Vec<i64> = same.iter().map(|(id, ..)| *id).filter(|id| id != keep).collect();
+        if twins.is_empty() && *old == cal.url {
+            continue;
+        }
+
+        rehome_collection(pool, *keep, &twins, old, &cal.url).await?;
+        tracing::info!(calendar_id = *keep, folded = twins.len(), "collection listed under another host; one row kept");
+        out.removed += twins.len();
+        out.moved += (*old != cal.url) as usize;
+        stored.retain(|(id, ..)| !twins.contains(id));
+        if let Some(row) = stored.iter_mut().find(|(id, ..)| id == keep) {
+            row.1 = cal.url.clone();
+        }
+    }
+
+    out.added = listed.iter().filter(|c| !stored.iter().any(|(_, url, _)| *url == c.url)).count();
+    upsert_collections(pool, account_id, listed, fallback_tz).await?;
+    Ok(out)
 }
 
 /// Brings one account's calendar list up to date with the server: a
@@ -665,19 +786,14 @@ pub async fn refresh_collections(
         return Ok(CollectionsRefresh::default());
     }
 
+    let mut out = record_collections(pool, account_id, client, &listed, fallback_tz).await?;
+
     let stored: Vec<(i64, String)> =
         sqlx::query_as("SELECT id, google_id FROM calendars WHERE account_id = ?1 ORDER BY id")
             .bind(account_id)
             .fetch_all(pool)
             .await
             .map_err(anyhow::Error::from)?;
-
-    let mut out = CollectionsRefresh {
-        added: listed.iter().filter(|c| !stored.iter().any(|(_, url)| *url == c.url)).count(),
-        ..Default::default()
-    };
-    upsert_collections(pool, account_id, &listed, fallback_tz).await?;
-
     for (calendar_id, url) in stored {
         if listed.iter().any(|c| c.url == url) {
             continue;
@@ -703,7 +819,8 @@ pub async fn refresh_collections(
 
     if out != CollectionsRefresh::default() {
         // Ids and counts only, like the task-list line above.
-        tracing::info!(account_id, added = out.added, removed = out.removed, "calendar list refreshed");
+        tracing::info!(account_id, added = out.added, removed = out.removed, moved = out.moved,
+                       "calendar list refreshed");
     }
     Ok(out)
 }
@@ -1135,7 +1252,7 @@ mod tests {
             let client = CalDavClient::new(&server.uri(), "e@x", "pw").unwrap();
 
             let out = refresh_collections(&pool, 1, &client, "Europe/Sofia").await.unwrap();
-            assert_eq!(out, CollectionsRefresh { added: 1, removed: 0 });
+            assert_eq!(out, CollectionsRefresh { added: 1, removed: 0, moved: 0 });
 
             type Row = (String, i64, i64, i64, i64, String);
             let bernard: Row = sqlx::query_as(
@@ -1190,7 +1307,7 @@ mod tests {
             let client = CalDavClient::new(&server.uri(), "e@x", "pw").unwrap();
 
             let out = refresh_collections(&pool, 1, &client, "UTC").await.unwrap();
-            assert_eq!(out, CollectionsRefresh { added: 0, removed: 2 });
+            assert_eq!(out, CollectionsRefresh { added: 0, removed: 2, moved: 0 });
             assert_eq!(ids(&pool).await, vec![work, alive, flaky, refused]);
             assert!(!ids(&pool).await.contains(&deleted) && !ids(&pool).await.contains(&gone));
             let events: Vec<i64> = sqlx::query_scalar("SELECT calendar_id FROM events ORDER BY calendar_id")
@@ -1229,6 +1346,241 @@ mod tests {
                     "{refused}"
                 );
             }
+        }
+
+        /// The collection URL `work` had before its account moved host, as
+        /// iCloud moves one between partitions: the same path, another
+        /// address of the same site. (Another port, since the mock server is
+        /// on an IP. The iCloud names themselves are in
+        /// [`a_listing_under_another_partition_host`].)
+        const OLD_WORK: &str = "http://127.0.0.1:1/cals/p/work/";
+
+        /// A row, with one event and one task, on [`OLD_WORK`].
+        async fn old_work_row(pool: &SqlitePool) -> i64 {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO calendars (account_id, google_id, summary, timezone, access_role,
+                                        selected, label_override)
+                 VALUES (1, ?1, 'Work', 'America/Chicago', 'owner', 0, 'My work') RETURNING id",
+            )
+            .bind(OLD_WORK)
+            .fetch_one(pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO events (calendar_id, google_id, start_utc, end_utc, start_tz, end_tz, updated_at,
+                                     caldav_href)
+                 VALUES (?1, 'ev', 0, 1, 'UTC', 'UTC', 0, ?2)",
+            )
+            .bind(id)
+            .bind(format!("{OLD_WORK}ev.ics"))
+            .execute(pool).await.unwrap();
+            sqlx::query("INSERT INTO tasks (calendar_id, uid, caldav_href, updated_at) VALUES (?1, 't', ?2, 0)")
+                .bind(id)
+                .bind(format!("{OLD_WORK}t.ics"))
+                .execute(pool).await.unwrap();
+            id
+        }
+
+        /// The account moved host (#260): the listing names `work` under the
+        /// new host only, and the old host would still answer for the old
+        /// URL. The row moves in place — same id, the user's choices, its
+        /// event and task, their hrefs on the new host — instead of a second
+        /// row joining it and every event showing twice.
+        #[tokio::test]
+        async fn a_collection_listed_under_another_host_moves_its_row() {
+            let server = server(ResponseTemplate::new(207).set_body_string(listing(&[
+                collection("work", "Work", "VEVENT"),
+            ])))
+            .await;
+            let pool = omacal_store::connect_memory().await.unwrap();
+            sqlx::query(
+                "INSERT INTO accounts (google_sub, email, created_at, provider)
+                 VALUES ('caldav:e@x', 'e@x', 0, 'caldav')",
+            )
+            .execute(&pool).await.unwrap();
+            let work = old_work_row(&pool).await;
+            let client = CalDavClient::new(&server.uri(), "e@x", "pw").unwrap();
+
+            let out = refresh_collections(&pool, 1, &client, "UTC").await.unwrap();
+            assert_eq!(out, CollectionsRefresh { added: 0, removed: 0, moved: 1 });
+            assert_eq!(ids(&pool).await, vec![work], "one row, the same one");
+
+            let new_work = format!("{}/cals/p/work/", server.uri());
+            type Row = (String, i64, Option<String>);
+            let row: Row = sqlx::query_as("SELECT google_id, selected, label_override FROM calendars WHERE id = ?1")
+                .bind(work)
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(row, (new_work.clone(), 0, Some("My work".into())), "new URL; still hidden, still renamed");
+            let event: String = sqlx::query_scalar("SELECT caldav_href FROM events WHERE calendar_id = ?1")
+                .bind(work)
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(event, format!("{new_work}ev.ics"));
+            let task: String = sqlx::query_scalar("SELECT caldav_href FROM tasks WHERE calendar_id = ?1")
+                .bind(work)
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(task, format!("{new_work}t.ics"));
+
+            let again = refresh_collections(&pool, 1, &client, "UTC").await.unwrap();
+            assert_eq!(again, CollectionsRefresh::default(), "a second refresh finds nothing to move");
+        }
+
+        /// An account already split by a host move before the rule above: the
+        /// original row, with everything the user set on it, and a second one
+        /// on the listed URL. They become the original row on the listed URL,
+        /// without a probe — the old host would answer it, which is how the
+        /// split survived — and each event is there once.
+        #[tokio::test]
+        async fn a_split_calendar_becomes_the_original_row_again() {
+            let server = server(ResponseTemplate::new(207).set_body_string(listing(&[
+                collection("work", "Work", "VEVENT"),
+            ])))
+            .await;
+            let pool = omacal_store::connect_memory().await.unwrap();
+            sqlx::query(
+                "INSERT INTO accounts (google_sub, email, created_at, provider)
+                 VALUES ('caldav:e@x', 'e@x', 0, 'caldav')",
+            )
+            .execute(&pool).await.unwrap();
+            let original = old_work_row(&pool).await;
+            let twin = add_row(&pool, &server, "work").await;
+            let client = CalDavClient::new(&server.uri(), "e@x", "pw").unwrap();
+
+            let out = refresh_collections(&pool, 1, &client, "UTC").await.unwrap();
+            assert_eq!(out, CollectionsRefresh { added: 0, removed: 1, moved: 1 });
+            assert_eq!(ids(&pool).await, vec![original], "not {twin}, which has none of the user's choices");
+
+            let work = format!("{}/cals/p/work/", server.uri());
+            let row: (String, Option<String>) =
+                sqlx::query_as("SELECT google_id, label_override FROM calendars").fetch_one(&pool).await.unwrap();
+            assert_eq!(row, (work.clone(), Some("My work".into())));
+            let events: Vec<(i64, String)> =
+                sqlx::query_as("SELECT calendar_id, caldav_href FROM events").fetch_all(&pool).await.unwrap();
+            assert_eq!(events, vec![(original, format!("{work}ev.ics"))], "the event once, on the new host");
+            let cancelled: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM event_changes").fetch_one(&pool).await.unwrap();
+            assert_eq!(cancelled, 0, "a folded row is not a cancelled meeting");
+
+            let again = refresh_collections(&pool, 1, &client, "UTC").await.unwrap();
+            assert_eq!(again, CollectionsRefresh::default(), "a second refresh finds nothing to fold");
+        }
+
+        /// iCloud's address for `work` on partition `p`.
+        fn icloud(p: u32) -> String {
+            format!("https://p{p}-caldav.icloud.com/17/calendars/work/")
+        }
+
+        fn discovered(url: &str) -> DiscoveredCalendar {
+            DiscoveredCalendar {
+                url: url.into(),
+                display_name: "Work".into(),
+                color: None,
+                ctag: None,
+                supports_events: true,
+                supports_tasks: false,
+                read_only: false,
+                timezone: None,
+            }
+        }
+
+        /// One account with a row on each of `urls`, `(selected,
+        /// sync_enabled)` as given, ids from 1 in that order, and the client
+        /// iCloud accounts get. [`record_collections`] asks the server
+        /// nothing, so neither do these tests.
+        async fn icloud_account(rows: &[(&str, i64, i64)]) -> (sqlx::SqlitePool, CalDavClient) {
+            let pool = omacal_store::connect_memory().await.unwrap();
+            sqlx::query(
+                "INSERT INTO accounts (google_sub, email, created_at, provider)
+                 VALUES ('caldav:e@x', 'e@x', 0, 'caldav')",
+            )
+            .execute(&pool).await.unwrap();
+            for (url, selected, synced) in rows {
+                sqlx::query(
+                    "INSERT INTO calendars (account_id, google_id, summary, timezone, access_role,
+                                            selected, sync_enabled)
+                     VALUES (1, ?1, 'Work', 'UTC', 'owner', ?2, ?3)",
+                )
+                .bind(url).bind(selected).bind(synced)
+                .execute(&pool).await.unwrap();
+            }
+            (pool, CalDavClient::new(omacal_caldav::ICLOUD_BASE, "e@x", "pw").unwrap())
+        }
+
+        /// `(id, url, selected, sync_enabled)` of every calendar.
+        async fn calendars(pool: &SqlitePool) -> Vec<(i64, String, i64, i64)> {
+            sqlx::query_as("SELECT id, google_id, selected, sync_enabled FROM calendars ORDER BY id")
+                .fetch_all(pool).await.unwrap()
+        }
+
+        /// Reconnecting records a listing without a refresh. When the account
+        /// has moved host it has to move the rows too: adding the new ones
+        /// first left the next refresh two rows to choose from, and it threw
+        /// out the one the user had hidden and named.
+        #[tokio::test]
+        async fn a_listing_under_another_partition_host() {
+            let (pool, client) = icloud_account(&[(&icloud(122), 0, 1)]).await;
+
+            let out = record_collections(&pool, 1, &client, &[discovered(&icloud(23))], "UTC").await.unwrap();
+
+            assert_eq!(out, CollectionsRefresh { added: 0, removed: 0, moved: 1 });
+            assert_eq!(calendars(&pool).await, vec![(1, icloud(23), 0, 1)], "the same row, still hidden");
+        }
+
+        /// Somebody who saw every event twice hid or removed one of the two,
+        /// and there is no telling which. Either way one calendar is left,
+        /// and it is shown and synced if either copy was.
+        #[tokio::test]
+        async fn a_split_calendar_is_shown_and_synced_if_either_copy_was() {
+            const SHOWN: (i64, i64) = (1, 1);
+            const HIDDEN: (i64, i64) = (0, 1);
+            const REMOVED: (i64, i64) = (1, 0);
+            for (original, twin, kept, left) in [
+                (SHOWN, SHOWN, 1, SHOWN),
+                (HIDDEN, SHOWN, 1, SHOWN),
+                (SHOWN, HIDDEN, 1, SHOWN),
+                (HIDDEN, HIDDEN, 1, HIDDEN),
+                (SHOWN, REMOVED, 1, SHOWN),
+                // The removed row has no events, so the synced one is kept.
+                (REMOVED, SHOWN, 2, SHOWN),
+                // A removed row's own `selected` is not a wish to see it.
+                (HIDDEN, REMOVED, 1, HIDDEN),
+                (REMOVED, HIDDEN, 2, HIDDEN),
+                (REMOVED, REMOVED, 1, REMOVED),
+            ] {
+                let (pool, client) =
+                    icloud_account(&[(&icloud(122), original.0, original.1), (&icloud(23), twin.0, twin.1)]).await;
+                record_collections(&pool, 1, &client, &[discovered(&icloud(23))], "UTC").await.unwrap();
+                assert_eq!(
+                    calendars(&pool).await,
+                    vec![(kept, icloud(23), left.0, left.1)],
+                    "original {original:?}, twin {twin:?}"
+                );
+            }
+        }
+
+        /// Moved twice, split the first time: neither row is on the listed
+        /// address, and one of them still goes there.
+        #[tokio::test]
+        async fn an_account_that_moved_twice_is_left_one_row() {
+            let (pool, client) = icloud_account(&[(&icloud(122), 1, 1), (&icloud(23), 1, 1)]).await;
+            let out = record_collections(&pool, 1, &client, &[discovered(&icloud(45))], "UTC").await.unwrap();
+            assert_eq!(out, CollectionsRefresh { added: 0, removed: 1, moved: 1 });
+            assert_eq!(calendars(&pool).await, vec![(1, icloud(45), 1, 1)]);
+        }
+
+        /// What only looks like the same collection is left alone: a row on
+        /// another site with the same path (the same email, connected to
+        /// another server before), and a path the server lists on two hosts.
+        #[tokio::test]
+        async fn the_same_path_elsewhere_is_another_collection() {
+            let other = "https://caldav.other.example/17/calendars/work/";
+            let (pool, client) = icloud_account(&[(other, 1, 1)]).await;
+            let out = record_collections(&pool, 1, &client, &[discovered(&icloud(23))], "UTC").await.unwrap();
+            assert_eq!(out, CollectionsRefresh { added: 1, removed: 0, moved: 0 });
+            assert_eq!(calendars(&pool).await, vec![(1, other.into(), 1, 1), (2, icloud(23), 1, 1)]);
+
+            let (pool, client) = icloud_account(&[(&icloud(122), 1, 1), (&icloud(23), 1, 1)]).await;
+            let both = [discovered(&icloud(122)), discovered(&icloud(23))];
+            let out = record_collections(&pool, 1, &client, &both, "UTC").await.unwrap();
+            assert_eq!(out, CollectionsRefresh::default());
+            assert_eq!(calendars(&pool).await.len(), 2);
         }
     }
 

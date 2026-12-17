@@ -38,7 +38,7 @@ pub const TASKS_WIDTH_MAX: i64 = 560;
 pub const HOUR_HEIGHT_MIN: i64 = 48;
 pub const HOUR_HEIGHT_MAX: i64 = 160;
 const FALLBACK_KEY: &str = "fallback_reminder_minutes";
-const DEFAULT_CALENDAR_KEY: &str = "default_calendar_id";
+const DEFAULT_CALENDAR_KEY: &str = omacal_store::DEFAULT_CALENDAR_KEY;
 const DEFAULT_EVENT_DURATION_KEY: &str = "default_event_duration_minutes";
 const INTERFACE_SCALE_KEY: &str = "interface_scale_percent";
 /// The interface scale's range, in percent. Below three quarters the grid's
@@ -141,7 +141,7 @@ pub(crate) const COMBINE_IDENTICAL_EVENTS_KEY: &str = "combine_identical_events"
 /// Whether meetings the user declined are drawn (struck through) or left out.
 const SHOW_DECLINED_EVENTS_KEY: &str = "show_declined_events";
 /// The saved calendar groups, one JSON array (see [`CalendarGroup`]).
-const CALENDAR_GROUPS_KEY: &str = "calendar_groups";
+const CALENDAR_GROUPS_KEY: &str = omacal_store::CALENDAR_GROUPS_KEY;
 pub(crate) use omacal_store::history::{
     HISTORY_SPAN_KEY, HISTORY_SPANS, DEFAULT_HISTORY_MONTHS,
 };
