@@ -257,7 +257,8 @@ pub(crate) async fn client_for_calendar(
 /// an `Unauthorized` anywhere marks the whole account dead (one password
 /// covers every collection). A collection that answers 403 is skipped, not
 /// failed: it is one refusal, not a dead password. So is one left from a
-/// server the account was on before, which nothing is asked of.
+/// server the account was on before: the refresh removes those, but only once
+/// the new server has answered it.
 ///
 /// The calendar list is refreshed first, so a collection made on another
 /// device is synced in the same pass that finds it — see
@@ -548,12 +549,12 @@ END:VCALENDAR&#13;
         assert_eq!(tasks, vec!["Water the plants".to_string()], "the open list still synced");
     }
 
-    /// An account reconnected to another server keeps the old server's
-    /// calendars, and they are no reason to fail: the new server's still
-    /// sync. The old one is not asked anything, and its calendar and events
-    /// stay until the user removes them.
+    /// An account reconnected to another server loses the old server's
+    /// calendars once the new one has listed its own, and not before: while
+    /// discovery fails, the old calendar stays, and it is no reason for the
+    /// new server's to stop syncing. The old server is never asked anything.
     #[tokio::test]
-    async fn calendars_left_from_another_server_are_skipped_not_failed() {
+    async fn calendars_left_from_another_server_go_once_the_new_one_answers() {
         use wiremock::matchers::{header, method, path, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -562,6 +563,8 @@ END:VCALENDAR&#13;
             r#"<?xml version="1.0"?><d:multistatus {ns}><d:response><d:href>{href}</d:href><d:propstat><d:prop>{prop}</d:prop>
             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#));
         let server = MockServer::start().await;
+        Mock::given(method("PROPFIND")).and(path("/")).respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1).with_priority(1).mount(&server).await;
         Mock::given(method("PROPFIND")).and(path("/"))
             .respond_with(answer("/", "<d:current-user-principal><d:href>/principals/p/</d:href></d:current-user-principal>"))
             .mount(&server).await;
@@ -593,10 +596,11 @@ END:VCALENDAR&#13;
         .execute(&pool).await.unwrap();
         let old = server.uri().replace("127.0.0.1", "localhost") + "/old/work/";
         sqlx::query(
-            "INSERT INTO calendars (id, account_id, google_id, summary, timezone, access_role)
-             VALUES (1, 1, ?1, 'Old', 'UTC', 'owner')",
+            "INSERT INTO calendars (id, account_id, google_id, summary, timezone, access_role, supports_tasks)
+             VALUES (1, 1, ?1, 'Old', 'UTC', 'owner', 0), (2, 1, ?2, 'New', 'UTC', 'owner', 1)",
         )
         .bind(&old)
+        .bind(format!("{}/cals/p/new/", server.uri()))
         .execute(&pool).await.unwrap();
         sqlx::query(
             "INSERT INTO events (calendar_id, google_id, start_utc, end_utc, start_tz, end_tz, updated_at)
@@ -606,16 +610,20 @@ END:VCALENDAR&#13;
         let client = CalDavClient::new(&server.uri(), "e@x", "pw").unwrap();
         assert!(!client.is_own_site(&old), "the fixture is another site");
 
-        let out = sync_account(&pool, 1, &client, 0, 1).await;
+        let rows = || async {
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT (SELECT count(*) FROM calendars WHERE id = 1), (SELECT count(*) FROM events),
+                        (SELECT count(*) FROM tasks)",
+            )
+            .fetch_one(&pool).await.unwrap()
+        };
 
+        let out = sync_account(&pool, 1, &client, 0, 1).await;
         assert!(out.is_ok(), "a leftover calendar is not the account's failure: {out:?}");
-        let tasks: Vec<String> = sqlx::query_scalar("SELECT summary FROM tasks").fetch_all(&pool).await.unwrap();
-        assert_eq!(tasks, vec!["Water the plants".to_string()], "the new server's list synced");
-        let left: (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM calendars WHERE id = 1), (SELECT count(*) FROM events WHERE calendar_id = 1)",
-        )
-        .fetch_one(&pool).await.unwrap();
-        assert_eq!(left, (1, 1), "nothing of the old calendar was deleted");
+        assert_eq!(rows().await, (1, 1, 1), "kept while the new server cannot say what it has; its list synced");
+
+        sync_account(&pool, 1, &client, 0, 1).await.unwrap();
+        assert_eq!(rows().await, (0, 0, 1), "gone with its event once the new server has answered");
     }
 
     #[test]

@@ -620,25 +620,31 @@ fn log_kind(e: &CalDavError) -> String {
 pub struct CollectionsRefresh {
     /// Collections the listing named that the account had no row for.
     pub added: usize,
-    /// Rows deleted because their collection is gone from the server, or
-    /// because they were a second row for a collection that has one.
+    /// Rows deleted because their collection is gone from the server, because
+    /// they were a second row for a collection that has one, or because the
+    /// account left the server they were on.
     pub removed: usize,
     /// Rows moved in place to the host the listing now names them under.
     pub moved: usize,
 }
 
-/// The scheme and path of a collection URL, which is what identifies the
-/// collection once the host can change under it. `None` for a URL that does
-/// not parse, which then matches nothing.
-fn collection_path(url: &str) -> Option<(String, String)> {
-    let u = url::Url::parse(url).ok()?;
-    Some((u.scheme().to_string(), u.path().to_string()))
+/// The path of a collection URL, which is what identifies the collection once
+/// the host can change under it — and the scheme, for a home server that got
+/// a name and https in one go. `None` for a URL that does not parse, which
+/// then matches nothing.
+fn collection_path(url: &str) -> Option<String> {
+    Some(url::Url::parse(url).ok()?.path().to_string())
 }
 
 /// Makes calendar `keep` the one row for the collection now listed at `new`:
 /// its `twins` fold into it, and it and the absolute resource hrefs of its
 /// events and tasks move from `old` to `new`. One commit, and the twins go
 /// first, since one of them may hold the address the row is moving to.
+///
+/// With `keep_contents` false the row moves alone, with what the user set on
+/// it. That is for an `old` on another site: likely the same server under a
+/// new name, but nothing says so, and another server's events, tasks and sync
+/// cursor are not this one's.
 ///
 /// Only the prefix that is the old collection URL is replaced: an href that
 /// somehow does not start with it is left for the next fetch to rewrite.
@@ -648,10 +654,14 @@ async fn rehome_collection(
     twins: &[i64],
     old: &str,
     new: &str,
+    keep_contents: bool,
 ) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     for twin in twins {
         omacal_store::fold_calendar(&mut tx, *twin, keep).await?;
+    }
+    if !keep_contents {
+        omacal_store::empty_calendar(&mut tx, keep).await?;
     }
     if old != new {
         sqlx::query("UPDATE calendars SET google_id = ?2 WHERE id = ?1")
@@ -694,9 +704,17 @@ async fn rehome_collection(
 /// one the user removed, whatever their age: whoever removed one of two
 /// copies wanted one copy, not none.
 ///
-/// A path listed on two hosts at once is two collections, and stays so. So is
-/// a row on another site: accounts are keyed by email, and the same email
-/// reconnected to another server may well find the same path there.
+/// A path listed on two hosts at once is two collections, and stays so.
+///
+/// **An account is on one server.** Accounts are keyed by email, so connecting
+/// the same email to another server replaces the first, and what is left on
+/// that one's addresses can never sync again ([`CalDavClient`] will not send
+/// it the password): an old copy that looks current. So after the listing is
+/// recorded those rows go. Only those on another *site*, which discovery never
+/// returns; an address that cannot be read is not evidence of one. A
+/// collection whose path the new server lists too is not left behind but
+/// moved, keeping what the user set on it and fetching the rest again. That is
+/// a home server that went from an IP address to a name.
 pub async fn record_collections(
     pool: &SqlitePool,
     account_id: i64,
@@ -719,7 +737,7 @@ pub async fn record_collections(
         }
         let same: Vec<(i64, String, bool)> = stored
             .iter()
-            .filter(|(_, url, _)| collection_path(url).as_ref() == Some(&path) && client.is_own_site(url))
+            .filter(|(_, url, _)| collection_path(url).as_ref() == Some(&path))
             .cloned()
             .collect();
         let Some((keep, old, _)) = same.iter().min_by_key(|(id, _, synced)| (!synced, *id)) else { continue };
@@ -728,7 +746,7 @@ pub async fn record_collections(
             continue;
         }
 
-        rehome_collection(pool, *keep, &twins, old, &cal.url).await?;
+        rehome_collection(pool, *keep, &twins, old, &cal.url, client.is_own_site(old)).await?;
         tracing::info!(calendar_id = *keep, folded = twins.len(), "collection listed under another host; one row kept");
         out.removed += twins.len();
         out.moved += (*old != cal.url) as usize;
@@ -740,6 +758,14 @@ pub async fn record_collections(
 
     out.added = listed.iter().filter(|c| !stored.iter().any(|(_, url, _)| *url == c.url)).count();
     upsert_collections(pool, account_id, listed, fallback_tz).await?;
+
+    for (calendar_id, url, _) in stored {
+        if collection_path(&url).is_some() && !client.is_own_site(&url) {
+            omacal_store::delete_calendar(pool, calendar_id).await?;
+            tracing::info!(calendar_id, "collection is on a server this account no longer uses; removed");
+            out.removed += 1;
+        }
+    }
     Ok(out)
 }
 
@@ -757,7 +783,8 @@ pub async fn record_collections(
 /// than a user who deleted everything. And a row the listing left out is
 /// deleted only once its own collection answers 404 or 410 — a listing cut
 /// short by a proxy, or a collection that still answers but no longer sits
-/// in the home set, keeps its row and its events.
+/// in the home set, keeps its row and its events. (A row on a server the
+/// account has left is another matter: see [`record_collections`].)
 ///
 /// Errors only with `Unauthorized`, so the caller can mark the account for
 /// reconnecting. Anything else is logged and the sync goes on with the rows
@@ -795,9 +822,7 @@ pub async fn refresh_collections(
             .await
             .map_err(anyhow::Error::from)?;
     for (calendar_id, url) in stored {
-        // Nor is a row from a server this account is no longer on: the client
-        // refuses to ask there, and no answer is not a 404.
-        if listed.iter().any(|c| c.url == url) || !client.is_own_site(&url) {
+        if listed.iter().any(|c| c.url == url) {
             continue;
         }
         match client.ctag(&url).await {
@@ -1567,22 +1592,106 @@ mod tests {
             assert_eq!(calendars(&pool).await, vec![(1, icloud(45), 1, 1)]);
         }
 
-        /// What only looks like the same collection is left alone: a row on
-        /// another site with the same path (the same email, connected to
-        /// another server before), and a path the server lists on two hosts.
+        /// A path the server lists on two hosts at once is two collections.
         #[tokio::test]
-        async fn the_same_path_elsewhere_is_another_collection() {
-            let other = "https://caldav.other.example/17/calendars/work/";
-            let (pool, client) = icloud_account(&[(other, 1, 1)]).await;
-            let out = record_collections(&pool, 1, &client, &[discovered(&icloud(23))], "UTC").await.unwrap();
-            assert_eq!(out, CollectionsRefresh { added: 1, removed: 0, moved: 0 });
-            assert_eq!(calendars(&pool).await, vec![(1, other.into(), 1, 1), (2, icloud(23), 1, 1)]);
-
+        async fn a_path_listed_on_two_hosts_is_two_collections() {
             let (pool, client) = icloud_account(&[(&icloud(122), 1, 1), (&icloud(23), 1, 1)]).await;
             let both = [discovered(&icloud(122)), discovered(&icloud(23))];
             let out = record_collections(&pool, 1, &client, &both, "UTC").await.unwrap();
             assert_eq!(out, CollectionsRefresh::default());
             assert_eq!(calendars(&pool).await.len(), 2);
+        }
+
+        /// What calendar 1 holds, in every table keyed to it.
+        async fn contents(pool: &SqlitePool) -> (i64, i64, i64, i64) {
+            sqlx::query_as(
+                "SELECT (SELECT count(*) FROM events WHERE calendar_id = 1),
+                        (SELECT count(*) FROM tasks WHERE calendar_id = 1),
+                        (SELECT count(*) FROM sync_state WHERE calendar_id = 1),
+                        (SELECT count(*) FROM event_changes)",
+            )
+            .fetch_one(pool).await.unwrap()
+        }
+
+        /// Gives calendar 1 an upcoming event, a task and a sync cursor.
+        async fn fill(pool: &SqlitePool) {
+            for sql in [
+                "INSERT INTO events (calendar_id, google_id, start_utc, end_utc, start_tz, end_tz, updated_at)
+                 VALUES (1, 'ev', 0, 1, 'UTC', 'UTC', 0)",
+                "INSERT INTO tasks (calendar_id, uid, updated_at) VALUES (1, 't', 0)",
+                "INSERT INTO sync_state (calendar_id, sync_token) VALUES (1, 'old-ctag')",
+            ] {
+                sqlx::query(sql).execute(pool).await.unwrap();
+            }
+        }
+
+        /// A home server that went from an IP address to a name and https.
+        /// Its calendars keep their rows, and so their names, whether they are
+        /// shown, and the settings that name them. What they hold is fetched
+        /// again: nothing proves it is the same server. Also when the account
+        /// was reconnected before this rule, and has a second row by now.
+        #[tokio::test]
+        async fn a_server_under_a_new_address_keeps_its_calendars() {
+            const OLD: &str = "http://192.168.1.10:5232/ana/work/";
+            const NEW: &str = "https://cal.home.example/ana/work/";
+            for (rows, shown, removed) in
+                [(vec![(OLD, 0, 1)], 0, 0), (vec![(OLD, 1, 1), (NEW, 1, 1)], 1, 1)]
+            {
+                let (pool, _) = icloud_account(&rows).await;
+                let client = CalDavClient::new("https://cal.home.example/", "ana", "pw").unwrap();
+                sqlx::query("UPDATE calendars SET label_override = 'Mine' WHERE id = 1").execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO settings (key, value) VALUES (?1, '1')")
+                    .bind(omacal_store::DEFAULT_CALENDAR_KEY)
+                    .execute(&pool).await.unwrap();
+                fill(&pool).await;
+
+                let out = record_collections(&pool, 1, &client, &[discovered(NEW)], "UTC").await.unwrap();
+
+                assert_eq!(out, CollectionsRefresh { added: 0, removed, moved: 1 });
+                assert_eq!(calendars(&pool).await, vec![(1, NEW.into(), shown, 1)]);
+                let label: String =
+                    sqlx::query_scalar("SELECT label_override FROM calendars").fetch_one(&pool).await.unwrap();
+                assert_eq!(label, "Mine");
+                let default: String = sqlx::query_scalar("SELECT value FROM settings").fetch_one(&pool).await.unwrap();
+                assert_eq!(default, "1");
+                assert_eq!(contents(&pool).await, (0, 0, 0, 0), "fetched again, and no meeting reads as cancelled");
+            }
+        }
+
+        /// The same host going from http to https is the same site and the
+        /// same calendar, contents and all.
+        #[tokio::test]
+        async fn https_on_the_same_host_is_the_same_calendar() {
+            let (pool, _) = icloud_account(&[("http://nas.lan/ana/work/", 1, 1)]).await;
+            let client = CalDavClient::new("https://nas.lan/", "ana", "pw").unwrap();
+            fill(&pool).await;
+            let out = record_collections(&pool, 1, &client, &[discovered("https://nas.lan/ana/work/")], "UTC")
+                .await.unwrap();
+            assert_eq!(out, CollectionsRefresh { added: 0, removed: 0, moved: 1 });
+            assert_eq!(calendars(&pool).await, vec![(1, "https://nas.lan/ana/work/".into(), 1, 1)]);
+            assert_eq!(contents(&pool).await, (1, 1, 1, 0));
+        }
+
+        /// The same email connected to another server: the first one's
+        /// calendars go, since nothing can sync them any more. An unlisted
+        /// calendar on the account's own site stays, and so does a row whose
+        /// address cannot be read, which says nothing about where it was.
+        #[tokio::test]
+        async fn calendars_of_a_server_the_account_left_are_removed() {
+            let own = icloud(23).replace("/work/", "/unlisted/");
+            let (pool, client) = icloud_account(&[
+                (&own, 1, 1),
+                ("not an address", 1, 1),
+                ("https://dav.old.example/ana/home/", 1, 1),
+                ("https://dav.old.example/ana/removed/", 1, 0),
+            ])
+            .await;
+
+            let out = record_collections(&pool, 1, &client, &[discovered(&icloud(23))], "UTC").await.unwrap();
+
+            assert_eq!(out, CollectionsRefresh { added: 1, removed: 2, moved: 0 });
+            let left: Vec<String> = calendars(&pool).await.into_iter().map(|(_, url, ..)| url).collect();
+            assert_eq!(left, [own, "not an address".into(), icloud(23)]);
         }
     }
 

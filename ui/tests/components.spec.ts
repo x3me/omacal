@@ -1294,6 +1294,54 @@ test.describe('Header', () => {
     await expect(page.getByRole('dialog').getByRole('button', { name: /^Reconnect/ })).toHaveCount(0);
   });
 
+  /** There is one CalDAV account per email, so connecting a known one to
+   *  another server takes the first server's calendars out of OmaCal. The
+   *  form says so, and names the server, while that can still be avoided. */
+  test('connecting a known email to another server says what it replaces', async ({ page }) => {
+    await page.goto(show('Header', 'caldavreauth'));
+    await page.getByTestId('caldav-reauth-banner').getByRole('button', { name: 'Reconnect' }).click();
+    const dialog = page.getByRole('dialog');
+    const form = page.getByRole('group', { name: 'Connect a CalDAV account' });
+    const replaces = page.getByTestId('caldav-replaces');
+    const server = form.getByRole('textbox', { name: 'Server address' });
+    const email = form.getByRole('textbox', { name: 'Email or account name' });
+    await expect(form.getByLabel('Password')).toBeVisible();
+    await expect(replaces).toHaveCount(0);
+
+    await form.getByRole('button', { name: 'Cancel' }).click();
+    await dialog.getByRole('button', { name: 'Add CalDAV account' }).click();
+    await email.fill('ana');
+    await expect(replaces).toHaveCount(0);
+    await server.fill('https://cloud.other.example/dav/');
+    await expect(replaces).toHaveText(
+      'ana is connected to dav.example.com now. This replaces it: calendars that are only there leave OmaCal. '
+      + 'Nothing is deleted on that server. To keep both, use another account name here.');
+
+    // Another name is another account; the same site is the same server.
+    await email.fill('ana-2');
+    await expect(replaces).toHaveCount(0);
+    await email.fill(' ana ');
+    await expect(replaces).toHaveCount(1);
+    await server.fill('https://calendar.example.com/');
+    await expect(replaces).toHaveCount(0);
+
+    // Reconnecting can change the server too. The name is fixed there, so the
+    // way to keep both is not offered.
+    await form.getByRole('button', { name: 'Cancel' }).click();
+    await dialog.getByRole('button', { name: 'Reconnect ana' }).click();
+    await expect(replaces).toHaveCount(0);
+    await server.fill('https://cloud.other.example/dav/');
+    await expect(replaces).toContainText('ana is connected to dav.example.com now.');
+    await expect(replaces).not.toContainText('To keep both');
+
+    // An Apple ID that is already the login of another server.
+    await form.getByRole('button', { name: 'Cancel' }).click();
+    await dialog.getByRole('button', { name: 'Add iCloud account' }).click();
+    await form.getByRole('textbox', { name: 'Apple ID' }).fill('ana');
+    await expect(replaces).toContainText('ana is connected to dav.example.com now.');
+    await expect(replaces).not.toContainText('To keep both');
+  });
+
   /** The update notice: present when status carries one, absent otherwise
    *  (the absence over `connected` is what pins the field as the gate), calm
    *  rather than alarming (not `.err` — teaching users to ignore red is the

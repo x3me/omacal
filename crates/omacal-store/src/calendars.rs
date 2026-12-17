@@ -1016,40 +1016,48 @@ pub async fn delete_calendar(pool: &SqlitePool, calendar_id: i64) -> anyhow::Res
 }
 
 /// [`delete_calendar`] inside a transaction the caller owns.
+///
+/// The settings forget the id as well. SQLite gives the highest id out again
+/// once its row is gone, so a default calendar or a group still naming it
+/// would come to name whichever calendar is added next.
 async fn delete_calendar_in(tx: &mut sqlx::SqliteConnection, calendar_id: i64) -> anyhow::Result<u64> {
-    // The ledgers with no foreign key, by hand and through the events before
-    // the cascade takes them — the same three sweeps as `delete_account`.
-    sqlx::query(
-        "DELETE FROM fired_reminders WHERE event_id IN (
-            SELECT id FROM events WHERE calendar_id = ?1)",
-    )
-    .bind(calendar_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "DELETE FROM invite_notices WHERE event_id IN (
-            SELECT id FROM events WHERE calendar_id = ?1)",
-    )
-    .bind(calendar_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM invite_scan WHERE calendar_id = ?1")
-        .bind(calendar_id)
-        .execute(&mut *tx)
-        .await?;
+    empty_calendar(tx, calendar_id).await?;
     let gone = sqlx::query("DELETE FROM calendars WHERE id = ?1")
         .bind(calendar_id)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    // After the cascade, in the same transaction: the 0011 delete trigger just
-    // recorded every one of its events as "cancelled", and a calendar deleted
-    // on the server is not a hundred cancelled meetings.
-    sqlx::query("DELETE FROM event_changes WHERE calendar_id = ?1")
-        .bind(calendar_id)
+    sqlx::query("DELETE FROM settings WHERE key = ?1 AND value = ?2")
+        .bind(DEFAULT_CALENDAR_KEY)
+        .bind(calendar_id.to_string())
         .execute(&mut *tx)
         .await?;
+    rewrite_groups(tx, calendar_id, None).await?;
     Ok(gone)
+}
+
+/// Drops everything one calendar holds and keeps the calendar, with what the
+/// user set on it: its next sync reads it as a new one's first. For a
+/// calendar now served by another server, whose events, tasks and sync cursor
+/// are the old one's, and part of [`delete_calendar`].
+pub async fn empty_calendar(tx: &mut sqlx::SqliteConnection, calendar_id: i64) -> anyhow::Result<()> {
+    for sql in [
+        // The ledgers with no foreign key, by hand and through the events
+        // before those go — the same three sweeps as `delete_account`.
+        "DELETE FROM fired_reminders WHERE event_id IN (SELECT id FROM events WHERE calendar_id = ?1)",
+        "DELETE FROM invite_notices WHERE event_id IN (SELECT id FROM events WHERE calendar_id = ?1)",
+        "DELETE FROM invite_scan WHERE calendar_id = ?1",
+        "DELETE FROM events WHERE calendar_id = ?1",
+        // After the events: the 0011 delete trigger just recorded every one
+        // of them as "cancelled", and a calendar that went is not a hundred
+        // cancelled meetings.
+        "DELETE FROM event_changes WHERE calendar_id = ?1",
+        "DELETE FROM tasks WHERE calendar_id = ?1",
+        "DELETE FROM sync_state WHERE calendar_id = ?1",
+    ] {
+        sqlx::query(sql).bind(calendar_id).execute(&mut *tx).await?;
+    }
+    Ok(())
 }
 
 /// The settings that name calendars by row id. Here and not beside the other
@@ -1098,6 +1106,15 @@ pub async fn fold_calendar(tx: &mut sqlx::SqliteConnection, from: i64, into: i64
         .execute(&mut *tx)
         .await?;
 
+    rewrite_groups(tx, from, Some(into)).await?;
+
+    delete_calendar_in(tx, from).await?;
+    Ok(())
+}
+
+/// Makes the saved groups name calendar `into` where they named `from`, or
+/// nothing there when `into` is `None`.
+async fn rewrite_groups(tx: &mut sqlx::SqliteConnection, from: i64, into: Option<i64>) -> anyhow::Result<()> {
     let groups: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
         .bind(CALENDAR_GROUPS_KEY)
         .fetch_optional(&mut *tx)
@@ -1109,15 +1126,14 @@ pub async fn fold_calendar(tx: &mut sqlx::SqliteConnection, from: i64, into: i64
             .execute(&mut *tx)
             .await?;
     }
-
-    delete_calendar_in(tx, from).await?;
     Ok(())
 }
 
-/// The saved groups with calendar `from` named as `into`, each id once and in
-/// order, as `settings.rs` stores them. `None` when no group names `from`, or
-/// the row is not what it would have written: then it is not ours to touch.
-fn groups_renaming(stored: &str, from: i64, into: i64) -> Option<String> {
+/// The saved groups with calendar `from` named as `into` (or left out), each
+/// id once and in order, as `settings.rs` stores them. `None` when no group
+/// names `from`, or the row is not what it would have written: then it is not
+/// ours to touch.
+fn groups_renaming(stored: &str, from: i64, into: Option<i64>) -> Option<String> {
     let mut groups: Vec<serde_json::Value> = serde_json::from_str(stored).ok()?;
     let mut renamed = false;
     for group in &mut groups {
@@ -1126,7 +1142,8 @@ fn groups_renaming(stored: &str, from: i64, into: i64) -> Option<String> {
         if !now.contains(&from) {
             continue;
         }
-        now.iter_mut().filter(|id| **id == from).for_each(|id| *id = into);
+        now.retain(|id| *id != from);
+        now.extend(into);
         now.sort_unstable();
         now.dedup();
         *ids = now.into();
@@ -1204,13 +1221,55 @@ mod cascade_tests {
         assert_eq!(declines, ["both", "twin"]);
     }
 
+    /// SQLite hands a deleted calendar's id to the next one added, when it
+    /// was the highest. The default calendar and the groups forget it first,
+    /// or they would name a calendar nobody chose.
+    #[tokio::test]
+    async fn a_deleted_calendars_id_means_nothing_to_the_settings_afterwards() {
+        let pool = crate::connect_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts (google_sub, email, created_at, provider)
+             VALUES ('caldav:x', 'x@x', 0, 'caldav')",
+        )
+        .execute(&pool).await.unwrap();
+        let add = |url: &'static str| {
+            let pool = &pool;
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO calendars (account_id, google_id, summary, timezone, access_role)
+                     VALUES (1, ?1, 'Cal', 'UTC', 'owner') RETURNING id",
+                )
+                .bind(url).fetch_one(pool).await.unwrap()
+            }
+        };
+        let kept = add("kept").await;
+        let gone = add("gone").await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2), (?3, ?4), ('week_view_days', ?2)")
+            .bind(DEFAULT_CALENDAR_KEY).bind(gone.to_string())
+            .bind(CALENDAR_GROUPS_KEY).bind(format!(r#"[{{"name":"Both","calendarIds":[{kept},{gone}]}}]"#))
+            .execute(&pool).await.unwrap();
+
+        // Deleting the other one leaves both settings as they are.
+        let third = add("third").await;
+        delete_calendar(&pool, third).await.unwrap();
+        delete_calendar(&pool, gone).await.unwrap();
+
+        assert_eq!(add("new").await, gone, "the id is given out again, which is the hazard");
+        let settings: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM settings ORDER BY key").fetch_all(&pool).await.unwrap();
+        assert_eq!(settings, [
+            (CALENDAR_GROUPS_KEY.to_string(), format!(r#"[{{"calendarIds":[{kept}],"name":"Both"}}]"#)),
+            ("week_view_days".to_string(), gone.to_string()),
+        ]);
+    }
+
     /// Groups this did not write are not ours to rewrite: no group naming the
     /// calendar, and a row that is not the stored shape, are both left as is.
     #[test]
     fn groups_that_do_not_name_the_calendar_are_left_alone() {
-        assert_eq!(groups_renaming(r#"[{"name":"A","calendarIds":[3]}]"#, 2, 1), None);
-        assert_eq!(groups_renaming("not json", 2, 1), None);
-        assert_eq!(groups_renaming(r#"[{"name":"A"}]"#, 2, 1), None);
+        assert_eq!(groups_renaming(r#"[{"name":"A","calendarIds":[3]}]"#, 2, Some(1)), None);
+        assert_eq!(groups_renaming("not json", 2, Some(1)), None);
+        assert_eq!(groups_renaming(r#"[{"name":"A"}]"#, 2, Some(1)), None);
     }
 
     /// `delete_calendar` takes one calendar and all it owned, ledgers
