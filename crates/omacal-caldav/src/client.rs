@@ -110,6 +110,11 @@ pub struct CalDavClient {
 pub const NOT_PRIVATE_HTTP: &str = "The address needs to start with https:// — plain http:// is \
      accepted only for a server on this machine or your own network";
 
+/// A request for an address on another site than the account's, refused
+/// before it is sent. Fixed literal, and without the address: it is shown to
+/// the user (`errors::user_facing`) and kept in the log.
+pub const OTHER_SITE: &str = "this calendar is on a server its account no longer uses";
+
 /// Whether an address can only be reached across a wire the user owns.
 ///
 /// Basic auth rides on every request, so cleartext http is a real exposure —
@@ -377,6 +382,15 @@ impl CalDavClient {
         body: &str,
         extra: &[(&str, &str)],
     ) -> Result<reqwest::Response, CalDavError> {
+        // The one place the password is sent from, so the one place that asks
+        // whose server this is. An address the server just gave was checked
+        // when it was resolved; a stored one was not. Accounts are keyed by
+        // email, so the same email reconnected to another server left the old
+        // server's calendars on the account, and the old server was sent the
+        // new password on every sync.
+        if !same_site(&self.base, url) {
+            return Err(anyhow::anyhow!(OTHER_SITE).into());
+        }
         // The request target a Digest signature covers: path and query, as sent.
         let uri = &url[url::Position::BeforePath..url::Position::AfterQuery];
         let build = |authorization: Option<String>| {
@@ -1026,6 +1040,46 @@ mod tests {
         let bad = Url::parse("https://caldav.evil.com/").unwrap();
         assert!(same_site(&base, &ok));
         assert!(!same_site(&base, &bad));
+    }
+
+    /// The same email connected to another server: the old server's addresses
+    /// are still stored, and none of the requests made from a stored address
+    /// may reach it. `localhost` and `127.0.0.1` are two sites by the rule and
+    /// one machine in fact, so a request let through would arrive and be seen.
+    #[tokio::test]
+    async fn a_stored_address_on_another_site_is_not_sent_the_password() {
+        use wiremock::matchers::any;
+        let old = MockServer::start().await;
+        Mock::given(any()).respond_with(ResponseTemplate::new(207)).mount(&old).await;
+        let client = CalDavClient::new("http://localhost:1/", "u", "new-password").unwrap();
+        let cal = format!("{}/cal/", old.uri());
+        let item = format!("{cal}a.ics");
+
+        let refused = |what: &str, r: Result<(), CalDavError>| match r {
+            Err(CalDavError::Other(e)) => assert_eq!(e.to_string(), OTHER_SITE, "{what}"),
+            other => panic!("{what}: {other:?}"),
+        };
+        refused("ctag", client.ctag(&cal).await.map(drop));
+        refused("events", client.events_in_window(&cal, 0, 1).await.map(drop));
+        refused("todos", client.todos(&cal).await.map(drop));
+        refused("cards", client.cards(&cal).await.map(drop));
+        refused("etag", client.etag_of(&item).await.map(drop));
+        refused("create", client.put(&item, "x", None).await.map(drop));
+        refused("update", client.put(&item, "x", Some("e")).await.map(drop));
+        refused("unguarded", client.put_unguarded(&item, "x").await.map(drop));
+        refused("delete", client.delete(&item, None).await);
+
+        assert_eq!(old.received_requests().await.unwrap().len(), 0, "nothing reached the old server");
+    }
+
+    /// The other half: iCloud serves an account's calendars from a partition
+    /// host, not the address it was connected at, and those are its own.
+    #[test]
+    fn an_accounts_partition_host_is_its_own_site() {
+        let client = CalDavClient::new(crate::ICLOUD_BASE, "u", "p").unwrap();
+        assert!(client.is_own_site("https://p118-caldav.icloud.com/17/calendars/work/"));
+        assert!(!client.is_own_site("https://caldav.old.example/17/calendars/work/"));
+        assert!(!client.is_own_site("not an address"));
     }
 
     #[test]

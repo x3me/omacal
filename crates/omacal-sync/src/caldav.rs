@@ -795,7 +795,9 @@ pub async fn refresh_collections(
             .await
             .map_err(anyhow::Error::from)?;
     for (calendar_id, url) in stored {
-        if listed.iter().any(|c| c.url == url) {
+        // Nor is a row from a server this account is no longer on: the client
+        // refuses to ask there, and no answer is not a 404.
+        if listed.iter().any(|c| c.url == url) || !client.is_own_site(&url) {
             continue;
         }
         match client.ctag(&url).await {
