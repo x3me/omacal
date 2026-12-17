@@ -20,7 +20,7 @@ pub mod vcard;
 
 pub use client::{
     CalDavClient, CalDavError, DiscoveredAddressBook, DiscoveredCalendar, RedirectRefused, Resource,
-    NOT_PRIVATE_HTTP, anonymous_feed_client, https_or_private, is_private_host,
+    NOT_PRIVATE_HTTP, OTHER_SITE, anonymous_feed_client, https_or_private, is_private_host,
 };
 pub use vcard::{parse_cards, Contact};
 pub use ics::{

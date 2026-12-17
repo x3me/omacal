@@ -249,13 +249,15 @@ pub(crate) async fn client_for_calendar(
         anyhow::bail!(CALENDAR_IS_READ_ONLY);
     }
     let client = client_for(&email, server_url.as_deref(), username.as_deref())?;
+    anyhow::ensure!(client.is_own_site(&collection_url), omacal_caldav::OTHER_SITE);
     Ok((client, collection_url))
 }
 
 /// Syncs every enabled calendar of one CalDAV account. Returns rows written;
 /// an `Unauthorized` anywhere marks the whole account dead (one password
 /// covers every collection). A collection that answers 403 is skipped, not
-/// failed: it is one refusal, not a dead password.
+/// failed: it is one refusal, not a dead password. So is one left from a
+/// server the account was on before, which nothing is asked of.
 ///
 /// The calendar list is refreshed first, so a collection made on another
 /// device is synced in the same pass that finds it — see
@@ -283,6 +285,10 @@ pub(crate) async fn sync_account(
 
     let mut total = 0u64;
     for (cal_id, url, ev, tasks) in cals {
+        if !client.is_own_site(&url) {
+            tracing::debug!(calendar_id = cal_id, "collection is on a server this account no longer uses; skipped");
+            continue;
+        }
         let outcome = match omacal_sync::caldav::sync_caldav_calendar(
             pool,
             client,
@@ -540,6 +546,76 @@ END:VCALENDAR&#13;
         let tasks: Vec<String> = sqlx::query_scalar("SELECT summary FROM tasks")
             .fetch_all(&pool).await.unwrap();
         assert_eq!(tasks, vec!["Water the plants".to_string()], "the open list still synced");
+    }
+
+    /// An account reconnected to another server keeps the old server's
+    /// calendars, and they are no reason to fail: the new server's still
+    /// sync. The old one is not asked anything, and its calendar and events
+    /// stay until the user removes them.
+    #[tokio::test]
+    async fn calendars_left_from_another_server_are_skipped_not_failed() {
+        use wiremock::matchers::{header, method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ns = r#"xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/""#;
+        let answer = |href: &str, prop: &str| ResponseTemplate::new(207).set_body_string(format!(
+            r#"<?xml version="1.0"?><d:multistatus {ns}><d:response><d:href>{href}</d:href><d:propstat><d:prop>{prop}</d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#));
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND")).and(path("/"))
+            .respond_with(answer("/", "<d:current-user-principal><d:href>/principals/p/</d:href></d:current-user-principal>"))
+            .mount(&server).await;
+        Mock::given(method("PROPFIND")).and(path("/principals/p/"))
+            .respond_with(answer("/principals/p/", "<c:calendar-home-set><d:href>/cals/p/</d:href></c:calendar-home-set>"))
+            .mount(&server).await;
+        Mock::given(method("PROPFIND")).and(path("/cals/p/")).and(header("Depth", "1"))
+            .respond_with(answer("/cals/p/new/",
+                r#"<d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>New</d:displayname>
+                <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>"#))
+            .mount(&server).await;
+        Mock::given(method("PROPFIND")).and(path("/cals/p/new/")).and(header("Depth", "0"))
+            .respond_with(answer("/cals/p/new/", "<cs:getctag>c1</cs:getctag>"))
+            .mount(&server).await;
+        Mock::given(method("REPORT")).and(path("/cals/p/new/"))
+            .respond_with(answer("/cals/p/new/t.ics",
+                "<d:getetag>\"1\"</d:getetag><c:calendar-data>BEGIN:VCALENDAR&#13;\nBEGIN:VTODO&#13;\nUID:t-1&#13;\n\
+                 SUMMARY:Water the plants&#13;\nEND:VTODO&#13;\nEND:VCALENDAR&#13;\n</c:calendar-data>"))
+            .mount(&server).await;
+        // The old server, under a name that is another site and reaches this
+        // same mock, so a request sent there would be counted.
+        Mock::given(path_regex("^/old/")).respond_with(ResponseTemplate::new(401)).expect(0).mount(&server).await;
+
+        let pool = omacal_store::connect_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts (google_sub, email, created_at, provider)
+             VALUES ('caldav:e@x', 'e@x', 0, 'caldav')",
+        )
+        .execute(&pool).await.unwrap();
+        let old = server.uri().replace("127.0.0.1", "localhost") + "/old/work/";
+        sqlx::query(
+            "INSERT INTO calendars (id, account_id, google_id, summary, timezone, access_role)
+             VALUES (1, 1, ?1, 'Old', 'UTC', 'owner')",
+        )
+        .bind(&old)
+        .execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO events (calendar_id, google_id, start_utc, end_utc, start_tz, end_tz, updated_at)
+             VALUES (1, 'ev', 0, 1, 'UTC', 'UTC', 0)",
+        )
+        .execute(&pool).await.unwrap();
+        let client = CalDavClient::new(&server.uri(), "e@x", "pw").unwrap();
+        assert!(!client.is_own_site(&old), "the fixture is another site");
+
+        let out = sync_account(&pool, 1, &client, 0, 1).await;
+
+        assert!(out.is_ok(), "a leftover calendar is not the account's failure: {out:?}");
+        let tasks: Vec<String> = sqlx::query_scalar("SELECT summary FROM tasks").fetch_all(&pool).await.unwrap();
+        assert_eq!(tasks, vec!["Water the plants".to_string()], "the new server's list synced");
+        let left: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM calendars WHERE id = 1), (SELECT count(*) FROM events WHERE calendar_id = 1)",
+        )
+        .fetch_one(&pool).await.unwrap();
+        assert_eq!(left, (1, 1), "nothing of the old calendar was deleted");
     }
 
     #[test]

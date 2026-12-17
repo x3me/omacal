@@ -327,6 +327,11 @@ const SAFE_EXACT: &[&str] = &[
     crate::caldav_write::EVENT_CHANGED_ON_SERVER,
     crate::caldav_write::EVENT_NOT_SYNCED_YET,
     crate::caldav_account::CALENDAR_IS_READ_ONLY,
+    // crates/omacal-caldav/src/client.rs — a stored address on another site
+    // than the account's, refused before anything is sent (and by
+    // `client_for_calendar` before that). Fixed literal, and the address it
+    // refused is not in it.
+    omacal_caldav::OTHER_SITE,
     // src-tauri/src/write.rs — `validate_reminders`, raised by `create_impl`
     // and `update_impl` before any write through `map_err(anyhow!)` with no
     // context added: a reminder the event cannot carry is the user's to fix.
@@ -695,6 +700,9 @@ mod tests {
             crate::caldav_write::EVENT_CHANGED_ON_SERVER,
             crate::caldav_write::EVENT_NOT_SYNCED_YET,
             crate::caldav_account::CALENDAR_IS_READ_ONLY,
+            // Checked against the rule: a fixed literal raised before the
+            // request, with the address left out (2026-12-17).
+            omacal_caldav::OTHER_SITE,
             // Checked against the rule: fixed literals raised before any
             // write, no interpolation, no added context (2026-11-19).
             crate::write::TOO_MANY_REMINDERS,
