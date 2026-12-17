@@ -7382,3 +7382,111 @@ test.describe('the ICS import panel', () => {
     await expect(p.getByRole('button', { name: 'Done' })).toBeVisible();
   });
 });
+
+test.describe('Header invitation tray: a row jumps to its date', () => {
+  const jumps = (page: Page) => page.evaluate(() => (window as any).__inviteJumps);
+  const tray = (page: Page) => page.getByRole('group', { name: 'Pending invitations' });
+  const H = 3_600_000;
+
+  test('an invitation hands App its event and start, closes the tray, and answers nothing', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show NVP sync meeting on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 901, startMs: MON + 34 * H, endMs: MON + 35 * H, allDayDate: null },
+    ]);
+    await expect(tray(page)).toHaveCount(0);
+    // Looking is not dealing with it: no RSVP, no dismissal, and the badge
+    // still counts both.
+    const cmds = await page.evaluate(() => window.__harness.calls.map(c => c.cmd));
+    expect(cmds).not.toContain('respond_to_event');
+    expect(cmds).not.toContain('dismiss_invite');
+    await expect(page.getByRole('button', { name: '2 pending invitations' })).toBeVisible();
+  });
+
+  test('an all-day invitation lands on its calendar-zone day, not its instant', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show Team offsite on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 902, startMs: MON + 24 * H, endMs: MON + 96 * H, allDayDate: '2024-01-30' },
+    ]);
+  });
+
+  test('a repeating invitation hands up its next occurrence, not the series\' first', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show Weekly sync on the calendar' }).click();
+    // 950, not 911: that occurrence was moved, so it is its own row.
+    expect(await jumps(page)).toEqual([
+      { eventId: 950, startMs: MON + 36 * H, endMs: MON + 37 * H, allDayDate: null },
+    ]);
+  });
+
+  test('a series with no known next occurrence lands on its row\'s date and names no event', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByRole('button', { name: 'Show Odd series on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: null, startMs: MON - 30 * 24 * H, endMs: MON - 30 * 24 * H + H, allDayDate: null },
+    ]);
+  });
+
+  test('Yes and × answer or dismiss without jumping', async ({ page }) => {
+    await page.goto(show('Header', 'with-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    await page.getByTestId('invite-row').nth(0).getByRole('button', { name: 'Yes', exact: true }).click();
+    await page.getByRole('button', { name: 'Dismiss invitation to Team offsite' }).click();
+    expect(await jumps(page)).toEqual([]);
+  });
+
+  test('a decline lands on the meeting\'s day with no event to open', async ({ page }) => {
+    await page.goto(show('Header', 'with-declines'));
+    await page.getByRole('button', { name: '1 pending invitation, 2 declines' }).click();
+    await page.getByRole('button', { name: 'Show Weekly ops on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: null, startMs: MON + 58 * H, endMs: MON + 59 * H, allDayDate: null },
+    ]);
+  });
+
+  test('a reschedule lands on its new slot, the one being asked about', async ({ page }) => {
+    await page.goto(show('Header', 'with-changes'));
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show NVP sync on the calendar' }).click();
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show Offsite on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 71, startMs: MON + 58 * H, endMs: MON + 59 * H, allDayDate: null },
+      { eventId: 72, startMs: MON + 96 * H, endMs: MON + 120 * H, allDayDate: '2024-02-02' },
+    ]);
+  });
+
+  test('a rescheduled series lands on its next occurrence, not the master\'s first', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-change'));
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show Weekly sync on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: 81, startMs: MON + 35 * H, endMs: MON + 36 * H, allDayDate: null },
+    ]);
+  });
+
+  test('a repeating invitation\'s date line names its next occurrence', async ({ page }) => {
+    await page.goto(show('Header', 'with-series-invites'));
+    await page.getByRole('button', { name: '2 pending invitations' }).click();
+    const row = (title: string) => page.getByTestId('invite-row').filter({ hasText: title });
+    // MON + 36 h is Tuesday 2 January, 12:00; the series' first is a year
+    // back, and the row must not read as that.
+    await expect(row('Weekly sync')).toContainText('Tue, Jan 2 · 12:00 – 13:00');
+    // With no next occurrence known, the row keeps its own date.
+    await expect(row('Odd series')).toContainText('Sat, Dec 2');
+  });
+
+  test('a cancellation lands on the slot it vacated, with nothing to open', async ({ page }) => {
+    await page.goto(show('Header', 'with-changes'));
+    await page.getByRole('button', { name: /rescheduled/ }).click();
+    await page.getByRole('button', { name: 'Show Retro on the calendar' }).click();
+    expect(await jumps(page)).toEqual([
+      { eventId: null, startMs: MON + 80 * H, endMs: MON + 81 * H, allDayDate: null },
+    ]);
+  });
+});

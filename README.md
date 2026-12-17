@@ -43,7 +43,8 @@ meetings, due tasks.
 A new invitation notifies you and **stays on screen until you deal with
 it**; one click accepts. The header tray keeps Yes / Maybe / No for anything
 unanswered, plus who declined your meetings and what was rescheduled or
-cancelled. Only the invitation itself notifies. Answering **updates the
+cancelled; click a row to see its day on the calendar before you answer.
+Only the invitation itself notifies. Answering **updates the
 calendar at once** while the reply saves behind it, so a morning's worth of
 invitations takes a morning's worth of clicks and no waiting; one that fails
 comes back to you on the invitation it belongs to.

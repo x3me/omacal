@@ -37,44 +37,101 @@ pub struct InviteCandidate {
     /// the same `COALESCE` the event queries use.
     pub color_hex: Option<String>,
     pub end_utc: i64,
+    /// The occurrence the invitation is next about — what the tray jumps to
+    /// (#247). For a one-off, the event itself. For a series, the first
+    /// occurrence ending after `now`, from its rule or a moved exception,
+    /// **not** the master's own start, which for a weekly meeting created in
+    /// 2023 is in 2023 and whose popover's "This event" would answer for it.
+    /// `None` only when the rule cannot be read (the row stays listed; see
+    /// [`series_next_occurrence`]).
+    pub next: Option<NextOccurrence>,
+}
+
+/// One occurrence of an invitation: which row it is and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NextOccurrence {
+    /// The master's own id for a slot its rule generates; an exception's id
+    /// for a slot that was moved — the row the grid draws, and the one whose
+    /// popover answers for that occurrence.
+    pub event_id: i64,
+    pub start_utc: i64,
+    pub end_utc: i64,
+}
+
+/// What [`series_next_occurrence`] found ahead of `now`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ahead {
+    /// Nothing left: the series is over and leaves the lists (#238).
+    Gone,
+    At(NextOccurrence),
+    /// Something may be left, but OmaCal cannot say when: an unreadable rule,
+    /// or more overridden slots than the expansion's cap. Listed (#238
+    /// review), with no occurrence to jump to.
+    Unknown,
+}
+
+/// A recurring master row, as [`series_next_occurrence`] reads it: the
+/// invitation readers and the change ledger (`changes.rs`) select it under
+/// different column names, so each hands over its own.
+pub(crate) struct SeriesMaster<'a> {
+    pub id: i64,
+    pub calendar_id: i64,
+    pub gid: &'a str,
+    pub start_utc: i64,
+    pub end_utc: i64,
+    pub start_tz: &'a str,
+    pub calendar_tz: &'a str,
+    pub is_all_day: bool,
+    pub rule: &'a str,
 }
 
 /// How far ahead a recurring master is checked for a remaining occurrence
 /// (#238): ten calendar years (leap days included).
 const SERIES_HORIZON_MS: i64 = 10 * 366 * 24 * 3_600_000;
 
-/// Whether a recurring master still has at least one occurrence ending after
-/// `now_ms`, either from its own rule (excluding slots replaced by a cancelled
-/// or already-past exception) or from a non-cancelled exception row (#238).
-async fn series_has_future_occurrence(
+/// The first occurrence of a recurring master ending after `now_ms`, either
+/// from its own rule (skipping slots replaced by a cancelled or moved
+/// exception) or a non-cancelled exception row, whichever starts first.
+/// [`Ahead::Gone`] is what takes an ended series off both lists (#238).
+pub(crate) async fn series_next_occurrence(
     pool: &SqlitePool,
-    row: &sqlx::sqlite::SqliteRow,
-    rule: &str,
+    master: &SeriesMaster<'_>,
     now_ms: i64,
-) -> anyhow::Result<bool> {
-    let calendar_id: i64 = row.get("calendar_id");
-    let master_gid: String = row.get("google_id");
-    let start_utc: i64 = row.get("start_utc");
-    let end_utc: i64 = row.get("end_utc");
-    let start_tz: String = row.get("start_tz");
-    let calendar_tz: String = row.get("timezone");
-    let is_all_day = row.get::<i64, _>("is_all_day") != 0;
+) -> anyhow::Result<Ahead> {
+    let &SeriesMaster {
+        id: master_id,
+        calendar_id,
+        gid: master_gid,
+        start_utc,
+        end_utc,
+        start_tz,
+        calendar_tz,
+        is_all_day,
+        rule,
+    } = master;
 
-    let exceptions: Vec<(String, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT status, end_utc, original_start_utc FROM events
+    let exceptions: Vec<(i64, String, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, status, start_utc, end_utc, original_start_utc FROM events
           WHERE calendar_id = ?1 AND recurring_event_id = ?2",
     )
     .bind(calendar_id)
-    .bind(&master_gid)
+    .bind(master_gid)
     .fetch_all(pool)
     .await?;
 
-    if exceptions
+    // A moved occurrence still ahead is a real one, wherever it was moved to.
+    let next_exception = exceptions
         .iter()
-        .any(|(status, exc_end, _)| status != "cancelled" && *exc_end > now_ms)
-    {
-        return Ok(true);
-    }
+        .filter(|(_, status, _, exc_end, _)| status != "cancelled" && *exc_end > now_ms)
+        .map(|&(id, _, s, e, _)| NextOccurrence { event_id: id, start_utc: s, end_utc: e })
+        .min_by_key(|n| n.start_utc);
+    // The earlier of the rule's next slot and the next moved occurrence.
+    let earliest = |from_rule: Option<NextOccurrence>| -> Option<NextOccurrence> {
+        match (from_rule, next_exception) {
+            (Some(a), Some(b)) => Some(if b.start_utc < a.start_utc { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    };
 
     let lines: Vec<String> = rule
         .lines()
@@ -83,27 +140,30 @@ async fn series_has_future_occurrence(
         .map(str::to_string)
         .collect();
     if lines.is_empty() {
-        return Ok(end_utc > now_ms);
+        let own = (end_utc > now_ms)
+            .then_some(NextOccurrence { event_id: master_id, start_utc, end_utc });
+        return Ok(earliest(own).map_or(Ahead::Gone, Ahead::At));
     }
 
-    // Every remaining exception either cancelled its slot or moved it to an
-    // instant `<= now_ms` (future non-cancelled ones already returned above),
-    // so none of their `original_start_utc` slots still happen after `now_ms`.
+    // Every exception's original slot is the exception's to answer for:
+    // cancelled, it is gone; moved, it happens where `next_exception` saw it.
     let overridden: std::collections::HashSet<i64> = exceptions
         .iter()
-        .filter_map(|(_, _, orig)| *orig)
+        .filter_map(|(_, _, _, _, orig)| *orig)
         .collect();
 
     // `+ 2` rather than `1`: `rrule`'s `after(now - duration)` inside `expand`
     // is inclusive, so at the exact end of an occurrence (or in the first hour
     // after midnight when an all-day master fell on a 25-hour fall-back day)
     // the first generated date is the occurrence that just ended, which
-    // `expand`'s `end_ms > now_ms` filter then drops.
+    // `expand`'s `end_ms > now_ms` filter then drops. With that many slots at
+    // most `overridden.len()` can be overridden, so one is always left to
+    // name unless the cap below cuts in.
     let limit = overridden.len().saturating_add(2).min(256) as u16;
     let to_ms = now_ms.saturating_add(SERIES_HORIZON_MS);
     let duration_ms = (end_utc - start_utc).max(0);
 
-    for tz in [start_tz.as_str(), calendar_tz.as_str(), "UTC"] {
+    for tz in [start_tz, calendar_tz, "UTC"] {
         let series = omacal_core::recur::Series {
             dtstart_ms: start_utc,
             dtstart_tz: tz,
@@ -113,19 +173,29 @@ async fn series_has_future_occurrence(
         };
         match omacal_core::recur::expand(&series, now_ms, to_ms, limit) {
             Ok(expanded) => {
-                return Ok(expanded.truncated
-                    || expanded
-                        .intervals
-                        .iter()
-                        .any(|iv| !overridden.contains(&iv.start_ms)));
+                let from_rule = expanded
+                    .intervals
+                    .iter()
+                    .filter(|iv| !overridden.contains(&iv.start_ms))
+                    .min_by_key(|iv| iv.start_ms)
+                    .map(|iv| NextOccurrence {
+                        event_id: master_id,
+                        start_utc: iv.start_ms,
+                        end_utc: iv.end_ms,
+                    });
+                return Ok(match earliest(from_rule) {
+                    Some(next) => Ahead::At(next),
+                    None if expanded.truncated => Ahead::Unknown,
+                    None => Ahead::Gone,
+                });
             }
             Err(omacal_core::recur::RecurError::UnknownTimeZone(_)) => continue,
             // A rule OmaCal cannot read keeps the invitation: hiding a request
             // is worse than one row too many, and the row's x can hide it.
-            Err(_) => return Ok(true),
+            Err(_) => return Ok(Ahead::Unknown),
         }
     }
-    Ok(false)
+    Ok(earliest(None).map_or(Ahead::Gone, Ahead::At))
 }
 
 /// The query both readers below share; `extra_clause` is the one line they
@@ -183,11 +253,31 @@ async fn invites_from_rows(
 ) -> anyhow::Result<Vec<InviteCandidate>> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        if let Some(rule) = row.get::<Option<String>, _>("recurrence") {
-            if !series_has_future_occurrence(pool, row, &rule, now_ms).await? {
-                continue;
+        let next = match row.get::<Option<String>, _>("recurrence") {
+            Some(rule) => {
+                let master = SeriesMaster {
+                    id: row.get("id"),
+                    calendar_id: row.get("calendar_id"),
+                    gid: row.get("google_id"),
+                    start_utc: row.get("start_utc"),
+                    end_utc: row.get("end_utc"),
+                    start_tz: row.get("start_tz"),
+                    calendar_tz: row.get("timezone"),
+                    is_all_day: row.get::<i64, _>("is_all_day") != 0,
+                    rule: &rule,
+                };
+                match series_next_occurrence(pool, &master, now_ms).await? {
+                    Ahead::Gone => continue,
+                    Ahead::At(next) => Some(next),
+                    Ahead::Unknown => None,
+                }
             }
-        }
+            None => Some(NextOccurrence {
+                event_id: row.get("id"),
+                start_utc: row.get("start_utc"),
+                end_utc: row.get("end_utc"),
+            }),
+        };
         out.push(InviteCandidate {
             event_id: row.get("id"),
             calendar_id: row.get("calendar_id"),
@@ -205,6 +295,7 @@ async fn invites_from_rows(
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default(),
             color_hex: row.get("color_hex"),
+            next,
         });
     }
     Ok(out)
@@ -609,6 +700,64 @@ mod tests {
     /// non-cancelled exception still ends after `now`; a series whose only
     /// remaining occurrence was cancelled leaves too, while an active series
     /// checked at the exact end of today's occurrence stays.
+    /// #247: what the tray jumps to. A one-off is itself; a weekly series
+    /// running for over a year is its *next* occurrence, not the master's
+    /// own start (whose popover's "This event" would answer for 2025); a
+    /// cancelled next slot is skipped to the week after; a moved one is the
+    /// exception row, at the time it was moved to; an unreadable rule has no
+    /// answer and says so rather than guessing.
+    #[tokio::test]
+    async fn each_invitation_names_its_next_occurrence() {
+        let pool = seeded_pool().await;
+        let day = 24 * HOUR;
+        let week = 7 * day;
+        let next_of = |list: &[InviteCandidate], id: i64| {
+            list.iter().find(|c| c.event_id == id).expect("listed").next
+        };
+
+        let one_off = upsert_event(&pool, &event("one-off", NOW + 3 * HOUR)).await.unwrap();
+
+        // Weekly, 60 weeks old, two days off-phase: next is NOW + 2 days.
+        let mut weekly = event("weekly", NOW + 2 * day - 60 * week);
+        weekly.recurrence = Some("RRULE:FREQ=WEEKLY".into());
+        let weekly_id = upsert_event(&pool, &weekly).await.unwrap();
+
+        // Same shape, its next slot cancelled: the week after.
+        let mut skipped = event("skipped", NOW + 2 * day - 60 * week);
+        skipped.recurrence = Some("RRULE:FREQ=WEEKLY".into());
+        let skipped_id = upsert_event(&pool, &skipped).await.unwrap();
+        let mut gone = event("skipped_exc", NOW + 2 * day);
+        gone.recurring_event_id = Some("skipped".into());
+        gone.original_start_utc = Some(NOW + 2 * day);
+        gone.status = "cancelled".into();
+        upsert_event(&pool, &gone).await.unwrap();
+
+        // Same shape, its next slot moved a day earlier: the exception.
+        let mut moved = event("moved", NOW + 2 * day - 60 * week);
+        moved.recurrence = Some("RRULE:FREQ=WEEKLY".into());
+        let moved_id = upsert_event(&pool, &moved).await.unwrap();
+        let mut exc = event("moved_exc", NOW + day);
+        exc.recurring_event_id = Some("moved".into());
+        exc.original_start_utc = Some(NOW + 2 * day);
+        let exc_id = upsert_event(&pool, &exc).await.unwrap();
+
+        let mut garbled = event("garbled", NOW - 400 * day);
+        garbled.recurrence = Some("RRULE:FREQ=SOMETIMES;BYDAY=XX".into());
+        let garbled_id = upsert_event(&pool, &garbled).await.unwrap();
+
+        let at = |event_id, start_utc: i64| {
+            Some(NextOccurrence { event_id, start_utc, end_utc: start_utc + HOUR })
+        };
+        for list in [pending_invites(&pool, NOW).await.unwrap(),
+                     unanswered_invites(&pool, NOW).await.unwrap()] {
+            assert_eq!(next_of(&list, one_off), at(one_off, NOW + 3 * HOUR));
+            assert_eq!(next_of(&list, weekly_id), at(weekly_id, NOW + 2 * day));
+            assert_eq!(next_of(&list, skipped_id), at(skipped_id, NOW + 2 * day + week));
+            assert_eq!(next_of(&list, moved_id), at(exc_id, NOW + day));
+            assert_eq!(next_of(&list, garbled_id), None);
+        }
+    }
+
     /// #238 review: a series whose rule OmaCal cannot read stays in the
     /// tray rather than vanishing; the row's x can hide it.
     #[tokio::test]

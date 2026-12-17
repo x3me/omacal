@@ -159,11 +159,15 @@ if (name === 'App') {
       // command going out (`respond_to_event`, in `harness.calls`) and `App`
       // being told to refetch are two separate facts.
       (window as any).__inviteAnswers = 0;
+      (window as any).__inviteJumps = [];
       props = {
         ...props,
         oncalendarchange: () => { (window as any).__calendarChanges += 1; },
         oninvitesanswered: () => { (window as any).__inviteAnswers += 1; },
         oninvitesdismissed: () => { (window as any).__inviteAnswers += 1; },
+        // A row's click hands `App` a destination; what `App` does with it
+        // (move the grid, open the popover) is app.spec's to check.
+        oninvitejump: (to: unknown) => { (window as any).__inviteJumps.push(to); },
       };
     }
     // EventBlock is absolutely positioned; give it a sized relative parent.
