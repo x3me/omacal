@@ -73,10 +73,11 @@ the product's state:
 *sensitive* but not *restricted*, so it is the free review (homepage, privacy
 policy, demonstrating scope use), not the paid security assessment
 Gmail/Drive apps need. Days to weeks, once. Before submitting, **minimize
-scopes**: request `calendar.events` plus a read-only calendar list rather
+scopes**: request `calendar.events` plus `calendar.calendarlist` rather
 than the full `calendar` scope if that covers what sync and the write paths
 actually do — narrower requests review faster and read less scary on the
-consent screen.
+consent screen. The calendar list cannot be the read-only scope: adding a
+calendar by its address (v6.19) writes to it.
 
 Verification checks **domain ownership, not domain exclusivity**: the
 homepage and privacy policy must live on a domain the Cloud project owner
