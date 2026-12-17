@@ -1002,13 +1002,21 @@ pub async fn delete_account(pool: &SqlitePool, account_id: i64) -> anyhow::Resul
 ///
 /// For a CalDAV collection that is gone from the server, and only that: the
 /// caller (`omacal_sync::caldav::refresh_collections`) has already heard the
-/// collection itself answer 404 or 410. A calendar the *user* removes keeps its row
-/// with `sync_enabled = 0` instead (`set_sync_enabled`), so that the next
-/// sign-in cannot bring it back; a collection the server deleted is not
-/// coming back, and a row left for it would be a calendar nothing can sync or
-/// remove.
+/// collection itself answer 404 or 410. (A second row for a collection that
+/// is still there goes through [`fold_calendar`].) A calendar the *user*
+/// removes keeps its row with `sync_enabled = 0` instead (`set_sync_enabled`),
+/// so that the next sign-in cannot bring it back; a collection the server
+/// deleted is not coming back, and a row left for it would be a calendar
+/// nothing can sync or remove.
 pub async fn delete_calendar(pool: &SqlitePool, calendar_id: i64) -> anyhow::Result<u64> {
     let mut tx = pool.begin().await?;
+    let gone = delete_calendar_in(&mut tx, calendar_id).await?;
+    tx.commit().await?;
+    Ok(gone)
+}
+
+/// [`delete_calendar`] inside a transaction the caller owns.
+async fn delete_calendar_in(tx: &mut sqlx::SqliteConnection, calendar_id: i64) -> anyhow::Result<u64> {
     // The ledgers with no foreign key, by hand and through the events before
     // the cascade takes them — the same three sweeps as `delete_account`.
     sqlx::query(
@@ -1041,13 +1049,169 @@ pub async fn delete_calendar(pool: &SqlitePool, calendar_id: i64) -> anyhow::Res
         .bind(calendar_id)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     Ok(gone)
+}
+
+/// The settings that name calendars by row id. Here and not beside the other
+/// keys (`settings.rs`) because [`fold_calendar`] has to rewrite them.
+pub const DEFAULT_CALENDAR_KEY: &str = "default_calendar_id";
+pub const CALENDAR_GROUPS_KEY: &str = "calendar_groups";
+
+/// Folds calendar `from` into `into` and deletes it: two rows that turned out
+/// to be one collection (#260), inside the caller's transaction.
+///
+/// What the user chose on either row outlives the fold:
+/// - **Shown if either was.** Someone seeing every event twice hides or
+///   removes one of the two, and which one says nothing about wanting the
+///   calendar gone. A removed row's `selected` does not count; `into` must
+///   not be a removed row when `from` is a synced one.
+/// - The name and colour given here are `into`'s, or `from`'s where `into`
+///   has none.
+/// - The default calendar, the saved groups and the acknowledged declines
+///   that named `from` name `into`.
+///
+/// `from`'s events and tasks are dropped, not moved: `into` holds its own
+/// copy of the same ones, or is about to fetch it.
+pub async fn fold_calendar(tx: &mut sqlx::SqliteConnection, from: i64, into: i64) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE calendars SET
+            selected = MAX(calendars.selected, twin.selected * twin.sync_enabled),
+            label_override = COALESCE(calendars.label_override, twin.label_override),
+            color_override = COALESCE(calendars.color_override, twin.color_override)
+         FROM (SELECT selected, sync_enabled, label_override, color_override
+                 FROM calendars WHERE id = ?1) AS twin
+         WHERE calendars.id = ?2",
+    )
+    .bind(from)
+    .bind(into)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE OR IGNORE dismissed_declines SET calendar_id = ?2 WHERE calendar_id = ?1")
+        .bind(from)
+        .bind(into)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE settings SET value = ?3 WHERE key = ?1 AND value = ?2")
+        .bind(DEFAULT_CALENDAR_KEY)
+        .bind(from.to_string())
+        .bind(into.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+    let groups: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
+        .bind(CALENDAR_GROUPS_KEY)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(rewritten) = groups.and_then(|g| groups_renaming(&g, from, into)) {
+        sqlx::query("UPDATE settings SET value = ?2 WHERE key = ?1")
+            .bind(CALENDAR_GROUPS_KEY)
+            .bind(rewritten)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    delete_calendar_in(tx, from).await?;
+    Ok(())
+}
+
+/// The saved groups with calendar `from` named as `into`, each id once and in
+/// order, as `settings.rs` stores them. `None` when no group names `from`, or
+/// the row is not what it would have written: then it is not ours to touch.
+fn groups_renaming(stored: &str, from: i64, into: i64) -> Option<String> {
+    let mut groups: Vec<serde_json::Value> = serde_json::from_str(stored).ok()?;
+    let mut renamed = false;
+    for group in &mut groups {
+        let ids = group.get_mut("calendarIds")?;
+        let mut now: Vec<i64> = serde_json::from_value(ids.clone()).ok()?;
+        if !now.contains(&from) {
+            continue;
+        }
+        now.iter_mut().filter(|id| **id == from).for_each(|id| *id = into);
+        now.sort_unstable();
+        now.dedup();
+        *ids = now.into();
+        renamed = true;
+    }
+    renamed.then(|| serde_json::to_string(&groups).ok()).flatten()
 }
 
 #[cfg(test)]
 mod cascade_tests {
     use super::*;
+
+    /// Folding carries over what was said about the row that goes: the name
+    /// and colour the kept one lacks, the default calendar, the groups, and
+    /// the declines already acknowledged. The neighbour's are not touched.
+    #[tokio::test]
+    async fn folding_a_calendar_carries_the_choices_made_on_it() {
+        let pool = crate::connect_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts (google_sub, email, created_at, provider)
+             VALUES ('caldav:x', 'x@x', 0, 'caldav')",
+        )
+        .execute(&pool).await.unwrap();
+        for (id, label, color) in [(1, Some("Mine"), None), (2, Some("Twin"), Some("#123456")), (3, None, None)] {
+            sqlx::query(
+                "INSERT INTO calendars (id, account_id, google_id, summary, timezone, access_role,
+                                        label_override, color_override)
+                 VALUES (?1, 1, 'cal-' || ?1, 'Cal', 'UTC', 'owner', ?2, ?3)",
+            )
+            .bind(id).bind(label).bind(color)
+            .execute(&pool).await.unwrap();
+        }
+        for (key, value) in [
+            (DEFAULT_CALENDAR_KEY, "2"),
+            (CALENDAR_GROUPS_KEY,
+             r#"[{"name":"Both","calendarIds":[1,2,3]},{"name":"Twin","calendarIds":[2,3]},{"name":"Other","calendarIds":[3]}]"#),
+        ] {
+            sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2)")
+                .bind(key).bind(value)
+                .execute(&pool).await.unwrap();
+        }
+        for cal in [1, 2] {
+            sqlx::query("INSERT INTO dismissed_declines VALUES (?1, 'both', 'g@x', 0)")
+                .bind(cal)
+                .execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO dismissed_declines VALUES (2, 'twin', 'g@x', 0)")
+            .execute(&pool).await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        fold_calendar(&mut tx, 2, 1).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let rows: Vec<(i64, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT id, label_override, color_override FROM calendars ORDER BY id")
+                .fetch_all(&pool).await.unwrap();
+        assert_eq!(rows, vec![(1, Some("Mine".into()), Some("#123456".into())), (3, None, None)]);
+        let setting = |key: &'static str| {
+            let pool = &pool;
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?1")
+                    .bind(key).fetch_one(pool).await.unwrap()
+            }
+        };
+        assert_eq!(setting(DEFAULT_CALENDAR_KEY).await, "1");
+        let groups: serde_json::Value = serde_json::from_str(&setting(CALENDAR_GROUPS_KEY).await).unwrap();
+        assert_eq!(groups, serde_json::json!([
+            {"name": "Both", "calendarIds": [1, 3]},
+            {"name": "Twin", "calendarIds": [1, 3]},
+            {"name": "Other", "calendarIds": [3]},
+        ]));
+        let declines: Vec<String> =
+            sqlx::query_scalar("SELECT gid FROM dismissed_declines WHERE calendar_id = 1 ORDER BY gid")
+                .fetch_all(&pool).await.unwrap();
+        assert_eq!(declines, ["both", "twin"]);
+    }
+
+    /// Groups this did not write are not ours to rewrite: no group naming the
+    /// calendar, and a row that is not the stored shape, are both left as is.
+    #[test]
+    fn groups_that_do_not_name_the_calendar_are_left_alone() {
+        assert_eq!(groups_renaming(r#"[{"name":"A","calendarIds":[3]}]"#, 2, 1), None);
+        assert_eq!(groups_renaming("not json", 2, 1), None);
+        assert_eq!(groups_renaming(r#"[{"name":"A"}]"#, 2, 1), None);
+    }
 
     /// `delete_calendar` takes one calendar and all it owned, ledgers
     /// included, and leaves its neighbour on the same account whole.

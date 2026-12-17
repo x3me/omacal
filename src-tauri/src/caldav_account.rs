@@ -148,9 +148,15 @@ pub async fn connect_caldav(
     .await
     .map_err(|e| crate::errors::user_facing(&anyhow::Error::from(e)))?;
 
-    omacal_sync::caldav::upsert_collections(pool, account_id, &calendars, &fallback_tz())
-        .await
-        .map_err(|e| crate::errors::user_facing(&e))?;
+    {
+        // In turn with the syncs: on a reconnect this can move a calendar to
+        // another host or fold two rows into one, under a sync that read the
+        // rows before it.
+        let _turn = crate::sync_turn().lock().await;
+        omacal_sync::caldav::record_collections(pool, account_id, &client, &calendars, &fallback_tz())
+            .await
+            .map_err(|e| crate::errors::user_facing(&e))?;
+    }
 
     // A reconnect clears the account's dead-credential mark, same as the
     // Google path.
