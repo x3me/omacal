@@ -426,6 +426,9 @@ pub struct CalTodo {
     pub status: String,
     pub completed: Option<IcsTime>,
     pub priority: i64,
+    /// It carries a `RECURRENCE-ID`: one occurrence of a repeating task, kept
+    /// under the series' own UID, not the task itself (#145).
+    pub occurrence: bool,
 }
 
 fn text(c: &Component, name: &str) -> Option<String> {
@@ -534,7 +537,22 @@ fn read_todo(c: &Component) -> Option<CalTodo> {
             .unwrap_or_else(|| "needs-action".into()),
         completed: c.prop("COMPLETED").and_then(parse_time),
         priority: c.prop_value("PRIORITY").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+        occurrence: c.prop("RECURRENCE-ID").is_some(),
     })
+}
+
+/// The VTODO a task with this UID is (#145): the one without a
+/// `RECURRENCE-ID`, which for a repeating task is the series. Another app
+/// keeps the occurrences it completed beside it under the same UID, and
+/// those are not the task. In a resource holding only occurrences, the first
+/// one is, which is the row the sync makes of it.
+fn own_todo<'a>(cal: &'a Component, uid: &str) -> Option<&'a Component> {
+    let mut with_uid = cal
+        .components("VTODO")
+        .filter(|t| t.prop_value("UID").map(str::trim) == Some(uid))
+        .peekable();
+    let first = *with_uid.peek()?;
+    Some(with_uid.find(|t| t.prop("RECURRENCE-ID").is_none()).unwrap_or(first))
 }
 
 /// Every VEVENT in a resource — the master first when both master and
@@ -648,6 +666,12 @@ fn patch_todo<F>(raw: &str, uid: &str, alarms: AlarmEdit, rewrite: F) -> Option<
 where
     F: Fn(&[String]) -> Vec<String>,
 {
+    // Which of the blocks with this UID is the task: the series where there
+    // is one (see [`own_todo`]). The others are occurrences another app
+    // completed, and an edit to the series is not an edit to them.
+    let series_here = parse(raw).is_some_and(|cal| {
+        own_todo(&cal, uid).is_some_and(|t| t.prop("RECURRENCE-ID").is_none())
+    });
     let lines = logical_lines(raw);
     let mut out: Vec<String> = Vec::new();
     let mut touched = false;
@@ -690,9 +714,11 @@ where
             break;
         };
         let block: Vec<&str> = lines[begin..=end].iter().map(|l| l.text.as_str()).collect();
-        let this_uid = parse(&format!("BEGIN:VCALENDAR\n{}\nEND:VCALENDAR", block.join("\n")))
-            .and_then(|r| r.components("VTODO").next().and_then(|t| t.prop_value("UID").map(|u| u.trim().to_string())));
-        if this_uid.as_deref() == Some(uid) {
+        let parsed = parse(&format!("BEGIN:VCALENDAR\n{}\nEND:VCALENDAR", block.join("\n")));
+        let this = parsed.as_ref().and_then(|r| r.components("VTODO").next());
+        let this_uid = this.and_then(|t| t.prop_value("UID").map(|u| u.trim().to_string()));
+        let occurrence = this.is_some_and(|t| t.prop("RECURRENCE-ID").is_some());
+        if !touched && this_uid.as_deref() == Some(uid) && (!occurrence || !series_here) {
             touched = true;
             let texts: Vec<String> = own.iter().map(|&k| lines[k].text.clone()).collect();
             // A property handed back unchanged keeps the folding it came with.
@@ -1089,9 +1115,7 @@ pub fn todo_repeats(raw: &str, uid: &str) -> bool {
 /// wins: it is the one that speaks first.
 pub fn todo_alarm_lead_minutes(raw: &str, uid: &str) -> Option<i64> {
     let cal = parse(raw)?;
-    let todo = cal
-        .components("VTODO")
-        .find(|t| t.prop_value("UID").map(str::trim) == Some(uid))?;
+    let todo = own_todo(&cal, uid)?;
     todo.components("VALARM")
         .filter_map(|alarm| {
             let trigger = alarm.prop("TRIGGER")?;
@@ -2498,6 +2522,68 @@ mod tests {
         let open = patch_todo_state(&skipped, "t-9", "needs-action", now).unwrap();
         assert!(open.contains("STATUS:NEEDS-ACTION") && !open.contains("CANCELLED"));
         assert_eq!(patch_todo_state(TODO, "t-9", "paused", now), None, "not a status");
+    }
+
+    /// #145: a series and one of its occurrences, completed by another app
+    /// and kept in the same resource under the same UID (Thunderbird writes
+    /// these). In either order, since servers keep whatever order they got.
+    fn series_with_a_done_occurrence(done_first: bool) -> (String, &'static str) {
+        const MASTER: &str = "BEGIN:VTODO\r\nUID:s-1\r\nDTSTART;VALUE=DATE:20261001\r\n\
+            DUE;VALUE=DATE:20261002\r\nSUMMARY:Water the plants\r\n\
+            RRULE:FREQ=WEEKLY;BYDAY=MO,TH\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\n";
+        const DONE: &str = "BEGIN:VTODO\r\nUID:s-1\r\nRECURRENCE-ID;VALUE=DATE:20261001\r\n\
+            DTSTART;VALUE=DATE:20261001\r\nDUE;VALUE=DATE:20261002\r\nSUMMARY:Water the plants\r\n\
+            STATUS:COMPLETED\r\nCOMPLETED:20261001T090000Z\r\nPERCENT-COMPLETE:100\r\nEND:VTODO\r\n";
+        let body = if done_first { format!("{DONE}{MASTER}") } else { format!("{MASTER}{DONE}") };
+        (format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{body}END:VCALENDAR\r\n"), DONE)
+    }
+
+    /// An edit is the series' own. Rewriting every block with the UID put
+    /// the series' new status and dates on the occurrence another app had
+    /// completed, which reopened it there.
+    #[test]
+    fn an_edit_to_a_series_leaves_its_completed_occurrence_alone() {
+        let now = Timestamp::from_millisecond(1_786_352_400_000).unwrap();
+        for done_first in [false, true] {
+            let (raw, done) = series_with_a_done_occurrence(done_first);
+            let busy = patch_todo_state(&raw, "s-1", "in-process", now).unwrap();
+            assert!(busy.contains(done), "done_first {done_first}: the occurrence is untouched");
+            assert_eq!(busy.matches("STATUS:IN-PROCESS").count(), 1, "done_first {done_first}");
+
+            let edit = TodoEdit {
+                summary: "Water the ferns",
+                due: Some(TodoDue::Date(jiff::civil::date(2026, 10, 9))),
+                description: None,
+                priority: None,
+            };
+            let edited = patch_todo_fields(&raw, "s-1", &edit, "UTC", now).unwrap();
+            assert!(edited.contains(done), "done_first {done_first}: the occurrence is untouched");
+            assert_eq!(edited.matches("SUMMARY:Water the ferns").count(), 1, "done_first {done_first}");
+            assert_eq!(edited.matches("DUE;VALUE=DATE:20261009").count(), 1, "done_first {done_first}");
+        }
+    }
+
+    /// With no series in the resource, the first occurrence is the task, as
+    /// the sync reads it, and the only one written.
+    #[test]
+    fn a_resource_holding_only_occurrences_edits_the_first() {
+        let now = Timestamp::from_millisecond(1_786_352_400_000).unwrap();
+        let occurrence = |day: &str| format!(
+            "BEGIN:VTODO\r\nUID:s-1\r\nRECURRENCE-ID;VALUE=DATE:202610{day}\r\n\
+             SUMMARY:Water the plants\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\n");
+        let raw = format!("BEGIN:VCALENDAR\r\n{}{}END:VCALENDAR\r\n", occurrence("01"), occurrence("05"));
+        let done = patch_todo_state(&raw, "s-1", "completed", now).unwrap();
+        assert_eq!(done.matches("STATUS:COMPLETED").count(), 1);
+        assert!(done.contains(&occurrence("05")), "the second is untouched");
+    }
+
+    /// The alarm a task speaks by is the series' own.
+    #[test]
+    fn a_series_alarm_is_read_from_the_series() {
+        let (raw, _) = series_with_a_done_occurrence(true);
+        let alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT30M\r\nEND:VALARM\r\n";
+        let raw = raw.replace("STATUS:NEEDS-ACTION\r\nEND:VTODO", &format!("STATUS:NEEDS-ACTION\r\n{alarm}END:VTODO"));
+        assert_eq!(todo_alarm_lead_minutes(&raw, "s-1"), Some(30));
     }
 
     /// Timestamp-based CalDAV clients (including iCloudBridge) must see
