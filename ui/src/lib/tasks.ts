@@ -21,6 +21,9 @@ export type Task = {
   /** False on read-only lists and in demo mode — the checkbox renders
    *  disabled rather than pretending. */
   canWrite: boolean;
+  /** It repeats (#145): ticking it off completes this occurrence, and the
+   *  task stays open with its next date. */
+  repeats: boolean;
 };
 
 /** RFC 5545's four task statuses, in the store's words. */

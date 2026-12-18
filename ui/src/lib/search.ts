@@ -42,6 +42,7 @@ export type TaskHit = {
   list: string;
   listId: number;
   canWrite: boolean;
+  repeats: boolean;
 };
 
 /**

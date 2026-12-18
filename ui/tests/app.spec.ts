@@ -8077,6 +8077,34 @@ test.describe('the tasks sidebar', () => {
   const lastCall = (page: import('@playwright/test').Page, cmd: string) => page.evaluate((c) =>
     (window as any).__harness.calls.filter((x: any) => x.cmd === c).pop()?.args, cmd);
 
+  /** #145. A repeating task says so on its row, and a tick on it leaves
+   *  the row open a week on, with a line saying when it is next due: a row
+   *  that stayed after its tick would otherwise look like a tick that did
+   *  not take. The occurrence done is on the Done list. A one-off has no
+   *  mark, and its tick says nothing extra. */
+  test('a repeating task says so, and a tick moves it on', async ({ page }) => {
+    await page.clock.setFixedTime(APP_NOW);
+    await page.goto(app('repeating-task'));
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('button', { name: 'Tasks…' }).click();
+    const side = page.getByRole('complementary', { name: 'Tasks' });
+    const row = side.locator('.row').filter({ hasText: 'Water the plants' }).first();
+    await expect(row.getByRole('img', { name: 'Repeats' })).toBeVisible();
+    await expect(side.locator('.row').filter({ hasText: 'Buy milk' }).getByRole('img', { name: 'Repeats' })).toHaveCount(0);
+    const dueBefore = await row.locator('.due').textContent();
+
+    await row.getByRole('checkbox', { name: 'Complete Water the plants' }).click();
+    await expect(side.getByRole('status')).toHaveText(/^“Water the plants” is done\. Next one: .+\.$/);
+    await expect(row.getByRole('checkbox', { name: 'Complete Water the plants' })).not.toBeChecked();
+    await expect(row.locator('.due')).not.toHaveText(dueBefore!);
+    await expect(side.getByRole('status')).toContainText((await row.locator('.due').textContent())!.trim());
+    await expect(side.getByRole('checkbox', { name: 'Reopen Water the plants' }), 'the occurrence done is on Done').toHaveCount(1);
+    await expect(side.getByRole('checkbox', { name: 'Complete Water the plants' }), 'and the task is open once').toHaveCount(1);
+
+    await side.locator('.row').filter({ hasText: 'Buy milk' }).getByRole('checkbox').click();
+    await expect(side.getByRole('status')).toHaveCount(0);
+  });
+
   /** Deleting a task removes it from the server at once and there is no
    *  undo, so the × asks first: one click turns it into "Delete?", and only
    *  that deletes. Anything else (another row, Escape) leaves the task. */

@@ -661,7 +661,7 @@ mod tests {
         assert!(v["tasks"].is_array(), "tasks under its own key");
         for key in [
             "id", "summary", "notes", "due", "dueMs", "dueAllDay",
-            "overdue", "completed", "list", "listId", "canWrite",
+            "overdue", "completed", "list", "listId", "canWrite", "repeats",
         ] {
             assert!(v["tasks"][0].get(key).is_some(), "task row is missing {key}");
         }

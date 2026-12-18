@@ -631,6 +631,9 @@ enum AlarmEdit {
     /// @joshhattan). One with an absolute trigger names its own instant and
     /// is the user's; it stays.
     DropRelative,
+    /// A completed copy of one occurrence (#145): it is done, and an alarm
+    /// on it would only ring for something already finished.
+    DropAll,
 }
 
 /// Whether a `TRIGGER` line is relative — a duration from the task's start —
@@ -754,7 +757,9 @@ where
                 let is_alarm = lines[block[0]].text.eq_ignore_ascii_case("BEGIN:VALARM");
                 let relative = is_alarm
                     && block.iter().any(|&j| trigger_is_relative(&lines[j].text));
-                if !(alarms == AlarmEdit::DropRelative && relative) {
+                let dropped = (alarms == AlarmEdit::DropRelative && relative)
+                    || (alarms == AlarmEdit::DropAll && is_alarm);
+                if !dropped {
                     kept_alarm |= is_alarm;
                     out.extend(block.iter().flat_map(|&j| lines[j].physical.iter().cloned()));
                 }
@@ -1097,6 +1102,288 @@ pub fn todo_repeats(raw: &str, uid: &str) -> bool {
         .filter(|t| t.prop_value("UID").map(str::trim) == Some(uid))
         .any(|t| t.props.iter().any(|p| matches!(p.name.as_str(), "RRULE" | "RDATE")));
     repeats
+}
+
+/// What ticking off one occurrence of a repeating task writes (#145).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OccurrenceDone {
+    /// `series` is the resource with the series moved on to its next
+    /// occurrence. `copy` is a resource of its own: the occurrence just done,
+    /// as a completed one-off task under a new UID.
+    MovedOn { series: String, copy: String },
+    /// This was the last occurrence. Completing the task itself ends nothing
+    /// that has not ended already.
+    Last,
+}
+
+/// How far ahead the next occurrence is looked for: past a yearly 29
+/// February, and far enough that nothing a person repeats is missed.
+const NEXT_OCCURRENCE_HORIZON_MS: i64 = 100 * 366 * 24 * 3_600_000;
+
+/// Ticks off the current occurrence of the repeating task `uid` (#145), the
+/// way Open-Xchange and Apple Reminders do it: the occurrence is kept as a
+/// completed copy under `copy_uid`, and the series moves on to the next
+/// occurrence, so every app reading the list still sees one open task with
+/// one date. Completing the series itself would end it for all of them.
+///
+/// - **The next occurrence is the first after the one done**, not the first
+///   after today. A daily task left for a week is ticked once per day missed,
+///   as in every app that does this.
+/// - **`DTSTART` is where the series runs from** when there is one, and `DUE`
+///   when there is not. Both move by the same number of days and the same
+///   wall-clock difference, so a task due at 09:00 is still due at 09:00
+///   after a clock change, and each keeps its own value type and zone.
+/// - **`COUNT` goes down** by the occurrences passed, or the series would
+///   never end. With none left, or past `UNTIL`, the answer is
+///   [`OccurrenceDone::Last`].
+/// - The copy drops the series' rule, so it is a one-off, and its alarms,
+///   since it is done.
+///
+/// `None` is a series this cannot move on with confidence: no date, more
+/// than one `RRULE`, any `RDATE`, or a rule the expander does not read. An
+/// `RDATE` is out because moving the start onto one re-anchors the rule
+/// there (Mondays plus one Wednesday would become Wednesdays), and `COUNT`
+/// counts it too. The caller refuses rather than end the series.
+pub fn complete_occurrence(
+    raw: &str,
+    uid: &str,
+    copy_uid: &str,
+    cal_tz: &str,
+    now: Timestamp,
+) -> Option<OccurrenceDone> {
+    let cal = parse(raw)?;
+    let todo = own_todo(&cal, uid)?;
+    if todo.prop("RECURRENCE-ID").is_some() {
+        return None;
+    }
+    let rules: Vec<&Property> = todo.props.iter().filter(|p| p.name.eq_ignore_ascii_case("RRULE")).collect();
+    let [rule] = rules.as_slice() else { return None };
+    if todo.props.iter().any(|p| p.name.eq_ignore_ascii_case("RDATE")) {
+        return None;
+    }
+    let count = rule_count(&rule.value);
+    if count.is_some_and(|n| n <= 1) {
+        return Some(OccurrenceDone::Last);
+    }
+
+    let start = todo.prop("DTSTART").and_then(parse_time);
+    let due = todo.prop("DUE").and_then(parse_time);
+    let anchor = start.as_ref().or(due.as_ref())?;
+    let (anchor_ms, tz, all_day) = resolve(anchor, cal_tz)?;
+    let zone = jiff::tz::TimeZone::get(&tz).ok()?;
+    let recurrence: Vec<String> = todo
+        .props
+        .iter()
+        .filter(|p| matches!(p.name.to_ascii_uppercase().as_str(), "RRULE" | "EXDATE" | "RDATE"))
+        .map(raw_line)
+        .collect();
+    fn series<'a>(dtstart_ms: i64, tz: &'a str, all_day: bool, recurrence: &'a [String]) -> omacal_core::Series<'a> {
+        omacal_core::Series { dtstart_ms, dtstart_tz: tz, duration_ms: 0, is_all_day: all_day, recurrence }
+    }
+    let far = anchor_ms.saturating_add(NEXT_OCCURRENCE_HORIZON_MS);
+    let ahead = omacal_core::expand(&series(anchor_ms, &tz, all_day, &recurrence), anchor_ms + 1, far, 8).ok()?;
+    let Some(next_ms) = ahead.intervals.iter().map(|i| i.start_ms).find(|&s| s > anchor_ms) else {
+        return Some(OccurrenceDone::Last);
+    };
+
+    // The rule's own occurrences passed on the way, an `EXDATE`d one
+    // included: `COUNT` counts those too.
+    let count = match count {
+        None => None,
+        Some(n) => {
+            let rule_only = [raw_line(rule)];
+            let between = omacal_core::expand(&series(anchor_ms, &tz, all_day, &rule_only), anchor_ms + 1, next_ms, 1_000).ok()?;
+            if between.truncated {
+                return None;
+            }
+            let passed = between.intervals.iter().filter(|i| i.start_ms > anchor_ms && i.start_ms < next_ms).count();
+            match n.checked_sub(1 + passed as u32) {
+                Some(left) if left >= 1 => Some(left),
+                _ => return Some(OccurrenceDone::Last),
+            }
+        }
+    };
+
+    let next = Timestamp::from_millisecond(next_ms).ok()?.to_zoned(zone);
+    let moved_anchor = match anchor {
+        IcsTime::Date(_) => IcsTime::Date(next.date()),
+        IcsTime::Utc(_) => IcsTime::Utc(next.timestamp()),
+        IcsTime::Zoned { tzid, .. } => IcsTime::Zoned { dt: next.datetime(), tzid: tzid.clone() },
+        IcsTime::Floating(_) => IcsTime::Floating(next.datetime()),
+    };
+    // The same civil step for the other end, so a task due the day after it
+    // starts is still due the day after.
+    let step = civil(anchor).until((jiff::Unit::Day, civil(&moved_anchor))).ok()?;
+    let shift = |t: &IcsTime| -> Option<IcsTime> {
+        Some(match t {
+            IcsTime::Date(d) => IcsTime::Date(d.checked_add(jiff::Span::new().days(step.get_days())).ok()?),
+            IcsTime::Utc(ts) => IcsTime::Utc(ts.checked_add(jiff::SignedDuration::from_millis(next_ms - anchor_ms)).ok()?),
+            IcsTime::Zoned { dt, tzid } => IcsTime::Zoned { dt: dt.checked_add(step).ok()?, tzid: tzid.clone() },
+            IcsTime::Floating(dt) => IcsTime::Floating(dt.checked_add(step).ok()?),
+        })
+    };
+    let (new_start, new_due) = match (&start, &due) {
+        (Some(_), Some(d)) => (Some(moved_anchor), Some(shift(d)?)),
+        (Some(_), None) => (Some(moved_anchor), None),
+        (None, _) => (None, Some(moved_anchor)),
+    };
+
+    let series = patch_todo(raw, uid, AlarmEdit::Leave, |own| {
+        let sequence = own
+            .iter()
+            .find(|l| is_prop(l, "SEQUENCE"))
+            .and_then(|l| l.split_once(':'))
+            .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let mut kept: Vec<String> = own
+            .iter()
+            .filter(|l| {
+                !(is_prop(l, "DTSTART") || is_prop(l, "DUE")
+                    || (count.is_some() && is_prop(l, "RRULE"))
+                    || is_prop(l, "STATUS") || is_prop(l, "COMPLETED") || is_prop(l, "PERCENT-COMPLETE")
+                    || is_prop(l, "SEQUENCE") || is_prop(l, "DTSTAMP") || is_prop(l, "LAST-MODIFIED"))
+            })
+            .cloned()
+            .collect();
+        if let Some(t) = &new_start {
+            kept.push(time_line("DTSTART", t));
+        }
+        if let Some(t) = &new_due {
+            kept.push(time_line("DUE", t));
+        }
+        if let (Some(left), Some(line)) = (count, own.iter().find(|l| is_prop(l, "RRULE"))) {
+            kept.push(with_count(line, left));
+        }
+        kept.push(format!("SEQUENCE:{}", sequence + 1));
+        kept.push(format!("DTSTAMP:{}", fmt_utc(now)));
+        kept.push(format!("LAST-MODIFIED:{}", fmt_utc(now)));
+        kept.push("STATUS:NEEDS-ACTION".to_string());
+        kept
+    })?;
+
+    let copied = patch_todo(raw, uid, AlarmEdit::DropAll, |own| {
+        let mut kept: Vec<String> = own
+            .iter()
+            .filter(|l| {
+                !["UID", "RRULE", "RDATE", "EXDATE", "RECURRENCE-ID", "STATUS", "COMPLETED",
+                  "PERCENT-COMPLETE", "SEQUENCE", "DTSTAMP", "LAST-MODIFIED", "CREATED"]
+                    .iter()
+                    .any(|name| is_prop(l, name))
+            })
+            .cloned()
+            .collect();
+        kept.insert(0, format!("UID:{copy_uid}"));
+        kept.push(format!("CREATED:{}", fmt_utc(now)));
+        kept.push(format!("DTSTAMP:{}", fmt_utc(now)));
+        kept.push(format!("LAST-MODIFIED:{}", fmt_utc(now)));
+        kept.push("STATUS:COMPLETED".to_string());
+        kept.push(format!("COMPLETED:{}", fmt_utc(now)));
+        kept.push("PERCENT-COMPLETE:100".to_string());
+        kept
+    })?;
+    let copy = only_todo(&copied, copy_uid)?;
+    Some(OccurrenceDone::MovedOn { series, copy })
+}
+
+/// `COUNT=` in an `RRULE` value, when the rule has one.
+fn rule_count(rule: &str) -> Option<u32> {
+    rule.split(';').find_map(|part| {
+        let (k, v) = part.split_once('=')?;
+        k.trim().eq_ignore_ascii_case("COUNT").then(|| v.trim().parse().ok())?
+    })
+}
+
+/// The `RRULE` line with its `COUNT` set to `left`, every other part as it was.
+fn with_count(line: &str, left: u32) -> String {
+    let Some((name, value)) = line.split_once(':') else { return line.to_string() };
+    let parts: Vec<String> = value
+        .split(';')
+        .map(|part| match part.split_once('=') {
+            Some((k, _)) if k.trim().eq_ignore_ascii_case("COUNT") => format!("{k}={left}"),
+            _ => part.to_string(),
+        })
+        .collect();
+    format!("{name}:{}", parts.join(";"))
+}
+
+/// The wall time an `IcsTime` names, as written: a date's midnight, a UTC
+/// stamp read in UTC.
+fn civil(t: &IcsTime) -> DateTime {
+    match t {
+        IcsTime::Date(d) => d.to_datetime(jiff::civil::Time::midnight()),
+        IcsTime::Utc(ts) => ts.to_zoned(jiff::tz::TimeZone::UTC).datetime(),
+        IcsTime::Zoned { dt, .. } | IcsTime::Floating(dt) => *dt,
+    }
+}
+
+/// A `DTSTART`/`DUE` line spelling `t` the way it was read: a date, a UTC
+/// stamp, a wall time in a named zone, or a floating one.
+fn time_line(name: &str, t: &IcsTime) -> String {
+    let wall = |dt: &DateTime| {
+        format!("{:04}{:02}{:02}T{:02}{:02}{:02}", dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second())
+    };
+    match t {
+        IcsTime::Date(d) => format!("{name};VALUE=DATE:{:04}{:02}{:02}", d.year(), d.month(), d.day()),
+        IcsTime::Utc(ts) => format!("{name}:{}", fmt_utc(*ts)),
+        IcsTime::Zoned { dt, tzid } => format!("{name};TZID={}:{}", param_value(tzid), wall(dt)),
+        IcsTime::Floating(dt) => format!("{name}:{}", wall(dt)),
+    }
+}
+
+/// `raw` holding only the VTODO with this UID: the calendar's own properties
+/// (bar `METHOD`, which would make it a scheduling message), its time zones,
+/// and that task. Every other component is left out.
+fn only_todo(raw: &str, uid: &str) -> Option<String> {
+    let lines = logical_lines(raw);
+    let mut out: Vec<String> = Vec::new();
+    let mut found = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let upper = lines[i].text.to_ascii_uppercase();
+        let opens = upper.starts_with("BEGIN:") && upper != "BEGIN:VCALENDAR";
+        if !opens {
+            if !is_prop(&lines[i].text, "METHOD") {
+                out.extend(lines[i].physical.iter().cloned());
+            }
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = i;
+        for (j, l) in lines.iter().enumerate().skip(i) {
+            let u = l.text.to_ascii_uppercase();
+            if u.starts_with("BEGIN:") {
+                depth += 1;
+            } else if u.starts_with("END:") {
+                depth -= 1;
+                if depth == 0 {
+                    end = j;
+                    break;
+                }
+            }
+        }
+        if end == i {
+            return None;
+        }
+        let block = &lines[i..=end];
+        let keep = match upper.as_str() {
+            "BEGIN:VTIMEZONE" => true,
+            "BEGIN:VTODO" => {
+                let text: Vec<&str> = block.iter().map(|l| l.text.as_str()).collect();
+                let mine = parse(&format!("BEGIN:VCALENDAR\n{}\nEND:VCALENDAR", text.join("\n")))
+                    .and_then(|c| c.components("VTODO").next().and_then(|t| t.prop_value("UID").map(|u| u.trim() == uid)))
+                    .unwrap_or(false);
+                found |= mine;
+                mine
+            }
+            _ => false,
+        };
+        if keep {
+            out.extend(block.iter().flat_map(|l| l.physical.iter().cloned()));
+        }
+        i = end + 1;
+    }
+    found.then(|| out.join("\r\n"))
 }
 
 /// How long before its due a task's own alarm asks to speak, in minutes
@@ -2584,6 +2871,182 @@ mod tests {
         let alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT30M\r\nEND:VALARM\r\n";
         let raw = raw.replace("STATUS:NEEDS-ACTION\r\nEND:VTODO", &format!("STATUS:NEEDS-ACTION\r\n{alarm}END:VTODO"));
         assert_eq!(todo_alarm_lead_minutes(&raw, "s-1"), Some(30));
+    }
+
+    /// A repeating task as a server keeps it: the series' own properties
+    /// in `props`, in a resource of its own.
+    fn repeating(props: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VTODO\r\nUID:s-1\r\n\
+                 SUMMARY:Water the plants\r\n{props}END:VTODO\r\nEND:VCALENDAR\r\n")
+    }
+
+    const TICK_NOW: &str = "2026-10-01T18:00:00Z";
+
+    /// The series and the copy a tick writes, or the panic that says why not.
+    fn tick(raw: &str, cal_tz: &str) -> (String, String) {
+        match complete_occurrence(raw, "s-1", "c-1", cal_tz, TICK_NOW.parse().unwrap()) {
+            Some(OccurrenceDone::MovedOn { series, copy }) => (series, copy),
+            other => panic!("expected the series to move on, got {other:?}"),
+        }
+    }
+
+    /// The one VTODO in `raw` with this UID, read back.
+    fn todo_in(raw: &str, uid: &str) -> CalTodo {
+        let all = todos_in(&parse(raw).expect("it parses"));
+        all.into_iter().find(|t| t.uid == uid).unwrap_or_else(|| panic!("{uid} is in it"))
+    }
+
+    /// #145, with the reporter's own Open-Xchange exports as the answer:
+    /// their series due Thursday 1/2 October, ticked off in OX, became a
+    /// completed copy due 1/2 October and a series due Monday 5/6 October.
+    #[test]
+    fn ticking_one_occurrence_off_moves_the_series_on_as_open_xchange_does() {
+        let raw = repeating("DTSTART;VALUE=DATE:20261001\r\nDUE;VALUE=DATE:20261002\r\n\
+                             RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TH\r\nSTATUS:NEEDS-ACTION\r\nSEQUENCE:4\r\n");
+        let (series, copy) = tick(&raw, "Europe/Berlin");
+
+        assert!(series.contains("DTSTART;VALUE=DATE:20261005"), "{series}");
+        assert!(series.contains("DUE;VALUE=DATE:20261006"), "{series}");
+        assert!(series.contains("RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TH"), "the rule stays");
+        assert!(series.contains("SEQUENCE:5"), "a new revision");
+        assert_eq!(todo_in(&series, "s-1").status, "needs-action");
+
+        let done = todo_in(&copy, "c-1");
+        assert_eq!(done.status, "completed");
+        assert_eq!(done.summary.as_deref(), Some("Water the plants"));
+        assert!(copy.contains("DTSTART;VALUE=DATE:20261001") && copy.contains("DUE;VALUE=DATE:20261002"), "{copy}");
+        assert!(copy.contains("COMPLETED:20261001T180000Z") && copy.contains("PERCENT-COMPLETE:100"));
+        assert!(!copy.contains("RRULE") && !copy.contains("UID:s-1"), "a one-off of its own: {copy}");
+        assert!(copy.contains("PRODID:-//test//EN"), "the calendar's own lines come along");
+    }
+
+    /// 09:00 every Friday stays 09:00 across the end of summer time (25
+    /// October in Sofia), and a UTC stamp stays a UTC stamp a day on.
+    #[test]
+    fn a_timed_task_keeps_its_hour_and_its_spelling() {
+        let (series, _) = tick(&repeating("DUE;TZID=Europe/Sofia:20261023T090000\r\nRRULE:FREQ=WEEKLY\r\n"), "UTC");
+        assert!(series.contains("DUE;TZID=Europe/Sofia:20261030T090000"), "{series}");
+        assert!(!series.contains("DTSTART"), "no start where there was none");
+
+        let (series, _) = tick(&repeating("DUE:20261005T090000Z\r\nRRULE:FREQ=DAILY\r\n"), "Europe/Sofia");
+        assert!(series.contains("DUE:20261006T090000Z"), "{series}");
+
+        let (series, _) = tick(&repeating("DUE:20261005T090000\r\nRRULE:FREQ=DAILY\r\n"), "Europe/Sofia");
+        assert!(series.contains("DUE:20261006T090000\r\n"), "floating stays floating: {series}");
+    }
+
+    /// The next occurrence has not been started: one marked in progress
+    /// moves on open, without the progress another app recorded.
+    #[test]
+    fn the_next_occurrence_starts_open() {
+        let (series, _) = tick(&repeating(
+            "DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=DAILY\r\nSTATUS:IN-PROCESS\r\nPERCENT-COMPLETE:40\r\n",
+        ), "UTC");
+        assert!(series.contains("STATUS:NEEDS-ACTION") && !series.contains("IN-PROCESS"), "{series}");
+        assert!(!series.contains("PERCENT-COMPLETE"), "{series}");
+    }
+
+    /// A start and a due an hour and a half apart move together.
+    #[test]
+    fn a_start_and_a_due_move_by_the_same_step() {
+        let (series, _) = tick(&repeating(
+            "DTSTART;TZID=Europe/Sofia:20261023T090000\r\nDUE;TZID=Europe/Sofia:20261023T103000\r\nRRULE:FREQ=WEEKLY\r\n",
+        ), "UTC");
+        assert!(series.contains("DTSTART;TZID=Europe/Sofia:20261030T090000"), "{series}");
+        assert!(series.contains("DUE;TZID=Europe/Sofia:20261030T103000"), "{series}");
+
+        let (series, _) = tick(&repeating("DTSTART:20261005T090000Z\r\nDUE:20261005T103000Z\r\nRRULE:FREQ=DAILY\r\n"), "UTC");
+        assert!(series.contains("DTSTART:20261006T090000Z") && series.contains("DUE:20261006T103000Z"), "{series}");
+
+        // Sofia leaves summer time on 25 October: the start keeps its 09:00,
+        // and a due written in UTC stays an hour and a half after it.
+        let (series, _) = tick(&repeating(
+            "DTSTART;TZID=Europe/Sofia:20261023T090000\r\nDUE:20261023T073000Z\r\nRRULE:FREQ=WEEKLY\r\n",
+        ), "UTC");
+        assert!(series.contains("DTSTART;TZID=Europe/Sofia:20261030T090000"), "{series}");
+        assert!(series.contains("DUE:20261030T083000Z"), "{series}");
+    }
+
+    /// The next occurrence is the one after the occurrence done, whatever
+    /// today is, and an excluded date is stepped over.
+    #[test]
+    fn the_next_occurrence_skips_an_excluded_date() {
+        let (series, _) = tick(&repeating(
+            "DUE;VALUE=DATE:20260101\r\nRRULE:FREQ=DAILY\r\nEXDATE;VALUE=DATE:20260102\r\n",
+        ), "UTC");
+        assert!(series.contains("DUE;VALUE=DATE:20260103"), "{series}");
+        assert!(series.contains("EXDATE;VALUE=DATE:20260102"), "the exclusion stays");
+    }
+
+    /// `COUNT` is what is left, and the excluded occurrence passed counts
+    /// too, as RFC 5545 counts it. With none left it is the last.
+    #[test]
+    fn count_goes_down_by_the_occurrences_passed() {
+        let (series, _) = tick(&repeating("DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=DAILY;COUNT=3;INTERVAL=1\r\n"), "UTC");
+        assert!(series.contains("DUE;VALUE=DATE:20261006"), "{series}");
+        assert!(series.contains("RRULE:FREQ=DAILY;COUNT=2;INTERVAL=1"), "{series}");
+        assert_eq!(series.matches("RRULE").count(), 1, "the old rule is replaced: {series}");
+
+        let (series, _) = tick(&repeating(
+            "DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEXDATE;VALUE=DATE:20261006\r\n",
+        ), "UTC");
+        assert!(series.contains("DUE;VALUE=DATE:20261007") && series.contains("COUNT=2"), "{series}");
+
+        let now = TICK_NOW.parse().unwrap();
+        for last in [
+            "DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=DAILY;COUNT=1\r\n",
+            "DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEXDATE;VALUE=DATE:20261006\r\n",
+            "DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=DAILY;UNTIL=20261005\r\n",
+        ] {
+            assert_eq!(complete_occurrence(&repeating(last), "s-1", "c-1", "UTC", now), Some(OccurrenceDone::Last), "{last}");
+        }
+    }
+
+    /// Only the series moves: the occurrences another app completed beside
+    /// it, and other tasks, stay where they are and out of the copy. The
+    /// copy keeps the time zones its dates need and no alarm; the series
+    /// keeps its alarm.
+    #[test]
+    fn the_copy_is_the_occurrence_alone() {
+        let (raw, done) = series_with_a_done_occurrence(false);
+        let alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT30M\r\nEND:VALARM\r\n";
+        let tz = "BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nEND:VTIMEZONE\r\n";
+        let other = "BEGIN:VTODO\r\nUID:t-2\r\nSUMMARY:Unrelated\r\nEND:VTODO\r\n";
+        let raw = raw
+            .replace("VERSION:2.0\r\n", &format!("VERSION:2.0\r\nMETHOD:PUBLISH\r\n{tz}{other}"))
+            .replace("STATUS:NEEDS-ACTION\r\nEND:VTODO", &format!("STATUS:NEEDS-ACTION\r\n{alarm}END:VTODO"));
+        let (series, copy) = tick(&raw, "UTC");
+
+        assert!(series.contains(done), "the completed occurrence is untouched");
+        assert!(series.contains("TRIGGER:-PT30M"), "the series keeps its alarm");
+        assert!(series.contains("UID:t-2"), "another task stays in its resource");
+        assert!(copy.contains("TZID:Europe/Berlin"), "{copy}");
+        for gone in ["TRIGGER", "UID:t-2", "RECURRENCE-ID", "UID:s-1", "METHOD"] {
+            assert!(!copy.contains(gone), "{gone} in the copy: {copy}");
+        }
+        assert_eq!(copy.matches("BEGIN:VTODO").count(), 1);
+    }
+
+    /// What this cannot move on with confidence it refuses, rather than
+    /// guess and end or corrupt the series.
+    #[test]
+    fn a_series_it_cannot_follow_is_refused() {
+        let now = TICK_NOW.parse().unwrap();
+        for props in [
+            "RRULE:FREQ=DAILY\r\n",
+            "DUE;VALUE=DATE:20261005\r\nRDATE;VALUE=DATE:20261009\r\n",
+            "DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=DAILY\r\nRRULE:FREQ=WEEKLY\r\n",
+            "DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=DAILY;COUNT=3\r\nRDATE;VALUE=DATE:20261009\r\n",
+            // Mondays and one Wednesday: moving the start to the Wednesday
+            // would make it repeat on Wednesdays.
+            "DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=WEEKLY\r\nRDATE;VALUE=DATE:20261007\r\n",
+            "DUE;VALUE=DATE:20261005\r\nRRULE:FREQ=SOMETIMES\r\n",
+            "DUE;VALUE=DATE:20261005\r\n",
+        ] {
+            assert_eq!(complete_occurrence(&repeating(props), "s-1", "c-1", "UTC", now), None, "{props}");
+        }
+        let occurrence_only = repeating("RECURRENCE-ID;VALUE=DATE:20261005\r\nDUE;VALUE=DATE:20261005\r\nRRULE:FREQ=DAILY\r\n");
+        assert_eq!(complete_occurrence(&occurrence_only, "s-1", "c-1", "UTC", now), None);
     }
 
     /// Timestamp-based CalDAV clients (including iCloudBridge) must see

@@ -13,7 +13,7 @@ import type { Task } from '../src/lib/tasks';
  */
 const task = (over: Partial<Task> = {}): Task => ({
   id: 1, calendarId: 1, summary: 'x', notes: null, dueMs: null, dueAllDay: true,
-  completed: false, status: 'needs-action', completedMs: null, calendar: 'Work', color: null, priority: 0, canWrite: true, ...over,
+  completed: false, status: 'needs-action', completedMs: null, calendar: 'Work', color: null, priority: 0, canWrite: true, repeats: false, ...over,
 });
 
 // A Monday, mid-morning: 2026-09-07 10:00 local.

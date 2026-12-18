@@ -787,6 +787,9 @@ pub struct TaskHit {
     pub list: String,
     pub list_id: i64,
     pub can_write: bool,
+    /// It repeats (#145): `tasks done` completes its current occurrence and
+    /// the task stays open with its next date.
+    pub repeats: bool,
 }
 
 /// What `omacal tasks` lists: the open tasks, and with `--all` also the last
@@ -816,6 +819,7 @@ pub(crate) fn task_json(row: &omacal_store::TaskRow, now_ms: i64, tz: &jiff::tz:
         list: row.calendar_summary.clone(),
         list_id: t.calendar_id,
         can_write: row.access_role != "reader",
+        repeats: crate::tasks::repeats(t),
     }
 }
 
@@ -936,10 +940,11 @@ pub(crate) fn task_lines(rows: &[&omacal_store::TaskRow], now_ms: i64, tz: &jiff
             None => "      ",
         };
         out.push(format!(
-            "{:>5}  [{mark}] {when}  {priority}  {}  ({})",
+            "{:>5}  [{mark}] {when}  {priority}  {}  ({}){}",
             t.id,
             t.summary.clone().unwrap_or_else(|| "(untitled)".into()),
             r.calendar_summary,
+            if crate::tasks::repeats(t) { "  (repeats)" } else { "" },
         ));
     }
     out
@@ -1560,6 +1565,26 @@ mod tests {
         for (line, mark) in lines.iter().zip(["[ ]", "[~]", "[x]", "[-]"]) {
             assert!(line.contains(&format!("  {mark} ")), "expected {mark} in: {line}");
         }
+    }
+
+    /// #145: a repeating task says so, in the JSON row and on its line, so
+    /// an agent knows `tasks done` will move it on rather than end it.
+    #[test]
+    fn a_repeating_task_says_so() {
+        let sofia = jiff::tz::TimeZone::get("Europe/Sofia").unwrap();
+        let now = at("2026-09-16T09:00:00Z");
+        let plain = stored_task(Some(at("2026-09-17T07:00:00Z")), "Europe/Sofia", false);
+        let mut weekly = plain.clone();
+        weekly.task.raw_ics = Some(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:u\r\nSUMMARY:Renew the domain\r\n\
+             DUE:20260917T070000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+                .into(),
+        );
+        assert_eq!(serde_json::to_value(task_json(&weekly, now, &sofia)).unwrap()["repeats"], true);
+        assert_eq!(serde_json::to_value(task_json(&plain, now, &sofia)).unwrap()["repeats"], false);
+        let lines = task_lines(&[&weekly, &plain], now, &sofia);
+        assert!(lines[0].ends_with("(Work)  (repeats)"), "{lines:?}");
+        assert!(lines[1].ends_with("(Work)"), "{lines:?}");
     }
 
     /// #222: plain `omacal tasks` lists what is open; `--all` adds the last

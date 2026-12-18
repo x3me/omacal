@@ -63,6 +63,10 @@ A task with a time **announces itself when it is due**, at the lead your phone
 set if it carries one. The Tasks pane holds the rest: what is outstanding,
 what is done, and which list each one is on.
 
+A **repeating task** made on your phone or in another app shows a ↻.
+Ticking it off completes that one occurrence, keeps it as a done task, and
+moves the task on to its next date. The last occurrence completes the task.
+
 ## It never emails people on your behalf
 
 Moving an event with guests asks first, and *without notifying* is the
