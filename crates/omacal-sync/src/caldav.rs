@@ -205,6 +205,37 @@ pub fn caldav_todo_to_stored(
     }
 }
 
+/// One row per UID, which is what the store keys a task by (#145).
+///
+/// A repeating task can come with occurrences another app completed, under
+/// the series' own UID with a `RECURRENCE-ID`, in the series' resource or in
+/// one of their own. The row is the series wherever it is, so the task stays
+/// on the open list with the series' own date, and it is the series'
+/// resource that an edit is written to. An occurrence whose series is not on
+/// the list is the only record of that task, and the first one stands for
+/// it. Otherwise the order the server sent is kept.
+fn one_row_per_task(found: Vec<(bool, omacal_store::StoredTask)>) -> Vec<omacal_store::StoredTask> {
+    let mut rows: Vec<omacal_store::StoredTask> = Vec::new();
+    let mut is_series: Vec<bool> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for (occurrence, row) in found {
+        match at.get(&row.uid) {
+            Some(&i) => {
+                if !is_series[i] && !occurrence {
+                    rows[i] = row;
+                    is_series[i] = true;
+                }
+            }
+            None => {
+                at.insert(row.uid.clone(), rows.len());
+                is_series.push(!occurrence);
+                rows.push(row);
+            }
+        }
+    }
+    rows
+}
+
 /// Cap expansion when checking whether a stored master still draws one slot.
 /// Normal rules produce a handful of occurrences over a two-day window; a
 /// dense rule truncates quickly and leaves the notice for the user to dismiss
@@ -456,8 +487,7 @@ pub async fn sync_caldav_calendar(
 
     if supports_tasks {
         let resources = client.todos(collection_url).await?;
-        let mut keep: Vec<String> = Vec::new();
-        let mut rows: Vec<omacal_store::StoredTask> = Vec::new();
+        let mut found: Vec<(bool, omacal_store::StoredTask)> = Vec::new();
         let mut skipped = 0usize;
         for res in &resources {
             // Skipped, and said so — the event branch's rule. Silently, a task
@@ -486,10 +516,11 @@ pub async fn sync_caldav_calendar(
                     &res.ics,
                     now_ms,
                 );
-                keep.push(row.uid.clone());
-                rows.push(row);
+                found.push((todo.occurrence, row));
             }
         }
+        let rows = one_row_per_task(found);
+        let keep: Vec<String> = rows.iter().map(|r| r.uid.clone()).collect();
         // One transaction for the list: one commit instead of one per task,
         // and a list replaced whole or not at all. The same guard as the
         // events above: a list whose sync was switched off while this fetch
@@ -1113,6 +1144,78 @@ mod tests {
         assert_eq!(out.skipped, 2, "the unreadable resource and the UID-less task are counted");
         let rows = omacal_store::tasks_for_ui(&pool, 0).await.unwrap();
         assert_eq!(rows.iter().map(|r| r.task.uid.as_str()).collect::<Vec<_>>(), vec!["t-1"]);
+    }
+
+    /// #145: one row per task, and for a repeating one it is the series.
+    /// Another app keeps an occurrence it completed under the series' own UID
+    /// (`RECURRENCE-ID`), in the series' resource or in one of its own. The
+    /// row used to be whichever came last, so a completed occurrence after
+    /// the series took the series off the open list. An occurrence whose
+    /// series is not on the list is still a task.
+    #[tokio::test]
+    async fn a_repeating_task_is_its_series_whatever_occurrences_come_with_it() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let series = |uid: &str| format!(
+            "BEGIN:VTODO\r\nUID:{uid}\r\nDUE;VALUE=DATE:20261005\r\nSUMMARY:Water the plants\r\n\
+             RRULE:FREQ=WEEKLY\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\n");
+        let done = |uid: &str| format!(
+            "BEGIN:VTODO\r\nUID:{uid}\r\nRECURRENCE-ID;VALUE=DATE:20260928\r\nDUE;VALUE=DATE:20260928\r\n\
+             SUMMARY:Water the plants\r\nSTATUS:COMPLETED\r\nCOMPLETED:20260928T090000Z\r\nEND:VTODO\r\n");
+        let cal = |body: String| format!("BEGIN:VCALENDAR\r\n{body}END:VCALENDAR\r\n");
+        let response = |href: &str, data: String| format!(
+            "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:getetag>\"1\"</d:getetag>\
+             <c:calendar-data>{data}</c:calendar-data></d:prop>\
+             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");
+        let multistatus = |body: String| format!(
+            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">{body}</d:multistatus>"#);
+
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(multistatus(
+                "<d:response><d:href>/tasks/</d:href><d:propstat><d:prop><cs:getctag>c1</cs:getctag></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>".into(),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("REPORT"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(multistatus(
+                // In one resource, the occurrence after the series.
+                response("/tasks/same.ics", cal(series("same") + &done("same")))
+                    // In two, the occurrence's first.
+                    + &response("/tasks/apart-done.ics", cal(done("apart")))
+                    + &response("/tasks/apart.ics", cal(series("apart")))
+                    // No series anywhere.
+                    + &response("/tasks/alone.ics", cal(done("alone"))),
+            )))
+            .mount(&server)
+            .await;
+
+        let pool = omacal_store::connect_memory().await.unwrap();
+        sqlx::query("INSERT INTO accounts (google_sub, email, created_at) VALUES ('s','e@x',0)")
+            .execute(&pool).await.unwrap();
+        let list = format!("{}/tasks/", server.uri());
+        sqlx::query(
+            "INSERT INTO calendars (account_id, google_id, summary, timezone, access_role,
+                                    supports_events, supports_tasks)
+             VALUES (1, ?1, 'Chores', 'UTC', 'owner', 0, 1)",
+        )
+        .bind(&list)
+        .execute(&pool).await.unwrap();
+
+        let client = omacal_caldav::CalDavClient::new(&server.uri(), "u", "p").unwrap();
+        let out = sync_caldav_calendar(&pool, &client, 1, &list, false, true, 0, 0, 0).await.unwrap();
+        assert_eq!(out.upserted, 3, "one row per task");
+
+        let rows = omacal_store::tasks_for_ui(&pool, 0).await.unwrap();
+        let row = |uid: &str| rows.iter().find(|r| r.task.uid == uid).unwrap_or_else(|| panic!("{uid} has a row")).task.clone();
+        for uid in ["same", "apart"] {
+            let t = row(uid);
+            assert_eq!(t.status, "needs-action", "{uid}: the series, still open");
+            assert!(t.caldav_href.as_deref().unwrap().ends_with(&format!("/{uid}.ics")), "{uid}: the series' own resource");
+        }
+        assert_eq!(row("alone").status, "completed", "an occurrence with no series is a task of its own");
     }
 
     /// A task list whose sync was switched off while its fetch ran writes
