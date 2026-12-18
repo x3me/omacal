@@ -196,7 +196,7 @@ The four worth knowing without following a link:
 - **A calendar's colour is local to omacal** and never reaches Google — your
   phone, the web UI and anyone else subscribed see what they always saw.
 - **Search** is `/`, titles only, nearest to today first, and only across the
-  calendars you display.
+  calendars you display. `location: office` searches locations instead.
 - **A drag never emails anybody by itself**; dropping an event with guests asks
   first, and not notifying is the default answer.
 

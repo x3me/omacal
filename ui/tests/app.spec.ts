@@ -4703,6 +4703,54 @@ test.describe('App', () => {
     await expect(search(page)).toContainText('Nothing matches');
   });
 
+  /** #267. The place is on the row, because the title is not what matched;
+   *  a row found by its title does not grow one. "Harbour cleanup" has the
+   *  word in its title only, so it belongs to the second half alone. */
+  test('location: finds events by where they are, and says where', async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('/');
+    await field(page).fill('location: harbour');
+    await expect(results(page)).toHaveCount(1);
+    await expect(results(page).first()).toContainText('Offsite');
+    await expect(results(page).first()).toContainText('Harbour Hall 12 Quay St');
+
+    await field(page).fill('offsite');
+    await expect(results(page)).toHaveCount(1);
+    await expect(results(page).first()).toContainText('Offsite');
+    await expect(results(page).first()).not.toContainText('Harbour Hall');
+
+    await field(page).fill('harbour');
+    await expect(results(page)).toHaveCount(1);
+    await expect(results(page).first()).toContainText('Harbour cleanup');
+
+    await field(page).fill('location: zzzz');
+    await expect(search(page)).toContainText('No event’s location matches “zzzz”.');
+  });
+
+  /** The one place search says what it takes. A prefix with nothing after it
+   *  has asked nothing yet, so it keeps the hint: "Nothing matches" there
+   *  would answer a question the user is still typing. */
+  test('the search hint stays until there is something to look for', async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('/');
+    const hint = search(page).getByTestId('search-hint');
+    await expect(hint).toContainText('location: office');
+
+    await field(page).fill('zzzz');
+    await expect(search(page)).toContainText('Nothing matches “zzzz”.');
+    await expect(hint).toHaveCount(0);
+
+    await field(page).fill('location:');
+    await expect(hint).toBeVisible();
+    await expect(search(page)).not.toContainText('matches');
+
+    await field(page).fill('board');
+    await expect(results(page)).toHaveCount(1);
+    await expect(hint).toHaveCount(0);
+    await field(page).fill('');
+    await expect(hint).toBeVisible();
+  });
+
   /**
    * **The race, driven deliberately.**
    *

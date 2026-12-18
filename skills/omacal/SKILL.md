@@ -23,6 +23,8 @@ omacal events show 41 --json         # ONE event whole (v0.7.4+): the guest
 omacal search quarterly review --json   # event AND task titles (v5.3+): events
                                      # nearest first, open tasks by due date;
                                      # --json answers {"events":[…],"tasks":[…]}
+omacal search "location: office" --json # events by their location instead
+                                     # (v6.20+); never tasks
 omacal calendars --json              # every calendar with ids; one with
                                      # supports_events false is a task list
                                      # and takes no events
@@ -71,7 +73,15 @@ WebCal, local): OmaCal emails nobody there, so there is no notify question to as
 is Google's model and says nothing reliable about who else sees a change. WebCal feeds are read-only
 subscriptions (Settings → Accounts → "Add WebCal account"); they never take writes, RSVPs, or tasks.
 
-`search`'s `events` carry `eventId`, `title`, `startMs`/`endMs` and
+`search` looks in titles. **`location: office` looks in event locations
+instead** (v6.20+), and answers no tasks, which have none. Only one prefix,
+only at the front; `title:` names the default, so `title:location: x` finds a
+title that begins "location:". The answer says how the query was read: `field`
+(`title` or `location`) and `term`. Before v6.20 the prefix is searched for as
+part of a title, so check `field` is there before trusting an empty answer.
+
+`search`'s `events` carry `eventId`, `title`, `location` (v6.20+, `null` when
+there is none), `startMs`/`endMs` and
 `allDayDate`: for an all-day event, its date (`2026-08-05`) in its own
 calendar's zone, `null` otherwise. **Use `allDayDate` for an all-day hit's
 day**, never `startMs` read in another zone, which can be a day out.

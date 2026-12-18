@@ -182,6 +182,12 @@ colour from then on, including when Google changes it.
 `/`, or the magnifier in the header. Titles only — not location, not
 description, not guests — so every result is explicable from what you typed.
 
+To search by place, say so: `location: office` finds the events whose location
+contains "office", and each result shows its location. Tasks have no location,
+so a place search has none in it. If a title itself begins with "location:",
+`title:location: …` finds it. `omacal search "location: office"` does the same
+from a terminal.
+
 Results are ordered by distance from today in **either** direction: a trip last
 month and a trip next month both beat one from four years ago. A recurring event
 is **one** result rather than one per occurrence, resolved to the occurrence

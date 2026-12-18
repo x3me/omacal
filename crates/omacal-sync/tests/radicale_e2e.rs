@@ -805,6 +805,7 @@ async fn the_calendar_list_follows_collections_made_and_deleted_after_connecting
 #[tokio::test]
 #[ignore = "needs a live Radicale"]
 async fn an_unrelated_edit_does_not_restore_a_pruned_occurrence() {
+    use omacal_core::search::Field;
     let base = base_url();
     let user = format!("omacal-retention-{}", std::process::id());
     mkcalendar(&base, &user, "work", "VEVENT").await;
@@ -826,7 +827,7 @@ async fn an_unrelated_edit_does_not_restore_a_pruned_occurrence() {
     let sync = |start, end, tick| omacal_sync::caldav::sync_caldav_calendar(
         &pool, &client, 1, &url, true, false, start, end, tick,
     );
-    let moved = || omacal_store::search_events(&pool, "Standup (moved)");
+    let moved = || omacal_store::search_events(&pool, Field::Title, "Standup (moved)");
     sync(wide, end, now).await.unwrap();
     assert_eq!(moved().await.unwrap().len(), 1);
     omacal_store::history::set_span(&pool, 6, now).await.unwrap();
@@ -834,8 +835,8 @@ async fn an_unrelated_edit_does_not_restore_a_pruned_occurrence() {
     client.put(&format!("{url}unrelated.ics"), EVENT, None).await.unwrap();
     sync(short + 1000, end + 1000, now + 1000).await.unwrap();
     assert!(moved().await.unwrap().is_empty());
-    assert_eq!(omacal_store::search_events(&pool, "Standup").await.unwrap().len(), 1, "the master stays");
-    assert_eq!(omacal_store::search_events(&pool, "Board sync").await.unwrap().len(), 1);
+    assert_eq!(omacal_store::search_events(&pool, Field::Title, "Standup").await.unwrap().len(), 1, "the master stays");
+    assert_eq!(omacal_store::search_events(&pool, Field::Title, "Board sync").await.unwrap().len(), 1);
     omacal_store::history::set_span(&pool, 24, now + 2000).await.unwrap();
     sync(wide + 2000, end + 2000, now + 2000).await.unwrap();
     assert_eq!(moved().await.unwrap().len(), 1, "widening restores the older occurrence");

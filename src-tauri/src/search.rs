@@ -1,10 +1,10 @@
 //! Search: the query half. The overlay is Task 2.
 //!
 //! Three layers, and the split is the same one `notify_loop` uses: the store
-//! answers *which events match* (`omacal_store::search_events` — titles, and
+//! answers *which events match* (`omacal_store::search_events` — one field, and
 //! only calendars the user displays), `omacal_core::search` answers *which
-//! occurrence and in what order* against a clock it is handed, and this file
-//! joins them. **Tasks are the fourth piece**: an open task has no
+//! field was asked for, which occurrence and in what order* against a clock it
+//! is handed, and this file joins them. **Tasks are the fourth piece**: an open task has no
 //! occurrence, so it is matched here in Rust and ordered by due date, and the
 //! two kinds travel as two arrays — see [`SearchResults`].
 //!
@@ -13,7 +13,7 @@
 //! search that could change an event would be a second way to do what the
 //! popover already does with every guard it has.
 
-use omacal_core::search::{by_distance, nearest, Hit};
+use omacal_core::search::{by_distance, nearest, parse, Field, Hit};
 use omacal_core::layout::Interval;
 use omacal_store::StoredEvent;
 use sqlx::SqlitePool;
@@ -31,6 +31,11 @@ use crate::AppState;
 /// them as two sections.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SearchResults {
+    /// How the query was read: the field it named, and the words looked for
+    /// in it. Read once, here, and carried out, so the overlay and the CLI
+    /// cannot each have their own idea of what a prefix is.
+    pub field: Field,
+    pub term: String,
     pub events: Vec<Hit>,
     pub tasks: Vec<TaskHit>,
 }
@@ -96,13 +101,18 @@ fn resolve(src: &StoredEvent, now_ms: i64) -> Interval {
 }
 
 /// Everything whose **title** contains `query`: events nearest first, open
-/// tasks by due date.
+/// tasks by due date. Or, for `location: office`, the events whose
+/// **location** contains it (#267).
+///
+/// **A location search has no tasks in it.** A task has no location, and one
+/// listed there would be a title match nobody asked for. It does have events
+/// with no title: they were found by where they are.
 ///
 /// `now_ms` is a parameter for the reason `due_reminders` takes one: "nearest
 /// today" is the whole of the event ordering, and a function that read a clock
 /// could not be tested against a fixed one.
 ///
-/// **Titles only, both kinds** (spec §2): an event's `summary`, and a
+/// **Titles unless another field is named, both kinds** (spec §2): an event's `summary`, and a
 /// task's `summary` with `None` handed to `matches_query` as the note — so a
 /// word in a task's note is not a match, exactly as a word in an event's
 /// description is not. Tasks appear only while they are **open** and on a
@@ -116,13 +126,15 @@ pub(crate) async fn search_impl(
 ) -> anyhow::Result<SearchResults> {
     // An empty query is not "match everything" — `LIKE '%%'` would return the
     // entire database, and the overlay asks on every keystroke including the
-    // one that empties the field.
-    let q = query.trim();
+    // one that empties the field. A prefix with nothing after it is the same
+    // question, which is why this is asked after the prefix is read.
+    let (field, q) = parse(query);
+    let term = q.to_string();
     if q.is_empty() {
-        return Ok(SearchResults { events: Vec::new(), tasks: Vec::new() });
+        return Ok(SearchResults { field, term, events: Vec::new(), tasks: Vec::new() });
     }
 
-    let rows = omacal_store::search_events(pool, q).await?;
+    let rows = omacal_store::search_events(pool, field, q).await?;
     let mut events: Vec<Hit> = rows
         .iter()
         .map(|src| {
@@ -136,10 +148,14 @@ pub(crate) async fn search_impl(
                 all_day_date: src
                     .is_all_day
                     .then(|| crate::write::date_in_zone(iv.start_ms, &src.calendar_timezone)),
+                location: src.location.clone(),
             }
         })
         .collect();
     by_distance(&mut events, now_ms);
+    if field == Field::Location {
+        return Ok(SearchResults { field, term, events, tasks: Vec::new() });
+    }
 
     // The zone a task's "late" is read in; the same `TimeZone::system()` the
     // CLI's own `tasks` read uses, and the window ignores the formatted `due`
@@ -161,7 +177,7 @@ pub(crate) async fn search_impl(
             .cmp(&(b.due_ms.is_none(), b.due_ms.unwrap_or(0), b.summary.as_str()))
     });
 
-    Ok(SearchResults { events, tasks })
+    Ok(SearchResults { field, term, events, tasks })
 }
 
 #[tauri::command]
@@ -297,6 +313,91 @@ mod tests {
         insert(&pool, &e).await;
 
         assert!(events(&pool, "board").await.is_empty());
+    }
+
+    fn located(cal: i64, gid: &str, title: &str, place: &str, start_ms: i64) -> StoredEvent {
+        StoredEvent { location: Some(place.into()), ..row(cal, gid, title, start_ms) }
+    }
+
+    /// #267: a named field is searched, and only that one. The event with the
+    /// word in its title is the half that would survive matching either.
+    #[tokio::test]
+    async fn a_location_query_matches_the_place_and_not_the_title() {
+        let pool = pool_with_two_calendars().await;
+        insert(&pool, &located(1, "a", "Standup", "Main Office, floor 2", NOW + DAY)).await;
+        insert(&pool, &row(1, "b", "Office party", NOW + DAY)).await;
+
+        for q in ["location: office", "location:office", "LOCATION: main OFFICE"] {
+            let hits = events(&pool, q).await;
+            assert_eq!(hits.len(), 1, "query {q:?}");
+            assert_eq!(hits[0].title, "Standup");
+            assert_eq!(hits[0].location.as_deref(), Some("Main Office, floor 2"));
+        }
+        let by_title = events(&pool, "title: office").await;
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].title, "Office party");
+    }
+
+    /// The way to a title the prefix would otherwise have taken.
+    #[tokio::test]
+    async fn a_title_that_begins_with_the_prefix_can_still_be_found() {
+        let pool = pool_with_two_calendars().await;
+        insert(&pool, &row(1, "a", "Location: scouting day", NOW + DAY)).await;
+
+        assert!(events(&pool, "location: scouting").await.is_empty());
+        assert_eq!(events(&pool, "title:location: scouting").await.len(), 1);
+    }
+
+    /// Each of these is what somebody has typed on the way to a real query.
+    #[tokio::test]
+    async fn a_prefix_with_nothing_after_it_finds_nothing() {
+        let pool = pool_with_two_calendars().await;
+        insert(&pool, &located(1, "a", "Standup", "Main Office", NOW + DAY)).await;
+        insert_task(&pool, &task(1, "t", "Book the office", "needs-action", None)).await;
+
+        for q in ["location:", "location:  ", "title:", "Title: "] {
+            let found = search_impl(&pool, q, NOW).await.unwrap();
+            assert!(found.events.is_empty() && found.tasks.is_empty(), "query {q:?}");
+            assert_eq!(found.term, "", "query {q:?}");
+        }
+    }
+
+    /// A task has no location, so one here could only be a title match. The
+    /// same words without the prefix do find it, or this would pass on a task
+    /// nothing finds.
+    #[tokio::test]
+    async fn a_location_query_finds_no_tasks() {
+        let pool = pool_with_two_calendars().await;
+        insert_task(&pool, &task(1, "t", "Book the office", "needs-action", None)).await;
+
+        assert!(tasks(&pool, "location: office").await.is_empty());
+        assert_eq!(tasks(&pool, "office").await.len(), 1);
+    }
+
+    /// Found by where it is, so having no title is no reason to leave it out.
+    #[tokio::test]
+    async fn an_untitled_event_is_found_by_its_place() {
+        let pool = pool_with_two_calendars().await;
+        let mut e = located(1, "a", "", "Main Office", NOW + DAY);
+        e.summary = None;
+        insert(&pool, &e).await;
+
+        let hits = events(&pool, "location: office").await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "(no title)");
+    }
+
+    /// The ordering and the hidden calendar hold for a location as they do for
+    /// a title.
+    #[tokio::test]
+    async fn a_location_query_is_nearest_first_and_skips_hidden_calendars() {
+        let pool = pool_with_two_calendars().await;
+        insert(&pool, &located(1, "far", "Far", "Main Office", NOW + 40 * DAY)).await;
+        insert(&pool, &located(1, "past", "Past", "Main Office", NOW - 2 * DAY)).await;
+        insert(&pool, &located(2, "hid", "Hidden", "Main Office", NOW + HOUR)).await;
+
+        let hits = events(&pool, "location: office").await;
+        assert_eq!(hits.iter().map(|h| h.title.as_str()).collect::<Vec<_>>(), ["Past", "Far"]);
     }
 
     /// **Spec §5, both halves in one query.** The absence alone would pass
@@ -553,7 +654,10 @@ mod tests {
         let results = search_impl(&pool, "board", NOW).await.unwrap();
         let v = serde_json::to_value(&results).unwrap();
 
+        assert_eq!(v["field"], "title", "how the query was read");
+        assert_eq!(v["term"], "board");
         assert!(v["events"].is_array(), "events under its own key");
+        assert!(v["events"][0].as_object().unwrap().contains_key("location"));
         assert!(v["tasks"].is_array(), "tasks under its own key");
         for key in [
             "id", "summary", "notes", "due", "dueMs", "dueAllDay",

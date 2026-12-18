@@ -1242,6 +1242,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_changed_old_google_event_stays_out_of_search_after_shrinking() {
+        use omacal_core::search::Field;
         let server = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)
             .set_body_json(one_event_body("token"))).mount(&server).await;
@@ -1251,16 +1252,16 @@ mod tests {
         let (wide, end) = omacal_store::history::history_window(now, 24);
         let (short, _) = omacal_store::history::history_window(now, 6);
         sync_calendar(&pool, &client, 1, "primary", wide, end).await.unwrap();
-        assert_eq!(omacal_store::search_events(&pool, "Standup").await.unwrap().len(), 1);
+        assert_eq!(omacal_store::search_events(&pool, Field::Title, "Standup").await.unwrap().len(), 1);
         omacal_store::history::set_span(&pool, 6, now).await.unwrap();
         sync_calendar(&pool, &client, 1, "primary", short + 1000, end + 1000).await.unwrap();
-        assert!(omacal_store::search_events(&pool, "Standup").await.unwrap().is_empty());
+        assert!(omacal_store::search_events(&pool, Field::Title, "Standup").await.unwrap().is_empty());
         assert!(server.received_requests().await.unwrap()[1].url.query().unwrap().contains("syncToken=token"));
 
         omacal_store::history::set_span(&pool, 24, now).await.unwrap();
         let fetch = || sync_calendar(&pool, &client, 1, "primary", wide, end);
         assert!(fetch().await.unwrap().did_full_resync);
-        assert_eq!(omacal_store::search_events(&pool, "Standup").await.unwrap().len(), 1);
+        assert_eq!(omacal_store::search_events(&pool, Field::Title, "Standup").await.unwrap().len(), 1);
         assert_eq!(omacal_store::history::displayed_window(&pool, (wide, end)).await.unwrap(), (wide, end));
         assert!(!fetch().await.unwrap().did_full_resync, "the restored range is now incremental");
     }

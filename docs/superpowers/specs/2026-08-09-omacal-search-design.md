@@ -30,6 +30,13 @@ here. Recorded so the choice does not have to be re-argued.
 Case-insensitive substring. No operators, no quoting, no fuzzy matching — a
 query language nobody asked for is worse than a plain match.
 
+**Amended 2026-12-17 (#267): a field can be named.** `location: office` looks in
+locations. It was asked for, and it keeps the reason above: a plain query still
+looks in titles alone, so a place appears only to somebody who asked for a
+place, and the result says which one. One prefix, at the front, is the whole of
+it. `title:` is the default said out loud. There is still no combining, no
+quoting and no searching two fields at once.
+
 ## 3. One result per event, not per occurrence
 
 A weekly standup is one row and hundreds of occurrences. Searching *standup*
@@ -93,5 +100,6 @@ wherever "nearest today" is computed, exactly as `due_reminders` takes `now_ms`.
 
 ## 9. Not in this pass
 
-Searching location, description or guests — §2. Search history. Saved searches.
-Jumping to a result without moving the calendar. Any query syntax.
+Searching description or guests — §2. Search history. Saved searches.
+Jumping to a result without moving the calendar. Any query syntax beyond the one
+prefix §2 was amended to allow.

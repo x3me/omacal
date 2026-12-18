@@ -4,7 +4,7 @@
   import { dateFormat } from './date.svelte';
   import { onMount } from 'svelte';
   import { escapeCloses } from './dismiss.svelte';
-  import { search, type SearchResults, type TaskHit, type Pick } from './search';
+  import { noResults, search, type SearchResults, type TaskHit, type Pick } from './search';
 
   /** What choosing a result hands up. The two kinds land differently — an
    *  event on the calendar's popover, a task in the Tasks pane — so the kind
@@ -22,7 +22,7 @@
   } = $props();
 
   let query = $state('');
-  let result = $state<SearchResults>({ events: [], tasks: [] });
+  let result = $state<SearchResults>(noResults());
   let error = $state<string | null>(null);
   let fieldEl: HTMLInputElement | undefined = $state();
 
@@ -49,7 +49,7 @@
   async function run(q: string) {
     const mine = ++issued;
     if (q.trim() === '') {
-      result = { events: [], tasks: [] };
+      result = noResults();
       error = null;
       return;
     }
@@ -64,7 +64,7 @@
       active = -1;
     } catch (e) {
       if (mine !== issued) return;
-      result = { events: [], tasks: [] };
+      result = noResults();
       error = String(e);
     }
   }
@@ -104,7 +104,10 @@
   /** The headings name a kind only when there is another to tell it from: one
    *  section needs no label, two do. */
   const sectioned = $derived(hasEvents && hasTasks);
-  const empty = $derived(query.trim() !== '' && !hasEvents && !hasTasks);
+  /** Nothing has been asked yet: an empty field, or a prefix with nothing
+   *  after it. The one place the panel can say what it takes. */
+  const unasked = $derived(result.term === '');
+  const byPlace = $derived(result.field === 'location');
 
   /** The day a result names: an all-day one's own date, read in its
    *  calendar's zone by the backend (`allDayDate`), as local midnight here;
@@ -152,9 +155,11 @@
 
   {#if error}
     <p class="err" data-testid="search-error">{error}</p>
-  {:else if empty}
-    <p class="none">Nothing matches “{query.trim()}”.</p>
-  {:else if hasEvents || hasTasks}
+  {:else if unasked}
+    <p class="none" data-testid="search-hint">Type <b>location:</b> to search by place, as in <b>location: office</b>.</p>
+  {:else if !hasEvents && !hasTasks}
+    <p class="none">{byPlace ? 'No event’s location matches' : 'Nothing matches'} “{result.term}”.</p>
+  {:else}
     <div id="search-results" role="listbox" aria-label="Results">
     {#if hasEvents}
       <section class="sec">
@@ -166,7 +171,7 @@
                       class:active={active === i}
                       onclick={() => onpick({ kind: 'event', hit: h })}>
                 <b>{h.title}</b>
-                <em>{when(hitDayMs(h))}</em>
+                <em>{when(hitDayMs(h))}{#if byPlace && h.location}{' · '}{h.location}{/if}</em>
               </button>
             </li>
           {/each}
@@ -227,9 +232,14 @@
          border-radius: 6px; padding: 6px 10px; color: var(--text); }
   .hit:hover, .hit:focus-visible, .hit.active { background: color-mix(in srgb, var(--text) 7%, transparent); }
   .hit b { font-size: 12px; font-weight: 600; letter-spacing: -.01em; }
-  .hit em { font-style: normal; font-size: 10px; color: var(--muted); }
+  /* Two lines at most, broken anywhere: a location can be a joining link with
+     no space in it, or an address and the directions to it. */
+  .hit em { font-style: normal; font-size: 10px; color: var(--muted); overflow-wrap: anywhere;
+            display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+            overflow: hidden; }
 
   .none, .err { font-size: 11px; margin: 0; padding: 10px 14px; }
   .none { color: var(--muted); }
+  .none b { font-weight: 600; color: var(--text); }
   .err { color: var(--error); }
 </style>
