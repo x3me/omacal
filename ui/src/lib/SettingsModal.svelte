@@ -14,7 +14,7 @@
   import TimezoneSelect from './TimezoneSelect.svelte';
   import { calendarColor, offerableCalendarId, writableCalendars, type Calendar } from './calendars';
   import { connectCaldav } from './tasks';
-  import { ICLOUD_BASE, listAccounts, signOut, subscribeWebcal, type Account } from './accounts';
+  import { ICLOUD_BASE, listAccounts, replacedServer, signOut, subscribeWebcal, type Account } from './accounts';
   import {
     getSettings, setSetting, setDisplayTimezone, setWeatherLocation, listTimezones,
     minutesOf, msOfMinutes, DEFAULT_VIEW_OPTIONS, START_ON_LOGIN_OPTIONS, HISTORY_SPAN_OPTIONS,
@@ -797,6 +797,10 @@
    *  said so. */
   let reconnecting = $state<string | null>(null);
   let caldavPasswordField = $state<HTMLInputElement | null>(null);
+  /** The server this connection would replace, for the form to say so. */
+  const replaces = $derived(caldavForm === null
+    ? null
+    : replacedServer(accountRows ?? [], caldavEmail, caldavForm === 'icloud' ? ICLOUD_BASE : caldavUrl));
 
   function openReconnect(row: Account) {
     note = null;
@@ -2220,6 +2224,19 @@
                 Plain http is accepted only for a server on this machine or
                 your own network — the password travels unencrypted, so a
                 server reachable from the internet needs https.
+              </p>
+            {/if}
+            <!-- Also before the attempt: there is one account per email, so
+                 this is the last moment the first server's calendars are
+                 still here. -->
+            {#if replaces !== null}
+              <p class="hint" data-testid="caldav-replaces">
+                {caldavEmail.trim()} is connected to {replaces} now. This
+                replaces it: calendars that are only there leave OmaCal.
+                Nothing is deleted on that server.
+                {#if reconnecting === null && caldavForm === 'caldav'}
+                  To keep both, use another account name here.
+                {/if}
               </p>
             {/if}
             <div class="provider-row">
