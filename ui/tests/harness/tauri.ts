@@ -26,7 +26,7 @@ import type { TemperatureUnit } from '../../src/lib/temperature';
 import { sliceWeek } from '../../src/lib/weekwindow';
 import {
   labelledWeek, weekLabel, APP_FIVE_MIN_AGO, APP_NOW, APP_SERIES_ID, APP_SERIES_OCCURRENCE,
-  LOCAL_TASK_LIST, TASK_LISTS, TASKS, VISIBILITY_TASKS, TIMED_TASK, MANY_OVERDUE, DONE_HISTORY, IMPORT_PLANS,
+  LOCAL_TASK_LIST, TASK_LISTS, TASKS, VISIBILITY_TASKS, TIMED_TASK, MANY_OVERDUE, DONE_HISTORY, IMPORT_PLANS, REPEATING_TASK,
   APP_ONE_OFF_ID, APP_ONE_OFF_START, APP_GUESTS_ID, APP_SOLO_SERIES_ID,
   POPOVER_DETAILS, busyDayMonth,
   appWritableWeek, APP_WRITE_CALENDARS, APP_WEATHER, CREATED_DETAIL, crossZoneWeek,
@@ -349,7 +349,7 @@ const harness: Harness = {
     doneHistory = Array.from({ length: n }, (_, i) => ({
       id: 5000 + i, calendarId: 1, summary: `Old chore ${i + 1}`, notes: null, dueMs: null,
       dueAllDay: true, completed: true, status: 'completed', completedMs: midnight - (i + 1) * 86_400_000 + 3_600_000,
-      calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true,
+      calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true, repeats: false,
     }));
   },
   failNextCreate(message) {
@@ -853,6 +853,19 @@ type StubSettings = {
 let taskRows: typeof TASKS = [...TASKS];
 /** Done before `list_tasks`' week: reached only through the Done search. */
 let doneHistory: typeof TASKS = [...DONE_HISTORY];
+/** `tasks::tick_occurrence` (#145): a repeating task stays open a week on,
+ *  and the occurrence done is a completed row of its own. False for any
+ *  other task, which completes as before. */
+function tickOccurrence(id: number): boolean {
+  const series = taskRows.find((t) => t.id === id && t.repeats && !t.completed);
+  if (!series) return false;
+  const copy = {
+    ...series, id: 9_000 + taskRows.length, repeats: false,
+    completed: true, status: 'completed' as const, completedMs: Date.now(),
+  };
+  taskRows = [...taskRows.map((t) => (t === series ? { ...t, dueMs: t.dueMs! + 7 * 86_400_000 } : t)), copy];
+  return true;
+}
 /** The stub's task lists. Mutable because an install can now make one
  *  (`create_local_task_list`), and `__harness.noTaskLists()` starts with
  *  none — the Google-only install the button exists for. */
@@ -1076,6 +1089,7 @@ export function installTauriStub(scenario: string): Harness {
   // The default week, with a task due at an hour beside its one meeting.
   if (scenario === 'timed-task') taskRows = [...TASKS, TIMED_TASK];
   if (scenario === 'many-tasks') taskRows = [...TASKS, ...MANY_OVERDUE];
+  if (scenario === 'repeating-task') taskRows = [...TASKS, REPEATING_TASK];
   if (scenario === 'task-visibility') taskRows = [...VISIBILITY_TASKS];
   // Task lists from a CalDAV server that publishes no colour: `color_hex`
   // null on the calendar, the list and every task.
@@ -1288,7 +1302,7 @@ export function installTauriStub(scenario: string): Harness {
                 due: t.dueMs === null ? null : new Date(t.dueMs).toISOString(),
                 dueMs: t.dueMs, dueAllDay: t.dueAllDay,
                 overdue: false, completed: t.completed,
-                list: t.calendar, listId: t.calendarId, canWrite: t.canWrite,
+                list: t.calendar, listId: t.calendarId, canWrite: t.canWrite, repeats: t.repeats,
               }));
         const results = { field, term: q, events, tasks };
         if (holdSearchOnce) {
@@ -1770,7 +1784,7 @@ export function installTauriStub(scenario: string): Harness {
           notes: null, dueMs: (args.dueMs as number | null) ?? null, dueAllDay: args.dueAllDay !== false,
           completed: false, status: 'needs-action', completedMs: null,
           calendar: list.name, color: list.color,
-          priority: (args.priority as number) ?? 0, canWrite: true,
+          priority: (args.priority as number) ?? 0, canWrite: true, repeats: false,
         }];
         return taskRows;
       }
@@ -1784,6 +1798,9 @@ export function installTauriStub(scenario: string): Harness {
         // Reopening an old one brings it back into the list, as the
         // backend's does: it is open again, and open tasks are all listed.
         const old = doneHistory.find((t) => t.id === args.id);
+        // `tasks::tick_occurrence` (#145): a repeating task stays open a week
+        // on, and the occurrence done is a completed row of its own.
+        if (on && tickOccurrence(args.id as number)) return taskRows;
         if (old) {
           doneHistory = doneHistory.filter((t) => t.id !== args.id);
           taskRows = [...taskRows, stamp(old)];

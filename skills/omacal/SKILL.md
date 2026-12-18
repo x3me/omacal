@@ -88,7 +88,7 @@ day**, never `startMs` read in another zone, which can be a day out.
 
 `search`'s `tasks` (v5.3+) are `omacal tasks --json`'s own row shape (`id`,
 `summary`, `notes`, `due`, `dueMs`, `dueAllDay`, `overdue`, `completed`,
-`status`, `list`, `listId`, `canWrite`) for **open** tasks whose title matches, due
+`status`, `list`, `listId`, `canWrite`, `repeats`) for **open** tasks whose title matches, due
 first and undated last. A task has no occurrence, so there is no `startMs` on
 those rows — do not look for one.
 
@@ -98,13 +98,26 @@ A task row's `status` (v6.11+) is its own state: `needs-action`,
 `omacal tasks` list the marks are `[ ]` open, `[~]` in progress, `[x]` done
 and `[-]` cancelled.
 
+A task row's `repeats` (v6.20+) is true for a repeating task, and its
+`omacal tasks` line ends `(repeats)`. **`tasks done` on one completes its
+current occurrence only**: the task keeps its id and stays open, due on its
+next date, and the occurrence done becomes a completed task of its own (a
+new id, in `tasks --all`). Read the next date from `omacal tasks`; do not
+tell the user the task is gone. The next date is the one after the
+occurrence done, not after today, so a daily task left for three days is
+still late after one tick. The last occurrence completes the task itself. A
+series OmaCal cannot follow (no date, any `RDATE`, two rules) is refused
+with the reason, and a repeating task still cannot be cancelled. Before
+v6.20 every tick on a repeating task was refused.
+
 ## Writing (requires the app to be running; omacal v0.7+)
 
 ```bash
 omacal tasks add "Renew the domain" --due 2026-09-11 --json
 omacal tasks add "Call the bank" --due 2026-09-11 --at 10:00 --list 3 --json
 omacal tasks add "Milk" --list Groceries --json   # a list by name (v4.5+)
-omacal tasks done 41 --json          # and `reopen 41` to put it back
+omacal tasks done 41 --json          # and `reopen 41` to put it back; on a
+                                     # repeating task, this occurrence (v6.20+)
 omacal tasks add "Call the bank" --priority high --json
 omacal tasks edit 41 --due 2026-09-14 --json
 omacal tasks edit 41 --due none --json     # clears the date; `--at none` keeps

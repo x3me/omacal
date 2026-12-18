@@ -35,6 +35,9 @@ pub struct TaskVm {
     /// False on read-only lists and in demo mode; the checkbox renders
     /// disabled rather than pretending.
     pub can_write: bool,
+    /// It repeats (#145): a tick completes the current occurrence and the
+    /// task moves on to its next date.
+    pub repeats: bool,
 }
 
 /// How far back completed tasks stay visible: a week, matching the feed's
@@ -101,7 +104,13 @@ pub(crate) fn to_vm(row: &omacal_store::TaskRow, demo: bool) -> TaskVm {
         color: row.color_hex.clone(),
         priority: row.task.priority,
         can_write: !demo && row.access_role != "reader",
+        repeats: repeats(&row.task),
     }
+}
+
+/// Whether a stored task repeats, read from its own resource (#145).
+pub(crate) fn repeats(task: &omacal_store::StoredTask) -> bool {
+    task.raw_ics.as_deref().is_some_and(|raw| omacal_caldav::todo_repeats(raw, &task.uid))
 }
 
 #[tauri::command]
@@ -199,12 +208,18 @@ async fn set_status_impl(state: &AppState, id: i64, status: &str) -> anyhow::Res
         .await?
         .ok_or_else(|| anyhow::anyhow!(TASK_GONE))?;
     let raw = task.raw_ics.as_deref().ok_or_else(|| anyhow::anyhow!("task has no resource"))?;
-    // Completing or cancelling a series ends it for every client, so both
-    // are refused. Reopening and "in progress" end nothing: a series
+    // Completing a series would end it for every client, so a tick
+    // completes its current occurrence and moves it on (#145); only the last
+    // occurrence falls through to completing the task itself. Cancelling is
+    // still refused. Reopening and "in progress" end nothing: a series
     // someone completed elsewhere is exactly what reopening it restores.
     if omacal_caldav::todo_repeats(raw, &task.uid) {
         match status {
-            "completed" => anyhow::bail!(TASK_REPEATS),
+            "completed" => {
+                if tick_occurrence(state, &task, raw).await? {
+                    return Ok(());
+                }
+            }
             "cancelled" => anyhow::bail!(TASK_REPEATS_CANCEL),
             _ => {}
         }
@@ -237,6 +252,96 @@ async fn set_status_impl(state: &AppState, id: i64, status: &str) -> anyhow::Res
     .await?;
     crate::upcoming::refresh_soon(state.pool.clone(), state.demo);
     Ok(())
+}
+
+/// Ticks off the current occurrence of a repeating task (#145): a completed
+/// copy of it, and the series moved on to its next date. See
+/// [`omacal_caldav::complete_occurrence`] for how the next date is found.
+///
+/// `Ok(false)` is the last occurrence, for the caller to complete the task
+/// itself. A series it cannot follow is refused with [`TASK_REPEATS`] before
+/// anything is written.
+async fn tick_occurrence(
+    state: &AppState,
+    task: &omacal_store::StoredTask,
+    raw: &str,
+) -> anyhow::Result<bool> {
+    let cal_tz: String = sqlx::query_scalar("SELECT timezone FROM calendars WHERE id = ?1")
+        .bind(task.calendar_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let copy_uid = uuid::Uuid::new_v4().to_string();
+    let now = jiff::Timestamp::from_millisecond(crate::now_ms())?;
+    let (series, copy) = match omacal_caldav::complete_occurrence(raw, &task.uid, &copy_uid, &cal_tz, now) {
+        None => anyhow::bail!(TASK_REPEATS),
+        Some(omacal_caldav::OccurrenceDone::Last) => return Ok(false),
+        Some(omacal_caldav::OccurrenceDone::MovedOn { series, copy }) => (series, copy),
+    };
+
+    let written = match task_home(state, task.calendar_id).await? {
+        TaskHome::Device => TickWritten::default(),
+        TaskHome::Server(client, collection_url) => {
+            let href = task.caldav_href.as_deref().ok_or_else(|| anyhow::anyhow!("task has no href"))?;
+            write_tick(&client, &collection_url, href, task.etag.as_deref(), &series, &copy, &copy_uid).await?
+        }
+    };
+
+    let now_ms = crate::now_ms();
+    let row = |ics: &str, uid: &str, href: Option<String>, etag: Option<String>| -> anyhow::Result<omacal_store::StoredTask> {
+        let root = omacal_caldav::parse(ics).ok_or_else(|| anyhow::anyhow!("could not read the task back"))?;
+        let todo = omacal_caldav::todos_in(&root)
+            .into_iter()
+            .find(|t| t.uid == uid && !t.occurrence)
+            .ok_or_else(|| anyhow::anyhow!("could not read the task back"))?;
+        let mut stored = omacal_sync::caldav::caldav_todo_to_stored(
+            &todo, task.calendar_id, &cal_tz, "", etag.as_deref(), ics, now_ms,
+        );
+        stored.caldav_href = href;
+        Ok(stored)
+    };
+    let copy_row = row(&copy, &copy_uid, written.copy_href, written.copy_etag)?;
+    let series_row = row(&series, &task.uid, task.caldav_href.clone(), written.series_etag)?;
+    let mut tx = state.pool.begin().await?;
+    omacal_store::upsert_task(&mut *tx, &copy_row).await?;
+    omacal_store::upsert_task(&mut *tx, &series_row).await?;
+    tx.commit().await?;
+    crate::upcoming::refresh_soon(state.pool.clone(), state.demo);
+    Ok(true)
+}
+
+/// Where a tick's two resources went: the copy's href and etag, and the
+/// series' new etag. All `None` on this device, where nothing is addressed.
+#[derive(Debug, Default)]
+struct TickWritten {
+    copy_href: Option<String>,
+    copy_etag: Option<String>,
+    series_etag: Option<String>,
+}
+
+/// The two PUTs a tick makes: the completed copy first, as a new resource,
+/// then the series, guarded by the etag the row holds. A series the server
+/// refuses (changed elsewhere since it was read) takes its copy back with
+/// it, or the next tick would record that occurrence done a second time.
+async fn write_tick(
+    client: &omacal_caldav::CalDavClient,
+    collection_url: &str,
+    series_href: &str,
+    series_etag: Option<&str>,
+    series: &str,
+    copy: &str,
+    copy_uid: &str,
+) -> anyhow::Result<TickWritten> {
+    let copy_href = format!("{}/{copy_uid}.ics", collection_url.trim_end_matches('/'));
+    let copy_etag = put_task(client, &copy_href, copy, Written::New).await?;
+    match put_task(client, series_href, series, Written::Existing(series_etag)).await {
+        Ok(series_etag) => Ok(TickWritten { copy_href: Some(copy_href), copy_etag, series_etag }),
+        Err(e) => {
+            if let Err(undo) = client.delete(&copy_href, copy_etag.as_deref()).await {
+                tracing::warn!(error = %undo, "a repeating task's completed copy could not be taken back");
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Edits a task: its title, its due date and its note, in one write.
@@ -572,9 +677,6 @@ pub(crate) const TASK_ON_BOTH_LISTS: &str =
     "The task is now on the list you chose, but OmaCal could not take it off the \
      old one — it is on both. Delete the copy on the old list.";
 pub(crate) const TASK_GONE: &str = "that task is no longer here";
-/// A tick on a repeating task (#145). OmaCal can only complete the whole
-/// VTODO, and `STATUS:COMPLETED` on a series ends it for every client, so it
-/// refuses before writing and says where the tick can be made instead.
 /// A status the store does not know (#222). The four it does are the JSON's.
 pub(crate) const TASK_STATUS_UNKNOWN: &str =
     "Use needs-action, in-process, completed or cancelled.";
@@ -582,8 +684,12 @@ pub(crate) const TASK_STATUS_UNKNOWN: &str =
 pub(crate) const TASK_REPEATS_CANCEL: &str =
     "This task repeats, and OmaCal cannot cancel a single occurrence yet — \
      cancelling it here would cancel the whole series, so nothing was changed.";
+/// A tick on a repeating task OmaCal cannot move on (#145): no date, only
+/// `RDATE`s, or a rule it does not read. `STATUS:COMPLETED` on the series
+/// would end it for every client, so it refuses before writing and says
+/// where the tick can be made instead.
 pub(crate) const TASK_REPEATS: &str =
-    "This task repeats, and OmaCal cannot complete a single occurrence yet — \
+    "This task repeats in a way OmaCal cannot follow yet — \
      completing it here would end the whole series, so nothing was changed. \
      Tick it off in the app that made it.";
 /// `list_name`'s three refusals. Named so they can be allow-listed: each
@@ -1037,42 +1143,129 @@ mod tests {
         assert!(omacal_store::task_by_id(&pool, id).await.unwrap().is_none());
     }
 
-    /// #145: a tick on a repeating task would write `STATUS:COMPLETED` on the
-    /// series and end it for every client, so it is refused before anything
-    /// is written. Reopening one completed elsewhere is not refused — that
-    /// restores the series.
+    /// A repeating task stored on `list` as `raw`, the way a sync stores it.
+    async fn store_raw(pool: &sqlx::SqlitePool, list: i64, href: Option<&str>, raw: &str) -> i64 {
+        let root = omacal_caldav::parse(raw).unwrap();
+        let todo = omacal_caldav::todos_in(&root).into_iter().find(|t| !t.occurrence).unwrap();
+        let mut row = omacal_sync::caldav::caldav_todo_to_stored(&todo, list, "Europe/Sofia", "", None, raw, 0);
+        row.caldav_href = href.map(str::to_string);
+        omacal_store::upsert_task(pool, &row).await.unwrap()
+    }
+
+    fn weekly(status: &str, rule: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:weekly\r\nSUMMARY:Water the plants\r\n\
+                 DTSTART;VALUE=DATE:20261005\r\nDUE;VALUE=DATE:20261005\r\n\
+                 {rule}\r\nSTATUS:{status}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n")
+    }
+
+    /// The day a stored all-day due names, in the list's zone.
+    fn due_day(t: &omacal_store::StoredTask) -> String {
+        due_date(t.due_utc.unwrap(), t.due_tz.as_deref()).to_string()
+    }
+
+    /// #145: a tick on a repeating task completes the occurrence and moves
+    /// the series on. The task stays open, due a week later, and the
+    /// occurrence done is a task of its own on the Done list. Writing
+    /// `STATUS:COMPLETED` on the series would have ended it for every app.
+    /// Reopening one completed elsewhere restores the series.
     #[tokio::test]
-    async fn a_repeating_task_is_not_completed_but_can_be_reopened() {
+    async fn ticking_a_repeating_task_off_moves_it_on_and_keeps_what_was_done() {
         let pool = omacal_store::connect_memory().await.unwrap();
         let list =
             omacal_store::ensure_local_task_list(&pool, "Tasks on this device", "Europe/Sofia", 0)
                 .await
                 .unwrap();
         let state = local_state(pool.clone());
-        let raw = |status: &str| {
-            format!("BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:weekly\r\nSUMMARY:Water the plants\r\n\
-                     DTSTART;VALUE=DATE:20261005\r\nDUE;VALUE=DATE:20261005\r\n\
-                     RRULE:FREQ=WEEKLY\r\nSTATUS:{status}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n")
-        };
-        let stored = |status: &str| omacal_store::StoredTask {
-            id: 0, calendar_id: list, uid: "weekly".into(), etag: None, caldav_href: None,
-            summary: Some("Water the plants".into()), description: None, due_utc: Some(0),
-            due_tz: None, due_all_day: true, status: status.to_lowercase(), completed_utc: None,
-            priority: 0, updated_at: 0, raw_ics: Some(raw(status)),
-        };
-        let id = omacal_store::upsert_task(&pool, &stored("NEEDS-ACTION")).await.unwrap();
+        let id = store_raw(&pool, list, None, &weekly("NEEDS-ACTION", "RRULE:FREQ=WEEKLY")).await;
 
-        let refused = set_completed_impl(&state, id, true).await.unwrap_err();
-        assert_eq!(refused.to_string(), TASK_REPEATS);
-        let t = omacal_store::task_by_id(&pool, id).await.unwrap().unwrap();
-        assert_eq!(t.status, "needs-action", "nothing was marked");
-        assert_eq!(t.raw_ics.as_deref(), Some(raw("NEEDS-ACTION").as_str()), "nothing was rewritten");
+        set_completed_impl(&state, id, true).await.unwrap();
+        let series = omacal_store::task_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(series.status, "needs-action", "the series is still open");
+        assert_eq!(due_day(&series), "2026-10-12", "due a week on");
+        assert!(series.raw_ics.as_deref().is_some_and(|r| r.contains("DTSTART;VALUE=DATE:20261012")));
 
-        let id = omacal_store::upsert_task(&pool, &stored("COMPLETED")).await.unwrap();
+        let rows = omacal_store::tasks_including_cancelled(&pool, 0).await.unwrap();
+        assert_eq!(rows.len(), 2, "the series and the occurrence done");
+        let done = rows.iter().map(|r| &r.task).find(|t| t.id != id).unwrap();
+        assert_eq!(done.status, "completed");
+        assert!(done.completed_utc.is_some());
+        assert_eq!(due_day(done), "2026-10-05", "the occurrence it was");
+        assert_eq!(done.summary.as_deref(), Some("Water the plants"));
+        assert!(!repeats(done), "a one-off");
+        let vms = list_body(&state).await;
+        assert!(vms.iter().find(|t| t.id == id).unwrap().repeats, "the pane is told it repeats");
+
+        let id = store_raw(&pool, list, None, &weekly("COMPLETED", "RRULE:FREQ=WEEKLY").replace("UID:weekly", "UID:old")).await;
         set_completed_impl(&state, id, false).await.unwrap();
         let t = omacal_store::task_by_id(&pool, id).await.unwrap().unwrap();
         assert_eq!(t.status, "needs-action", "a series completed elsewhere reopens");
         assert!(t.raw_ics.as_deref().is_some_and(|r| r.contains("RRULE:FREQ=WEEKLY")));
+    }
+
+    /// The last occurrence completes the task itself: there is nothing
+    /// left to end, and nothing to move on to, so no copy either.
+    #[tokio::test]
+    async fn the_last_occurrence_completes_the_task() {
+        let pool = omacal_store::connect_memory().await.unwrap();
+        let list = omacal_store::ensure_local_task_list(&pool, "Tasks", "Europe/Sofia", 0).await.unwrap();
+        let state = local_state(pool.clone());
+        let id = store_raw(&pool, list, None, &weekly("NEEDS-ACTION", "RRULE:FREQ=WEEKLY;COUNT=1")).await;
+
+        set_completed_impl(&state, id, true).await.unwrap();
+        let t = omacal_store::task_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!((t.status.as_str(), due_day(&t).as_str()), ("completed", "2026-10-05"));
+        assert_eq!(omacal_store::tasks_including_cancelled(&pool, 0).await.unwrap().len(), 1, "no copy");
+    }
+
+    /// A series this cannot move on is refused before anything is written,
+    /// as every repeating task's tick was before.
+    #[tokio::test]
+    async fn a_repeating_task_it_cannot_follow_is_not_completed() {
+        let pool = omacal_store::connect_memory().await.unwrap();
+        let list = omacal_store::ensure_local_task_list(&pool, "Tasks", "Europe/Sofia", 0).await.unwrap();
+        let state = local_state(pool.clone());
+        let raw = weekly("NEEDS-ACTION", "RDATE;VALUE=DATE:20261009");
+        let id = store_raw(&pool, list, None, &raw).await;
+
+        let refused = set_completed_impl(&state, id, true).await.unwrap_err();
+        assert_eq!(refused.to_string(), TASK_REPEATS);
+        let t = omacal_store::task_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.raw_ics.as_deref()), ("needs-action", Some(raw.as_str())), "nothing was written");
+        assert_eq!(omacal_store::tasks_including_cancelled(&pool, 0).await.unwrap().len(), 1, "no copy");
+    }
+
+    /// On a server: the copy is created first, then the series is replaced
+    /// behind the etag the row holds. When the server refuses the series
+    /// (it changed elsewhere), the copy is taken back, so the occurrence is
+    /// not recorded as done while the series still stands on it.
+    #[tokio::test]
+    async fn a_tick_writes_the_copy_then_the_series_and_takes_the_copy_back_if_refused() {
+        use wiremock::matchers::{header, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("PUT")).and(path_regex("^/l/c-1\\.ics$")).and(header("If-None-Match", "*"))
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"copy1\"")).mount(&server).await;
+        Mock::given(method("PUT")).and(path_regex("^/l/weekly\\.ics$")).and(header("If-Match", "\"v1\""))
+            .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"v2\"")).mount(&server).await;
+        Mock::given(method("PUT")).and(path_regex("^/l/weekly\\.ics$")).and(header("If-Match", "\"stale\""))
+            .respond_with(ResponseTemplate::new(412)).mount(&server).await;
+        Mock::given(method("DELETE")).and(path_regex("^/l/c-1\\.ics$"))
+            .respond_with(ResponseTemplate::new(204)).mount(&server).await;
+
+        let client = omacal_caldav::CalDavClient::new(&server.uri(), "u", "p").unwrap();
+        let list = format!("{}/l/", server.uri());
+        let series = format!("{list}weekly.ics");
+        let written = write_tick(&client, &list, &series, Some("\"v1\""), "series", "copy", "c-1").await.unwrap();
+        assert_eq!(written.copy_href.as_deref(), Some(format!("{list}c-1.ics").as_str()));
+        assert_eq!((written.copy_etag.as_deref(), written.series_etag.as_deref()), (Some("\"copy1\""), Some("\"v2\"")));
+        let calls = server.received_requests().await.unwrap();
+        let order: Vec<String> = calls.iter().map(|r| format!("{} {}", r.method, r.url.path())).collect();
+        assert_eq!(order, ["PUT /l/c-1.ics", "PUT /l/weekly.ics"], "the copy first");
+
+        let refused = write_tick(&client, &list, &series, Some("\"stale\""), "series", "copy", "c-1").await.unwrap_err();
+        assert_eq!(refused.to_string(), TASK_CHANGED_ON_SERVER);
+        let last = server.received_requests().await.unwrap().last().map(|r| format!("{} {}", r.method, r.url.path()));
+        assert_eq!(last.as_deref(), Some("DELETE /l/c-1.ics"), "the copy is taken back");
     }
 
     /// #222: a task can be set in progress, cancelled and opened again. Each
@@ -1135,10 +1328,10 @@ mod tests {
     /// completes an occurrence by saving a completed copy under a **new** UID
     /// and moving the series' own DTSTART/DUE on to the next occurrence. So
     /// the live series is an ordinary VTODO with an RRULE: it syncs and shows
-    /// in the pane like any task, due on its next date, and a tick on it is
-    /// refused rather than ending the series.
+    /// in the pane like any task, due on its next date. A tick in OmaCal does
+    /// what OX did: Monday 5/6 October moves on to Thursday 8/9 October.
     #[tokio::test]
-    async fn an_open_xchange_repeating_task_shows_and_its_tick_is_refused() {
+    async fn an_open_xchange_repeating_task_shows_and_a_tick_moves_it_on_as_ox_does() {
         const ACTIVE: &str = "BEGIN:VCALENDAR\r\nPRODID:Open-Xchange\r\nVERSION:2.0\r\n\
             CALSCALE:GREGORIAN\r\nMETHOD:PUBLISH\r\nBEGIN:VTODO\r\nDTSTAMP:20261005T171632Z\r\n\
             SUMMARY:Sync-Omalliorlio\r\nDTSTART;VALUE=DATE:20261005\r\nDUE;VALUE=DATE:20261006\r\n\
@@ -1177,8 +1370,11 @@ mod tests {
         assert!(rows.iter().any(|r| r.task.uid.starts_with("9154af77") && r.task.status == "completed"),
             "the completed copy is its own task");
 
-        let refused = set_completed_impl(&state, active.id, true).await.unwrap_err();
-        assert_eq!(refused.to_string(), TASK_REPEATS);
+        set_completed_impl(&state, active.id, true).await.unwrap();
+        let moved = omacal_store::task_by_id(&pool, active.id).await.unwrap().unwrap();
+        let raw = moved.raw_ics.unwrap();
+        assert!(raw.contains("DTSTART;VALUE=DATE:20261008") && raw.contains("DUE;VALUE=DATE:20261009"), "{raw}");
+        assert_eq!(moved.status, "needs-action");
     }
 
     /// iCloud's shape: PUTs answered without an ETag. Each write reads the

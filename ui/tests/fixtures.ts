@@ -2113,21 +2113,29 @@ export const TASKS: Task[] = [
   // Dated against `APP_NOW` (Mon 29 Jan 2024), so "By when" has an overdue
   // row, a today row and an undated one — the three groups that differ.
   { id: 11, calendarId: 1, summary: 'Buy milk', notes: null, dueMs: null, dueAllDay: true,
-    completed: false, status: 'needs-action', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true },
+    completed: false, status: 'needs-action', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true, repeats: false },
   { id: 12, calendarId: 2, summary: 'Ship the release', notes: null,
     dueMs: APP_MON + 12 * H, dueAllDay: true,
-    completed: false, status: 'needs-action', completedMs: null, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true },
+    completed: false, status: 'needs-action', completedMs: null, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true, repeats: false },
   { id: 14, calendarId: 2, summary: 'Answer the issue', notes: 'the offline one',
     dueMs: APP_MON - 3 * 24 * H, dueAllDay: true,
-    completed: false, status: 'needs-action', completedMs: null, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true },
+    completed: false, status: 'needs-action', completedMs: null, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true, repeats: false },
   // Done this morning, so the Done list's "today" has something in it.
   { id: 13, calendarId: 2, summary: 'Old standup note', notes: null, dueMs: null, dueAllDay: true,
-    completed: true, status: 'completed', completedMs: APP_NOW - 3 * H, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true },
+    completed: true, status: 'completed', completedMs: APP_NOW - 3 * H, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true, repeats: false },
   // Done last week: `list_tasks` still carries a week of them, and the Done
   // list must not show it as today's.
   { id: 16, calendarId: 1, summary: 'Renew the passport', notes: null, dueMs: null, dueAllDay: true,
-    completed: true, status: 'completed', completedMs: APP_NOW - 4 * 24 * H, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true },
+    completed: true, status: 'completed', completedMs: APP_NOW - 4 * 24 * H, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true, repeats: false },
 ];
+
+/** The `repeating-task` scenario's extra row (#145): a weekly task due today.
+ *  Its own scenario, so the specs counting `TASKS` rows are not changed. */
+export const REPEATING_TASK: Task = {
+  id: 17, calendarId: 1, summary: 'Water the plants', notes: null, dueMs: APP_MON + 12 * H, dueAllDay: true,
+  completed: false, status: 'needs-action', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0,
+  canWrite: true, repeats: true,
+};
 
 /** The `task-visibility` scenario's tasks: one on `Team` (8) and one on
  *  `Personal` (9), both due Monday. The real `list_tasks` only answers for
@@ -2135,9 +2143,9 @@ export const TASKS: Task[] = [
  *  re-reads after a visibility change from one that keeps what it had. */
 export const VISIBILITY_TASKS: Task[] = [
   { id: 31, calendarId: 8, summary: 'Team errand', notes: null, dueMs: APP_MON + 12 * H, dueAllDay: true,
-    completed: false, status: 'needs-action', completedMs: null, calendar: 'Team', color: '#2fbf71', priority: 0, canWrite: true },
+    completed: false, status: 'needs-action', completedMs: null, calendar: 'Team', color: '#2fbf71', priority: 0, canWrite: true, repeats: false },
   { id: 32, calendarId: 9, summary: 'Home errand', notes: null, dueMs: APP_MON + 12 * H, dueAllDay: true,
-    completed: false, status: 'needs-action', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true },
+    completed: false, status: 'needs-action', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true, repeats: false },
 ];
 
 /** Done long enough ago that `list_tasks` no longer carries them: only the
@@ -2146,11 +2154,11 @@ export const VISIBILITY_TASKS: Task[] = [
  *  only by its note. */
 export const DONE_HISTORY: Task[] = [
   { id: 21, calendarId: 2, summary: 'Close the Q4 books', notes: 'with the accountant', dueMs: null, dueAllDay: true,
-    completed: true, status: 'completed', completedMs: APP_NOW - 20 * 24 * H, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true },
+    completed: true, status: 'completed', completedMs: APP_NOW - 20 * 24 * H, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true, repeats: false },
   { id: 22, calendarId: 1, summary: 'Обади се на банката', notes: null, dueMs: null, dueAllDay: true,
-    completed: true, status: 'completed', completedMs: APP_NOW - 40 * 24 * H, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true },
+    completed: true, status: 'completed', completedMs: APP_NOW - 40 * 24 * H, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true, repeats: false },
   { id: 23, calendarId: 1, summary: 'Fix the bike', notes: null, dueMs: null, dueAllDay: true,
-    completed: true, status: 'completed', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true },
+    completed: true, status: 'completed', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true, repeats: false },
 ];
 
 /** A task due at an hour, which the grid draws among the meetings rather than
@@ -2163,7 +2171,7 @@ export const DONE_HISTORY: Task[] = [
 export const TIMED_TASK: Task = {
   id: 15, calendarId: 1, summary: 'Call the bank', notes: null,
   dueMs: APP_MON + 11.5 * H, dueAllDay: false,
-  completed: false, status: 'needs-action', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true,
+  completed: false, status: 'needs-action', completedMs: null, calendar: 'Personal', color: '#5b8def', priority: 0, canWrite: true, repeats: false,
 };
 
 /** The `many-tasks` scenario (#227). Twenty overdue tasks land on today,
@@ -2173,7 +2181,7 @@ export const TIMED_TASK: Task = {
  *  cap that is off by one, or one click opening every day, shows. */
 const manyTask = (id: number, summary: string, dueMs: number): Task => ({
   id, calendarId: 2, summary, notes: null, dueMs, dueAllDay: true,
-  completed: false, status: 'needs-action', completedMs: null, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true,
+  completed: false, status: 'needs-action', completedMs: null, calendar: 'Work', color: '#2dd4bf', priority: 0, canWrite: true, repeats: false,
 });
 export const MANY_OVERDUE: Task[] = [
   ...Array.from({ length: 20 }, (_, i) => manyTask(40 + i, `Overdue chore ${i + 1}`, APP_MON - (i + 1) * 24 * H)),
@@ -2356,7 +2364,7 @@ export const FIXTURES: Record<string, Record<string, any>> = {
       week: singleDayOverlapWeek(),
       tasks: { row: new Map(), timed: new Map([[dateKey(MON), [{
         id: 7901, summary: 'Call the bank', color: '#5b8def', completed: false,
-        overdue: false, canWrite: true, dueMs: MON + 10.5 * H,
+        overdue: false, canWrite: true, repeats: false, dueMs: MON + 10.5 * H,
       }]]]) },
     },
     // Read as a list rather than a grid, but registered **here** so

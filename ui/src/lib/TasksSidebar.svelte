@@ -95,6 +95,9 @@
   const tasks = $derived(taskRows());
   const lists = $derived(taskListRows());
   let note = $state<string | null>(null);
+  /** What the last tick on a repeating task did (#145). The task stays on
+   *  the list where a ticked one would leave it, so the pane says why. */
+  let moved = $state<string | null>(null);
   let busyIds = $state<Set<number>>(new Set());
 
   /** The row a search result just landed on, held long enough to flash. */
@@ -370,9 +373,12 @@
   async function toggle(task: Task) {
     if (busyIds.has(task.id)) return;
     note = null;
+    moved = null;
     busyIds = new Set([...busyIds, task.id]);
     try {
-      setTaskRows(await setTaskCompleted(task.id, !task.completed));
+      const rows = await setTaskCompleted(task.id, !task.completed);
+      setTaskRows(rows);
+      moved = movedOn(task, rows);
     } catch (e) {
       note = String(e);
     } finally {
@@ -380,6 +386,16 @@
       next.delete(task.id);
       busyIds = next;
     }
+  }
+
+  /** The line a tick on a repeating task leaves (#145): it is still open,
+   *  due on its next date, which is the only tick that leaves a task open on
+   *  another date. `null` for any other, a last occurrence included: that
+   *  completes the task like any other. */
+  function movedOn(before: Task, rows: Task[]): string | null {
+    const after = rows.find((r) => r.id === before.id);
+    if (!after || after.completed || after.dueMs === null || after.dueMs === before.dueMs) return null;
+    return `“${after.summary}” is done. Next one: ${dueLabel(after, nowMs, clockFormat(), dateFormat())}.`;
   }
 
   /** The task whose × was pressed once and now asks "Delete?". A delete goes
@@ -672,6 +688,9 @@
   {#if note}
     <p class="note" role="alert">{note}</p>
   {/if}
+  {#if moved}
+    <p class="moved" role="status">{moved}</p>
+  {/if}
 
   {#if lists.length > 0}
     <form class="add" onsubmit={(e) => { e.preventDefault(); void add(); }}>
@@ -841,6 +860,9 @@
                      reads in greyscale and to a screen reader. -->
                 <span class="pchip {priorityLabel(t.priority)!.toLowerCase()}"
                       aria-label="Priority: {priorityLabel(t.priority)}">{priorityLabel(t.priority)}</span>
+              {/if}
+              {#if t.repeats}
+                <span class="rep" role="img" aria-label="Repeats" title="Repeats">↻</span>
               {/if}
               {#if t.dueMs !== null}
                 <span class="due" class:overdue={isOverdue(t, nowMs)}>
@@ -1033,6 +1055,8 @@
            border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 2px; }
 
   .note { margin: 0 12px 8px; color: var(--error); }
+  .moved { margin: 0 12px 8px; color: var(--muted); }
+  .rep { flex: none; font-size: 11px; color: var(--muted); }
   .add { display: flex; gap: 6px; margin: 0 12px 10px; }
   .add input { flex-grow: 1; min-width: 0; font: inherit; padding: 7px 10px; border-radius: 7px;
                border: 1px solid var(--hairline); background: var(--surface); color: var(--text); }
