@@ -104,6 +104,12 @@ export type Harness = {
   /** Make the next `create_event` reject — what the duplicate-create guard
    *  spec uses to stand in for "Google succeeded, the local half did not". */
   failNextCreate(message: string): void;
+  /** Make the next `open_location` reject, as a map that would not open. */
+  failNextOpenLocation(message: string): void;
+  /** Change what `event_detail` answers for one event from now on: how an
+   *  app-level spec reaches a field (a location) no app fixture carries
+   *  without moving every golden that draws the fixture. */
+  patchDetail(id: number, patch: Partial<EventDetail>): void;
   /** Make the next `set_setting` for this key reject, as a write the store
    *  could not make would: what the Settings specs use to reach a failed
    *  save that no refusal can produce. */
@@ -239,6 +245,7 @@ let nextId = 1;
 let failWeekOnce: string | null = null;
 let failUpdateOnce: string | null = null;
 let failCreateOnce: string | null = null;
+let failOpenLocationOnce: string | null = null;
 let failSettingOnce: { key: string; message: string } | null = null;
 let failCalendarOnce: { cmd: string; message: string } | null = null;
 /** Held search calls, oldest first — see `holdNextSearch`. Module level, like
@@ -354,6 +361,12 @@ const harness: Harness = {
   },
   failNextCreate(message) {
     failCreateOnce = message;
+  },
+  failNextOpenLocation(message) {
+    failOpenLocationOnce = message;
+  },
+  patchDetail(id, patch) {
+    POPOVER_DETAILS[id] = { ...POPOVER_DETAILS[id]!, ...patch };
   },
   failNextSetting(key, message) {
     failSettingOnce = { key, message };
@@ -847,6 +860,7 @@ type StubSettings = {
   // `WindowFrame | null` on the wire; the stub is Linux-shaped, so a spec
   // that wants the macOS answer seeds `null` explicitly.
   windowFrame: WindowFrame | null;
+  locationClick: 'map-window' | 'map-app' | 'copy';
 };
 
 /** The stub's task rows, mutable for the life of the page. */
@@ -982,6 +996,9 @@ const DEFAULT_SETTINGS: StubSettings = {
   // The backend's default, Linux-shaped: the row exists (macOS reports none)
   // and follows the desktop.
   windowFrame: 'auto',
+  // The backend's default off Omarchy, which the stub's desktop is: the
+  // default map. A spec on Omarchy seeds the map window with the desktop.
+  locationClick: 'map-app',
 };
 
 /** The backend resolves `effective_timezone` before any settings object
@@ -1172,6 +1189,14 @@ export function installTauriStub(scenario: string): Harness {
       case 'open_conference':
       case 'open_link':
         return null;
+      case 'open_location': {
+        if (failOpenLocationOnce !== null) {
+          const m = failOpenLocationOnce;
+          failOpenLocationOnce = null;
+          throw new Error(m);
+        }
+        return null;
+      }
       // The export's file chooser is the platform's, so a spec can only ever
       // assert the call and what the popover does with the answer. Both
       // answers matter and both are reachable: a path, and the `null` a

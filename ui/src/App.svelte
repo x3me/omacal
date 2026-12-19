@@ -64,6 +64,7 @@
   import { attachPeriodPaging } from './lib/periodpaging';
   import { PAGE_EASE, PAGE_SLIDE_MS, prefersReducedMotion } from './lib/periodscroll';
   import { setClockFormat } from './lib/clock.svelte';
+  import { setLocationClick } from './lib/locationclick.svelte';
   import { setSecondZone } from './lib/secondzone.svelte';
   import { setTaskSort } from './lib/tasksort.svelte';
   import { setZoneName, zoneName } from './lib/zonename.svelte';
@@ -1058,6 +1059,7 @@
         defaultCalendarId = s.defaultCalendarId;
         defaultEventDurationMinutes = s.defaultEventDurationMinutes;
         setClockFormat(s.timeFormat);
+        setLocationClick(s.locationClick);
         applyVisibleHours(s.visibleStartHour, s.visibleEndHour, s.visibleHoursFit);
         applyHideWeekends(s.hideWeekends);
         setDateFormat(s.dateFormat);
@@ -2923,6 +2925,7 @@
       defaultCalendarId = s.defaultCalendarId;
       defaultEventDurationMinutes = s.defaultEventDurationMinutes;
       setClockFormat(s.timeFormat);
+      setLocationClick(s.locationClick);
       applyVisibleHours(s.visibleStartHour, s.visibleEndHour, s.visibleHoursFit);
       applyHideWeekends(s.hideWeekends);
       // Answering in Settings → General is an answer too.

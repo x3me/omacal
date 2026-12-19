@@ -10384,3 +10384,80 @@ test('menu-bar date override and meeting template save and survive reopening', a
   await modal.getByLabel('Menu-bar date format').selectOption('general');
   await expect(modal.getByLabel('Custom date format')).toHaveCount(0);
 });
+
+/**
+ * Clicking an event's location (Settings → General): App hands the stored
+ * choice to the popover and keeps it fresh, and the row offers what this
+ * desktop can do — a map window only on Omarchy, where the backend can float
+ * one, and Apple Maps by name on a Mac.
+ */
+test.describe('App: clicking a location', () => {
+  const seed = (page: Page, s: Record<string, unknown>) =>
+    page.addInitScript(([k, v]) => sessionStorage.setItem(k, v), ['omacal-stub-settings', JSON.stringify(s)] as const);
+  async function general(page: Page) {
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('button', { name: 'Settings…' }).click();
+    const modal = page.getByRole('dialog', { name: 'Settings' });
+    await expect(modal.getByLabel('Clicking a location')).toBeEnabled();
+    return modal;
+  }
+
+  test('the row offers the map window on Omarchy only, and Apple Maps on a Mac', async ({ context }) => {
+    for (const [desktop, stored, offered, shown] of [
+      ['omarchy', 'map-window', ['Opens a map window', 'Opens the default map', 'Copies it'], 'map-window'],
+      ['linux', 'map-app', ['Opens the default map', 'Copies it'], 'map-app'],
+      ['macos', 'copy', ['Opens Apple Maps', 'Copies it'], 'copy'],
+      // A database moved off Omarchy: the window it stored opens the default
+      // map there, and the row says so rather than showing a blank.
+      ['linux', 'map-window', ['Opens the default map', 'Copies it'], 'map-app'],
+    ] as const) {
+      const page = await context.newPage();
+      await seed(page, { desktop, locationClick: stored });
+      await page.goto(app());
+      const row = (await general(page)).getByLabel('Clicking a location');
+      expect(await row.locator('option').allTextContents(), desktop).toEqual(offered);
+      await expect(row, `${desktop} storing ${stored}`).toHaveValue(shown);
+      await page.close();
+    }
+  });
+
+  test('the choice reaches the popover from the start, and a change reaches the next click', async ({ page }) => {
+    // The App specs' frozen clock, which the week's fixture events are drawn against.
+    await page.clock.setFixedTime(APP_NOW);
+    await seed(page, { desktop: 'omarchy', locationClick: 'map-window' });
+    await page.goto(app('connected'));
+    // The event the week draws, and then the same event at a place.
+    await page.locator('.ev').click();
+    await expect(page.locator('.pop')).toBeVisible();
+    const id = await page.evaluate(() => {
+      const details = window.__harness.calls.filter((c) => c.cmd === 'event_detail');
+      return (details[details.length - 1]!.args as { id: number }).id;
+    });
+    await page.keyboard.press('Escape');
+    await page.evaluate((i) => window.__harness.patchDetail(i, { location: 'Harbour Hall\n12 Quay St' }), id);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (v: string) => { (window as any).__fieldCopy = v; } },
+      });
+    });
+    const asked = () => page.evaluate(() =>
+      window.__harness.calls.filter((c) => c.cmd === 'open_location').map((c) => c.args));
+
+    await page.locator('.ev').click();
+    await page.getByRole('button', { name: 'Open location on a map' }).click();
+    await expect.poll(asked).toEqual([{ id }]);
+    await page.keyboard.press('Escape');
+
+    const modal = await general(page);
+    await modal.getByLabel('Clicking a location').selectOption('copy');
+    expect(await page.evaluate(() => window.__harness.settingValues('locationClick'))).toEqual(['copy']);
+    await page.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+
+    await page.locator('.ev').click();
+    await page.getByRole('button', { name: 'Copy location' }).click();
+    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe('Harbour Hall\n12 Quay St');
+    expect(await asked()).toEqual([{ id }]);
+  });
+});

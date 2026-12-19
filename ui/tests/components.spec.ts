@@ -3185,6 +3185,188 @@ test.describe('EventPopover', () => {
     await expect(page.locator('.pop .note')).toHaveText('Copied description');
   });
 
+  /** A click on the location opens it on a map when Settings says to, by the
+   *  event's id (`open_conference`'s rule: the backend reads the location),
+   *  and Ctrl+C on it still copies it. The popover asks once per click and
+   *  never copies on the way. */
+  test('a location click opens a map by the event id, and Ctrl+C still copies it', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (value: string) => { (window as any).__fieldCopy = value; } },
+      });
+    });
+    const asked = () => page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: any) => c.cmd === 'open_location').map((c: any) => c.args));
+
+    for (const [i, choice] of (['map-window', 'map-app'] as const).entries()) {
+      await page.evaluate((c) => (window as any).__setLocationClick(c), choice);
+      const place = page.getByRole('button', { name: 'Open location on a map' });
+      await expect(place).toHaveText('Room 4A');
+      await place.click();
+      await expect.poll(asked).toHaveLength(i + 1);
+      expect((await asked())[i]).toEqual({ id: 63 });
+    }
+    expect(await page.evaluate(() => (window as any).__fieldCopy ?? null)).toBeNull();
+    await expect(page.locator('.pop .note')).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Open location on a map' }).focus();
+    await page.keyboard.press('Control+c');
+    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe('Room 4A');
+    await expect(page.locator('.pop .note')).toHaveText('Copied location');
+    expect(await asked()).toHaveLength(2);
+  });
+
+  /** Copy is still a choice, and a location that is a link is a meeting's:
+   *  both copy, as the click always did, and no map is asked. */
+  test('set to copy, or with a link for a location, the click copies and asks no map', async ({ page }) => {
+    for (const [fixture, choice, value] of [
+      ['location-room-in-description', 'copy', 'Room 4A'],
+      ['location-url-not-in-description', 'map-window', 'https://zoom.example/j/123?pwd=abc'],
+    ] as const) {
+      await page.goto(show(fixture));
+      await page.evaluate((c) => {
+        (window as any).__setLocationClick(c);
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: async (v: string) => { (window as any).__fieldCopy = v; } },
+        });
+      }, choice);
+      await expect(page.getByRole('button', { name: 'Open location on a map' })).toHaveCount(0);
+      await page.getByRole('button', { name: 'Copy location' }).click();
+      await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe(value);
+      await expect(page.locator('.pop .note')).toHaveText('Copied location');
+      expect(await page.evaluate(() =>
+        (window as any).__harness.calls.filter((c: any) => c.cmd === 'open_location').length)).toBe(0);
+    }
+  });
+
+  /** The backend's refusal reaches the panel in its own words, as an error,
+   *  rather than a click that did nothing. */
+  test('a map that would not open says so in the panel', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    await page.evaluate(() => {
+      (window as any).__setLocationClick('map-window');
+      (window as any).__harness.failNextOpenLocation('Could not open the map. Try again, or copy the location with Ctrl+C.');
+    });
+    await page.getByRole('button', { name: 'Open location on a map' }).click();
+    const note = page.locator('.pop .note');
+    await expect(note).toContainText('Could not open the map. Try again, or copy the location with Ctrl+C.');
+    await expect(note).toHaveClass(/err/);
+  });
+
+  /** Right-click offers both, whatever the click does, and each item does
+   *  what it says: the map by the event's id, the copy with its note. The
+   *  menu goes once an item is chosen. */
+  test('a right-click on a location offers both, and each does what it says', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (value: string) => { (window as any).__fieldCopy = value; } },
+      });
+    });
+    const asked = () => page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: any) => c.cmd === 'open_location').map((c: any) => c.args));
+    const menu = page.getByRole('menu', { name: 'Location' });
+
+    for (const choice of ['copy', 'map-window'] as const) {
+      await page.evaluate((c) => (window as any).__setLocationClick(c), choice);
+      await page.locator('.pop .loc button').click({ button: 'right' });
+      await expect(menu.getByRole('menuitem')).toHaveText(['Open on a map', 'Copy location']);
+      await expect(menu.getByRole('menuitem', { name: 'Open on a map' })).toBeFocused();
+      await menu.getByRole('menuitem', { name: 'Open on a map' }).click();
+      await expect(menu).toHaveCount(0);
+    }
+    await expect.poll(asked).toEqual([{ id: 63 }, { id: 63 }]);
+    expect(await page.evaluate(() => (window as any).__fieldCopy ?? null)).toBeNull();
+
+    await page.locator('.pop .loc button').click({ button: 'right' });
+    await menu.getByRole('menuitem', { name: 'Copy location' }).click();
+    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe('Room 4A');
+    await expect(page.locator('.pop .note')).toHaveText('Copied location');
+    await expect(menu).toHaveCount(0);
+    expect(await asked()).toHaveLength(2);
+  });
+
+  /** The keyboard reaches both items, and Escape, Tab or a press elsewhere
+   *  closes the menu alone: the panel stays open under it, and Escape and Tab
+   *  hand focus back to the location. A bare key in the menu is not the
+   *  panel's shortcut. */
+  test('the location menu answers the keyboard, and closing it leaves the panel open', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    await page.evaluate(() => (window as any).__setLocationClick('map-window'));
+    const place = page.locator('.pop .loc button');
+    const menu = page.getByRole('menu', { name: 'Location' });
+    const item = (name: string) => menu.getByRole('menuitem', { name });
+
+    await place.click({ button: 'right' });
+    await page.keyboard.press('ArrowDown');
+    await expect(item('Copy location')).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(item('Open on a map')).toBeFocused();
+    await page.keyboard.press('ArrowUp');
+    await expect(item('Copy location')).toBeFocused();
+    await page.keyboard.press('Home');
+    await expect(item('Open on a map')).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(page.locator('.pop')).toBeVisible();
+    await expect(place).toBeFocused();
+
+    await place.click({ button: 'right' });
+    await page.keyboard.press('Tab');
+    await expect(menu).toHaveCount(0);
+    await expect(place).toBeFocused();
+
+    await place.click({ button: 'right' });
+    await page.locator('.pop h2').click();
+    await expect(menu).toHaveCount(0);
+    await expect(page.locator('.pop')).toBeVisible();
+
+    // Focus somewhere else in the panel while the menu is open: Escape still
+    // closes the menu alone.
+    await place.click({ button: 'right' });
+    await page.locator('.pop').focus();
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(page.locator('.pop')).toBeVisible();
+    expect(await page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: any) => c.cmd === 'open_location').length)).toBe(0);
+  });
+
+  /** A link for a location is a meeting's: no map to open, so no menu. */
+  test('a link for a location has no right-click menu', async ({ page }) => {
+    await page.goto(show('location-url-not-in-description'));
+    await page.evaluate(() => (window as any).__setLocationClick('map-window'));
+    await page.locator('.pop .loc button').click({ button: 'right' });
+    await expect(page.getByRole('menu', { name: 'Location' })).toHaveCount(0);
+  });
+
+  /** Kept inside the window: opened near the right and bottom edges, it
+   *  flips left of the point and above it rather than running off. */
+  test('the location menu stays inside the window near its edges', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    const place = page.locator('.pop .loc button');
+    const box = (await place.boundingBox())!;
+    const viewport = page.viewportSize()!;
+    // The point is on the location, as a real right-click is; the window is
+    // then made just big enough to hold that point.
+    const x = box.x + box.width - 2, y = box.y + box.height - 2;
+    await page.setViewportSize({ width: Math.ceil(x + 20), height: Math.ceil(y + 20) });
+    await page.mouse.click(x, y, { button: 'right' });
+    const menu = page.getByRole('menu', { name: 'Location' });
+    await expect(menu).toBeVisible();
+    const m = (await menu.boundingBox())!;
+    const now = page.viewportSize()!;
+    expect(m.x + m.width).toBeLessThanOrEqual(now.width);
+    expect(m.y + m.height).toBeLessThanOrEqual(now.height);
+    expect(m.x).toBeGreaterThanOrEqual(0);
+    expect(m.y).toBeGreaterThanOrEqual(0);
+    await page.setViewportSize(viewport);
+  });
+
   /** Copy floated alone above the text's right edge, tiny, on a line of its
    *  own: "this COPY button is somehow not well placed" (Plamen, 2026-11-20).
    *  It now sits on a Notes heading's line, at the right, over the text. */

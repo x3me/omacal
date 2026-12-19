@@ -53,6 +53,9 @@ export const openConference = (id: number) => invoke<void>('open_conference', { 
  *  opens web links only and keeps the AppImage environment out of the
  *  browser. Never the webview's own `target="_blank"`. */
 export const openLink = (url: string) => invoke<void>('open_link', { url });
+/** An event's location on a map, the way Settings says. By id, `openConference`'s
+ *  rule: the backend reads the location itself. */
+export const openLocation = (id: number) => invoke<void>('open_location', { id });
 
 /** Saves one occurrence as an `.ics` the user names (#113). Resolves to the
  *  path written, or `null` when the chooser was dismissed — a cancel is an
