@@ -3647,11 +3647,14 @@ test.describe('MonthGrid', () => {
    *  badge has to stand apart from its cell (3:1, the bar WCAG sets a control's
    *  shape), carry a number that reads (4.5:1), and do it without moving
    *  anything: its line keeps the height of every other day's, and it stays
-   *  inside the cell that clips it. All of that in a month's own cell and in
-   *  a neighbouring month's spill-over row, which `.out` dims, and in every
-   *  theme. Nord is not a built-in, so it is stated as `theme::parse_colors`
-   *  makes it from Omarchy's `colors.toml`. */
-  test("today's number is on a badge that reads in every theme and moves nothing", async ({ page }) => {
+   *  inside the cell that clips it. The cell itself takes the tint twice: at
+   *  least 1.10:1 against the next cell, which one coat misses in every theme
+   *  that leaves the fill to the app, while a theme that names its own fill
+   *  (Daylight's two) gets that fill and no other. All of that in a month's
+   *  own cell and in a neighbouring month's spill-over row, which `.out` dims,
+   *  and in every theme. Nord is not a built-in, so it is stated as
+   *  `theme::parse_colors` makes it from Omarchy's `colors.toml`. */
+  test("today's number is on a badge, its cell tinted twice, in every theme, moving nothing", async ({ page }) => {
     const days = [
       { label: 'in its month', now: MONTH_2026_NOW, num: '10' },
       // Wed 2 Sep, 23 days on: the grid's last row, after the 31st.
@@ -3699,11 +3702,30 @@ test.describe('MonthGrid', () => {
             const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
             return (hi + 0.05) / (lo + 0.05);
           };
-          // The fills from the page down to `el`, each through its own alpha.
+          // A one-colour gradient, the way a stylesheet lays a second coat
+          // (`background` takes one colour); anything else is not a fill
+          // this can stand for, and says so.
+          const flat = (layer: string) => {
+            const stops = layer.match(/(?:rgba?|color)\([^)]*\)/g) ?? [];
+            const [first] = stops;
+            if (!layer.includes('gradient(') || first === undefined || stops.some((s) => s !== first)) {
+              throw new Error(`not a flat layer: ${layer}`);
+            }
+            return first;
+          };
+          // The fills from the page down to `el`, each through its own alpha:
+          // an element's colour, then its image layers, the bottom one first.
+          // A layer with no image computes as `none` (`A, <colour>` is two
+          // layers, the colour's imageless), and paints nothing of its own.
           const ground = (el: Element) => {
             const chain: Element[] = [];
             for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e);
-            return chain.reduce((g, e) => over(parse(getComputedStyle(e).backgroundColor), g), [0, 0, 0, 1]);
+            return chain.reduce((g, e) => {
+              const s = getComputedStyle(e);
+              const layers = s.backgroundImage.split(/,\s*(?=none\b|url\(|[a-z-]*gradient\()/)
+                .filter((l) => l !== 'none').reverse().map(flat);
+              return [s.backgroundColor, ...layers].reduce((acc, c) => over(parse(c), acc), g);
+            }, [0, 0, 0, 1]);
           };
           // What the screen shows of `el`'s own fill and ink: each through
           // `el`'s opacity, over what lies under it.
@@ -3720,13 +3742,25 @@ test.describe('MonthGrid', () => {
           const box = num.getBoundingClientRect();
           const line = box.height + parseFloat(style.marginTop) + parseFloat(style.marginBottom);
           const c = cell.getBoundingClientRect();
+          const coats = getComputedStyle(cell);
           return {
+            cell: ratio(under, ground(plain.closest('.mcell')!)),
+            cellBytes: under.slice(0, 3).map(Math.round),
+            coats: `${coats.backgroundImage} over ${coats.backgroundColor}`,
             badge: ratio(badge, under), number: ratio(over(ink, badge), badge),
             drawn: `${style.color} on ${style.backgroundColor} at ${style.opacity}`,
             line, plainLine: plain.getBoundingClientRect().height,
             inside: box.left >= c.left && box.top >= c.top && box.right <= c.right && box.bottom <= c.bottom,
           };
         });
+        const own = 'style' in palette ? palette.style?.today : undefined;
+        const coated = `${appearance}, ${day.label}: ${got.coats}`;
+        if (own) {
+          const bytes = [1, 3, 5].map((i) => parseInt(own.slice(i, i + 2), 16));
+          expect(got.cellBytes, `${coated}: today's cell in the fill the theme names`).toEqual(bytes);
+        } else {
+          expect(got.cell, `${coated}: today's cell against the next one`).toBeGreaterThanOrEqual(1.1);
+        }
         const at = `${appearance}, ${day.label}: ${got.drawn}`;
         expect(got.badge, `${at}: the badge against its cell`).toBeGreaterThanOrEqual(3);
         expect(got.number, `${at}: the number on its badge`).toBeGreaterThanOrEqual(4.5);

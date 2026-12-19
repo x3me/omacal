@@ -299,7 +299,15 @@
              cursor: cell; z-index: 0; }
 
   .mcell:first-child { border-left: 0; }
-  .mcell.today { background: var(--today-tint); border-radius: 6px; }
+  /* Today's tint laid twice. A Month cell is a sliver of the column Week paints
+     with the same tint, and one coat left it 1.05:1 to 1.09:1 against the next
+     cell; two make it 1.11:1 to 1.18:1 (Nord's 1.18:1 was the one asked for,
+     2026-12-19). Twice the same neutral is still a neutral (`ThemeStyle::today`),
+     and a theme that names its own fill names it opaque, which a second coat of
+     itself leaves as it is: Daylight's cell is the grey Daylight chose. The
+     layer is `YearGrid`'s flat-gradient idiom; `background` takes one colour. */
+  .mcell.today { background: linear-gradient(var(--today-tint), var(--today-tint)), var(--today-tint);
+                 border-radius: 6px; }
   .mcell.keyboard { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
                     border-radius: 6px; }
   .mcell.out .num { color: var(--muted); opacity: .6; }
