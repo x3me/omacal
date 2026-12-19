@@ -116,7 +116,8 @@
           Time: <code>2p</code>, <code>14:00</code>, <code>2–3:30pm</code> ·
           Repeat: <code>MWF</code>, <code>TTh</code>, <code>every Tue</code> ·
           End: <code>until Sep 30</code>, <code>for 10 occurrences</code> ·
-          Extras: <code>+meet</code>, <code>cal:Work</code>, <code>loc:"Room 4"</code>
+          Place: <code>at Cafe Central</code>, <code>loc:"Room 4"</code> ·
+          Extras: <code>+meet</code>, <code>cal:Work</code>
         </p>
       </div>
     {:else}

@@ -68,6 +68,15 @@ const WEEKDAY_LIST_SEPARATOR = '(?:\\s*(?:,|/|&|\\+)\\s*|\\s+and\\s+|\\s+)';
 const MERIDIEM = `[ap](?:\\.?m\\.?)?`;
 const CLOCK_TOKEN = `(?:noon|midnight|(?:\\d{3,4})(?:\\s*(?:${MERIDIEM}))?|(?:[01]?\\d|2[0-3])(?:(?::|\\.)[0-5]\\d)?\\s*(?:${MERIDIEM})?)`;
 
+/** The words after a number that make it a house number rather than a
+ * clock: a compass point and a name (“2029 E Example”), or a street word
+ * within the next four (“100 Main St”, “5 Old Mill Road”). The compass
+ * points are capitals only, so “at 9 w/ Ana” stays a time. Street words that
+ * are also everyday words or titles (“Way”, “Dr”) are left out. */
+const COMPASS_AFTER_NUMBER = /^\s+(?:[NSEW]|NE|NW|SE|SW|North|South|East|West)\.?\s+[A-Za-z]/;
+const STREET_AFTER_NUMBER = /^(?:\s+[\w.'-]+){0,3}\s+(?:st|street|ave|avenue|rd|road|blvd|boulevard|drive|lane|ln|court|place|hwy|highway|pkwy|parkway|circle|terrace|trail)\.?(?=$|[\s,;|])/i;
+const beginsAddress = (after: string) => COMPASS_AFTER_NUMBER.test(after) || STREET_AFTER_NUMBER.test(after);
+
 /** A character-preserving mask. Extractors all scan the original line, while
  * `available` prevents a clock inside `note:"call at 2pm"` from becoming the
  * event time. At the end, exactly the unclaimed characters become the title. */
@@ -97,8 +106,13 @@ class Claims {
     return true;
   }
 
-  title(): string {
-    const rest = this.chars.map((c, i) => (this.used[i] ? ' ' : c)).join('');
+  /** The title as it would read with `start`..`end` claimed as well. */
+  titleWithout(start: number, end: number): string {
+    return this.title((i) => i >= start && i < end);
+  }
+
+  title(alsoUsed: (i: number) => boolean = () => false): string {
+    const rest = this.chars.map((c, i) => (this.used[i] || alsoUsed(i) ? ' ' : c)).join('');
     return rest
       .replace(/\s+/g, ' ')
       .replace(/\s+([,;|])/g, '$1')
@@ -420,7 +434,7 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
     calendarId = resolved.id;
     if (resolved.error) errors.push(resolved.error);
   }
-  const location = directive(claims, 'loc|location|place', 'location')?.value ?? '';
+  let location = directive(claims, 'loc|location|place', 'location')?.value ?? '';
   const description = directive(claims, 'note|notes|description|desc', 'description')?.value ?? '';
 
   // Recognised meeting URLs are commands in their own right. Ordinary URLs
@@ -736,10 +750,47 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
     const [a, b] = parseClockRange(m[1], m[2]);
     chooseTime(a, b, m, true);
   });
-  const atTime = new RegExp(`(?:\\bat\\s*|@\\s*)(${CLOCK_TOKEN})(?=$|[\\s,;|])`, 'ig');
-  scan(atTime, source, (m) => chooseTime(parseClock(m[1], null, true), null, m));
+  // “at” is a time only when what follows reads as one. A clock with am/pm,
+  // with minutes, or by name (“at 2pm”, “at 14:00”, “at noon”) always does,
+  // and is taken first. A bare number (“at 2”, “at 2029”) does only when the
+  // line names no other start and the number does not begin a street
+  // address: in “9am … located at 2029 E Example Ridge” the 2029 is a house,
+  // not 20:29. Whatever “at” leaves is the place, below. “located at” is a
+  // place whatever follows it.
+  const atTime = new RegExp(`(?<!\\blocated\\s+)(?:\\bat\\s*|@\\s*)(${CLOCK_TOKEN})(?=$|[\\s,;|])`, 'ig');
+  const bareNumber = (raw: string) => /^\d{1,4}$/.test(raw);
+  scan(atTime, source, (m) => {
+    if (!bareNumber(m[1])) chooseTime(parseClock(m[1], null, true), null, m);
+  });
   const clearTime = new RegExp(`\\b(noon|midnight|(?:\\d{1,4}(?:(?::|\\.)[0-5]\\d)?)\\s*(?:${MERIDIEM})|(?:[01]?\\d|2[0-3])(?::|\\.)[0-5]\\d)(?=$|[\\s,;|])`, 'ig');
   scan(clearTime, source, (m) => chooseTime(parseClock(m[1]), null, m));
+  scan(atTime, source, (m) => {
+    if (!bareNumber(m[1]) || startClock || beginsAddress(source.slice(m.index + m[0].length))) return;
+    chooseTime(parseClock(m[1], null, true), null, m);
+  });
+
+  // The place: what follows the last “at” that nothing above took, up to the
+  // next word something did take or the end of the line, less a connector
+  // left dangling before that word (“at Cafe Central on Fri”). The last, so
+  // “Look at the budget at HQ” meets at HQ. Not when `loc:` already named
+  // one, and not when it would leave no title (“At the dentist 3pm”).
+  if (!location) {
+    const places: { start: number; end: number; text: string }[] = [];
+    scan(/\b(?:located\s+)?at\s+/ig, source, (m) => {
+      if (!claims.available(m.index, m.index + m[0].length)) return;
+      let end = m.index + m[0].length;
+      while (end < source.length && claims.available(end, end + 1)) end += 1;
+      const text = source.slice(m.index + m[0].length, end)
+        .replace(/(?:\s+(?:and|with|on|for|from|to|by|invite|invites)|[\s,;|·–—-])+$/i, '')
+        .trim();
+      if (text) places.push({ start: m.index, end, text });
+    });
+    const found = places[places.length - 1];
+    if (found && claims.titleWithout(found.start, found.end) !== ''
+        && claims.claim(found.start, found.end, 'location')) {
+      location = found.text;
+    }
+  }
 
   if (isAllDay && explicitTime) errors.push('An all-day event cannot also have a start time.');
   if (isAllDay && durationMinutes !== null) errors.push('Use dates, not minutes or hours, to span an all-day event.');
@@ -903,6 +954,6 @@ export const QUICK_EVENT_EXAMPLES = [
   'tomorrow 14:00–15:30 Design review invite ana@example.com',
   'MWF 9am Team sync +meet',
   'TTh 10am Office hours for 8 occurrences',
-  'Lunch Fri noon loc:"Cafe Central"',
+  'Lunch Fri noon at Cafe Central',
   'Demo 8/30 3pm 45m cal:Work optional:sam@example.com',
 ] as const;
