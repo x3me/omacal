@@ -3244,18 +3244,52 @@ test.describe('App', () => {
     };
 
     // Empty, the panel offers examples; the footer's hints sit in its buttons.
-    await typeOf('the header hint', quick.locator('header kbd'), 10, '400', 1.3);
-    await typeOf('the field', field, 17, '500', 1.45);
-    await typeOf('an example', quick.locator('.examples button').first(), 11, '400', 1.35);
-    await typeOf('a footer button', quick.getByRole('button', { name: /^Continue editing/ }), 11.5, '400', 1.2);
-    await typeOf('a footer hint', quick.locator('footer kbd').first(), 8.5, '400', 1.3);
+    await typeOf('the header hint', quick.locator('header kbd'), 11, '400', 1.3);
+    await typeOf('the field', field, 18, '500', 1.45);
+    await typeOf('an example', quick.locator('.examples button').first(), 13, '400', 1.35);
+    await typeOf('a footer button', quick.getByRole('button', { name: /^Continue editing/ }), 13, '400', 1.2);
+    await typeOf('a footer hint', quick.locator('footer kbd').first(), 10, '400', 1.3);
 
     await field.fill('MWF at 9am Team sync');
-    await typeOf('a matched chip', quick.locator('.matched b').first(), 9.5, '500', 1.35);
+    await typeOf('a matched chip', quick.locator('.matched b').first(), 11, '500', 1.35);
 
     await quick.getByRole('button', { name: /^Continue editing/ }).click();
     const days = newForm(page).getByRole('group', { name: 'Repeat on' });
     await typeOf('a weekday', days.getByRole('button', { name: 'Monday' }), 11, '600', 1);
+  });
+
+  /** Nothing in quick add is set under 10px, in any state it draws: empty
+   *  (the examples and the syntax line), filled (the chips, the preview's
+   *  labels and values, a warning), and refusing (an error). The panel was
+   *  first drawn at 8.5px to 11.5px around its field, which read small once
+   *  its fonts took effect (2026-12-19). Every element with text of its own is
+   *  measured, so a rule added later is held to the same floor. */
+  test('nothing in quick add is set under 10px, empty, filled or refusing', async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    const field = quick.getByLabel('Describe the event');
+    const smallest = () => quick.evaluate((panel) => {
+      let least = { size: Infinity, what: '' };
+      for (const el of panel.querySelectorAll('*')) {
+        const own = [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent!.trim());
+        const size = parseFloat(getComputedStyle(el).fontSize);
+        if (own && size < least.size) least = { size, what: `${el.tagName.toLowerCase()} “${el.textContent!.trim().slice(0, 24)}”` };
+      }
+      return least;
+    });
+    const states: [string, string, import('@playwright/test').Locator][] = [
+      ['empty', '', quick.locator('.examples p')],
+      ['filled', 'at 2 Call Tim invite tim@example.com', quick.locator('.warning')],
+      ['refusing', '2p 3p Call', quick.locator('.error')],
+    ];
+    for (const [state, line, shown] of states) {
+      await field.fill(line);
+      // The state's own element is there, so its type is among what is measured.
+      await expect(shown, state).toBeVisible();
+      const least = await smallest();
+      expect(least.size, `${state}: ${least.what}`).toBeGreaterThanOrEqual(10);
+    }
   });
 
   test('Make it a zoom continues into the Zoom hook and saves a pasted link', async ({ page }) => {
