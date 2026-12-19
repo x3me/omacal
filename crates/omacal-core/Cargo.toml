@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
-jiff = "0.2.35"
+jiff = "1.0.3"
 rrule = "0.14.0"
 serde.workspace = true
 thiserror.workspace = true
