@@ -3215,6 +3215,49 @@ test.describe('App', () => {
     expect(args.fields.weeklyDays).toEqual(['MO', 'WE', 'FR']);
   });
 
+  /** Quick add's type, and the weekday row it hands the form to, as their
+   *  rules set it. Six of those rules were written `font: <size>/<line-height>
+   *  inherit`, which no engine accepts (`inherit` is a whole value, never a
+   *  family), so each was dropped and its element fell back to whatever the
+   *  engine gives it: a control's own font and size for the field and the
+   *  buttons, monospace for the hints, the inherited size for the matched
+   *  chips. So every one is asked for the app's family and for the size,
+   *  weight and line height its rule names. The chips are why the size is
+   *  asked as well as the family: a `b` inherits the family either way. */
+  test("quick-add and the weekday row take the app's font at the sizes their rules set", async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    const field = quick.getByLabel('Describe the event');
+    const family = await page.evaluate(() => getComputedStyle(document.body).fontFamily);
+    const typeOf = async (what: string, el: import('@playwright/test').Locator,
+                          size: number, weight: string, line: number) => {
+      const got = await el.evaluate((node) => {
+        const s = getComputedStyle(node);
+        return { family: s.fontFamily, size: parseFloat(s.fontSize), weight: s.fontWeight,
+                 line: parseFloat(s.lineHeight) };
+      });
+      expect(got.family, `${what}: the app's family`).toBe(family);
+      expect(got.size, `${what}: its size`).toBe(size);
+      expect(got.weight, `${what}: its weight`).toBe(weight);
+      expect(got.line, `${what}: its line height`).toBeCloseTo(size * line, 1);
+    };
+
+    // Empty, the panel offers examples; the footer's hints sit in its buttons.
+    await typeOf('the header hint', quick.locator('header kbd'), 10, '400', 1.3);
+    await typeOf('the field', field, 17, '500', 1.45);
+    await typeOf('an example', quick.locator('.examples button').first(), 11, '400', 1.35);
+    await typeOf('a footer button', quick.getByRole('button', { name: /^Continue editing/ }), 11.5, '400', 1.2);
+    await typeOf('a footer hint', quick.locator('footer kbd').first(), 8.5, '400', 1.3);
+
+    await field.fill('MWF at 9am Team sync');
+    await typeOf('a matched chip', quick.locator('.matched b').first(), 9.5, '500', 1.35);
+
+    await quick.getByRole('button', { name: /^Continue editing/ }).click();
+    const days = newForm(page).getByRole('group', { name: 'Repeat on' });
+    await typeOf('a weekday', days.getByRole('button', { name: 'Monday' }), 11, '600', 1);
+  });
+
   test('Make it a zoom continues into the Zoom hook and saves a pasted link', async ({ page }) => {
     await writable(page);
     await page.keyboard.press('q');

@@ -188,10 +188,17 @@
            gap: 16px; padding: 16px 18px 12px; }
   h2 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -.015em; }
   header p { margin: 3px 0 0; color: var(--muted); font-size: 11px; }
+  /* `font: inherit` and then the longhands, here and in four rules below. Each
+     was a single `font: <size>/<line-height> inherit`, which no engine takes:
+     `inherit` is a whole value, never a family, so the declaration was
+     dropped, and the field, the buttons and these hints were drawn in the
+     engine's own control fonts, the hints in monospace (found 2026-12-16).
+     The app's other controls already write it this way. */
   kbd { padding: 2px 6px; border: 1px solid var(--hairline); border-radius: 5px;
-        color: var(--muted); font: 10px/1.3 inherit; }
+        color: var(--muted); font: inherit; font-size: 10px; line-height: 1.3; }
   textarea { box-sizing: border-box; width: calc(100% - 28px); margin: 0 14px;
-             resize: none; padding: 12px 13px; font: 500 17px/1.45 inherit;
+             resize: none; padding: 12px 13px;
+             font: inherit; font-size: 17px; font-weight: 500; line-height: 1.45;
              letter-spacing: -.015em; color: var(--text);
              background: color-mix(in srgb, var(--text) 4%, transparent);
              border: 1px solid var(--hairline); border-radius: 8px; }
@@ -205,7 +212,8 @@
   .examples button { max-width: 100%; overflow: hidden; text-overflow: ellipsis;
                      white-space: nowrap; border: 0; border-radius: 5px;
                      padding: 3px 6px; color: var(--muted); background: none;
-                     font: 11px/1.35 inherit; text-align: left; cursor: pointer; }
+                     font: inherit; font-size: 11px; line-height: 1.35;
+                     text-align: left; cursor: pointer; }
   .examples button:hover { color: var(--text);
                            background: color-mix(in srgb, var(--text) 6%, transparent); }
   .examples p { margin: 6px 0 0; color: var(--muted); font-size: 9.5px; line-height: 1.55; }
@@ -217,7 +225,8 @@
   .matched > span { margin-right: 3px; }
   .matched b { max-width: 150px; overflow: hidden; text-overflow: ellipsis;
                white-space: nowrap; padding: 2px 6px; border-radius: 999px;
-               color: var(--muted); font: 500 9.5px/1.35 inherit;
+               color: var(--muted);
+               font: inherit; font-size: 9.5px; font-weight: 500; line-height: 1.35;
                background: color-mix(in srgb, var(--accent) 10%, transparent); }
   dl { display: flex; flex-direction: column; gap: 1px; margin: 0;
        border: 1px solid var(--hairline); border-radius: 8px; overflow: hidden; }
@@ -237,7 +246,7 @@
   .grow { flex: 1; }
   footer button { border: 1px solid var(--hairline); border-radius: 6px;
                   padding: 6px 11px; color: var(--text); background: none;
-                  font: 11.5px/1.2 inherit; cursor: pointer; }
+                  font: inherit; font-size: 11.5px; line-height: 1.2; cursor: pointer; }
   footer button:disabled { opacity: .42; cursor: default; }
   .quiet { color: var(--muted); border-color: transparent; }
   .edit { background: color-mix(in srgb, var(--text) 5%, transparent); }
