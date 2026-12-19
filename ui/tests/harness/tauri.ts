@@ -43,7 +43,7 @@ const PALETTE = {
  *  (`theme::Palette::named` and the built-in two), and Auto as this stub's own
  *  `get_palette` resolves it. Also what `set_setting` sorts a theme onto a
  *  side of Auto by, as the backend reads `is_dark` off the same palettes. */
-const STUB_PREVIEWS: ReadonlyArray<[Appearance, Palette]> = [
+export const STUB_PREVIEWS: ReadonlyArray<[Appearance, Palette]> = [
   ['auto', PALETTE],
   ['light', { bg: '#fbfbfd', surface: '#f1f1f4', text: '#1b1b1f', muted: '#63636b', accent: '#3566d6', is_dark: false }],
   ['dark', { bg: '#17171a', surface: '#1e1e22', text: '#e8e8ea', muted: '#8a8a90', accent: '#5b8def', is_dark: true }],

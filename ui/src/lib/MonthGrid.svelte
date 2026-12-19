@@ -311,7 +311,19 @@
          border: 0; background: transparent; padding: 0; margin: 0; align-self: flex-start;
          font-size: 12px; color: var(--text); font-variant-numeric: tabular-nums;
          position: relative; z-index: 1; flex: none; }
-  .mcell.today .num { color: var(--accent); font-weight: 600; }
+  /* Today's number on the accent's badge, the mark Week's header and Year's
+     grid already give it. Month had only the accent as ink, beside a
+     `--today-tint` that is a neutral by design (`ThemeStyle::today`) and
+     faint by design: 1.05:1 to 1.12:1 against the next cell in every built-in
+     theme, 1.09:1 on Omarchy's Nord, where today was reported hard to find
+     (2026-12-19). The padding is handed back as negative margin, so the
+     number's line keeps its height, whatever the font's, and today's events
+     start where its neighbours' do. Full strength in a neighbouring month's
+     spill-over row too, where `.out` would fade it: it is still today. */
+  .mcell.today .num { background: var(--accent-fill); color: var(--on-accent); font-weight: 600;
+                      padding: 2px 5px; margin: -2px 0 -2px -3px; min-width: 18px;
+                      box-sizing: border-box; border-radius: 999px; text-align: center;
+                      opacity: 1; }
 
   .timed { appearance: none; -webkit-appearance: none; font: inherit;
            display: flex; align-items: center; gap: 4px; text-align: left; cursor: pointer;

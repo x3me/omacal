@@ -7,7 +7,7 @@ import {
   TRIP_END_DATE, TRIP_FIRST_DAY, TRIP_LAST_DAY, popoverWeekWithResponse, UNBREAKABLE,
   WEEK_NOW, WEEK_NOW_INSIDE, YEAR_2026_NOW,
 } from './fixtures';
-import { CALENDAR_SYNC_REMOVED } from './harness/tauri';
+import { CALENDAR_SYNC_REMOVED, STUB_PREVIEWS } from './harness/tauri';
 
 const show = (c: string, f: string) => `/tests/harness/index.html?c=${c}&f=${f}`;
 
@@ -3638,6 +3638,102 @@ test.describe('MonthGrid', () => {
     // rendered date — so a day number computed one day out leaves the vector
     // untouched and fails here alone.
     await expect(cells.nth(14).locator('.num')).toHaveText('10');
+  });
+
+  /** Today's number is on the accent's badge, as Week's header and Year's
+   *  grid draw it. Accent ink was all Month had beyond `--today-tint`, a
+   *  neutral that is faint on purpose (reported 2026-12-19, on Omarchy's Nord:
+   *  the cell 1.09:1 against its neighbour, the number 4.27:1 on it). So the
+   *  badge has to stand apart from its cell (3:1, the bar WCAG sets a control's
+   *  shape), carry a number that reads (4.5:1), and do it without moving
+   *  anything: its line keeps the height of every other day's, and it stays
+   *  inside the cell that clips it. All of that in a month's own cell and in
+   *  a neighbouring month's spill-over row, which `.out` dims, and in every
+   *  theme. Nord is not a built-in, so it is stated as `theme::parse_colors`
+   *  makes it from Omarchy's `colors.toml`. */
+  test("today's number is on a badge that reads in every theme and moves nothing", async ({ page }) => {
+    const days = [
+      { label: 'in its month', now: MONTH_2026_NOW, num: '10' },
+      // Wed 2 Sep, 23 days on: the grid's last row, after the 31st.
+      { label: 'in the spill-over row', now: MONTH_2026_NOW + 23 * 86_400_000, num: '2' },
+    ];
+    for (const day of days) {
+      await page.clock.setFixedTime(day.now);
+      await page.goto(show('august'));
+      await expect(page.locator('.mcell')).toHaveCount(42);
+      const today = page.locator('.mcell.today');
+      await expect(today).toHaveCount(1);
+      await expect(today.locator('.num')).toHaveText(day.num);
+      // The spill-over case is only that if the cell is dimmed as one.
+      expect(await today.evaluate((el) => el.classList.contains('out')), day.label).toBe(day.num === '2');
+      // The harness paints the page in its fallback's background, once; the
+      // app paints it in the theme's, which is what a light theme's cells sit on.
+      await page.evaluate(() => { document.body.style.background = 'var(--bg)'; });
+
+      // The theme picker's palettes, as the backend's `appearance_previews`
+      // sends them; a component mounted alone has no Tauri to ask.
+      const themes = [
+        { appearance: 'nord', palette: { bg: '#2e3440', surface: '#353b47', text: '#d8dee9',
+                                         muted: '#adb5c4', accent: '#81a1c1', is_dark: true } },
+        ...STUB_PREVIEWS.map(([appearance, palette]) => ({ appearance, palette })),
+      ];
+      // A list that came back empty would pass the loop without looking.
+      expect(themes.length).toBeGreaterThan(8);
+      for (const { appearance, palette } of themes) {
+        await page.evaluate((p) => (window as any).__setPalette(p), palette);
+        const got = await today.evaluate((cell) => {
+          // Bytes and an alpha, from either form an engine computes a colour
+          // in: `rgb()`/`rgba()`, or `color(srgb r g b / a)`.
+          const parse = (css: string) => {
+            const n = (css.match(/[\d.]+/g) ?? []).map(Number);
+            const scale = css.startsWith('color(') ? 255 : 1;
+            return [n[0] * scale, n[1] * scale, n[2] * scale, n[3] ?? 1];
+          };
+          const over = (fg: number[], bg: number[]) =>
+            [...[0, 1, 2].map((i) => fg[i] * fg[3] + bg[i] * (1 - fg[3])), 1];
+          const lum = (c: number[]) => {
+            const [r, g, b] = c.slice(0, 3).map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          };
+          const ratio = (a: number[], b: number[]) => {
+            const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+            return (hi + 0.05) / (lo + 0.05);
+          };
+          // The fills from the page down to `el`, each through its own alpha.
+          const ground = (el: Element) => {
+            const chain: Element[] = [];
+            for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e);
+            return chain.reduce((g, e) => over(parse(getComputedStyle(e).backgroundColor), g), [0, 0, 0, 1]);
+          };
+          // What the screen shows of `el`'s own fill and ink: each through
+          // `el`'s opacity, over what lies under it.
+          const num = cell.querySelector('.num')!;
+          const style = getComputedStyle(num);
+          const under = ground(cell);
+          const fill = parse(style.backgroundColor);
+          fill[3] *= Number(style.opacity);
+          const badge = over(fill, under);
+          const ink = parse(style.color);
+          ink[3] *= Number(style.opacity);
+
+          const plain = [...document.querySelectorAll('.mcell:not(.today) .num')][0];
+          const box = num.getBoundingClientRect();
+          const line = box.height + parseFloat(style.marginTop) + parseFloat(style.marginBottom);
+          const c = cell.getBoundingClientRect();
+          return {
+            badge: ratio(badge, under), number: ratio(over(ink, badge), badge),
+            drawn: `${style.color} on ${style.backgroundColor} at ${style.opacity}`,
+            line, plainLine: plain.getBoundingClientRect().height,
+            inside: box.left >= c.left && box.top >= c.top && box.right <= c.right && box.bottom <= c.bottom,
+          };
+        });
+        const at = `${appearance}, ${day.label}: ${got.drawn}`;
+        expect(got.badge, `${at}: the badge against its cell`).toBeGreaterThanOrEqual(3);
+        expect(got.number, `${at}: the number on its badge`).toBeGreaterThanOrEqual(4.5);
+        expect(got.line, `${at}: the height of the number's line`).toBeCloseTo(got.plainLine, 1);
+        expect(got.inside, `${at}: the badge inside its cell`).toBe(true);
+      }
+    }
   });
 
   test('a multi-day event is one bar, not one chip per day', async ({ page }) => {
