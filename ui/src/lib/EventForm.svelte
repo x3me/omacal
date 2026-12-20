@@ -17,6 +17,7 @@
   import CalendarPicker from './CalendarPicker.svelte';
   import DateField from './DateField.svelte';
   import SaveConfirm from './SaveConfirm.svelte';
+  import { getZoomStatus, type ZoomStatus } from './zoomaccount';
   import { editReach, type SendUpdates } from './eventdetail';
   import { zoneName } from './zonename.svelte';
   import { openLink } from './api';
@@ -144,6 +145,8 @@
   // preview and save validation never read a stale second source of truth.
   // svelte-ignore state_referenced_locally
   let zoomDraft = $state(initial.videoCall?.provider === 'zoom' ? initial.videoCall.uri ?? '' : '');
+  let zoomStatus = $state<ZoomStatus | null>(null);
+  const zoomCanCreate = $derived(zoomStatus?.configured === true && zoomStatus.connected === true);
   const videoChoice = $derived(value.videoCall?.provider ?? 'none');
   /** Whether this Save also re-files the event. Drives the scope rule below:
    *  a series moves whole or not at all. Declared here rather than beside
@@ -226,6 +229,10 @@
   let listDismissed = $state(false);
   /** The keyboard's row in the list, `-1` when the pointer owns it. */
   let hi = $state(-1);
+
+  onMount(() => {
+    getZoomStatus().then((status) => (zoomStatus = status)).catch(() => (zoomStatus = null));
+  });
 
   /**
    * Who to offer for what is typed so far: substring match on address or
@@ -483,11 +490,11 @@
     }
   }
 
-  /** Selects the conferencing provider without pretending Zoom can be
-   * manufactured from calendar credentials. Google Meet is a server-side
-   * create request; Zoom is a real meeting URL, scheduled in Zoom and pasted
-   * here. Restoring the provider the form opened with restores its URI and
-   * source too, which makes switching away and back a no-op on the wire. */
+  /** Selects the conferencing provider. Google Meet is created through the
+   * calendar account; a blank Zoom value asks the independently-connected
+   * Zoom account to create one, while a pasted URL remains the fallback.
+   * Restoring the provider the form opened with restores its URI and source
+   * too, which makes switching away and back a no-op on the wire. */
   function chooseVideoCall(choice: string) {
     if (choice === videoChoice || choice === 'other') return;
     if (choice === 'none') {
@@ -544,7 +551,7 @@
       invalidField = startTimeBad ? 'start' : 'end';
       return;
     }
-    const videoProblem = videoCallProblem(value, provider);
+    const videoProblem = videoCallProblem(value, provider, zoomCanCreate);
     if (videoProblem) {
       error = videoProblem;
       invalidField = 'video';
@@ -898,7 +905,7 @@
             type="url"
             aria-label="Zoom meeting link"
             aria-invalid={invalidField === 'video' ? 'true' : undefined}
-            placeholder="https://zoom.us/j/…"
+            placeholder={zoomCanCreate ? 'Existing Zoom link (optional)' : 'https://zoom.us/j/…'}
             value={zoomDraft}
             oninput={(e) => updateZoomCall(e.currentTarget.value)}
           />
@@ -907,7 +914,15 @@
             >Schedule ↗</a
           >
         </div>
-        <p class="videohint">Schedule in Zoom, then paste its invite link here.</p>
+        {#if zoomCanCreate && zoomDraft.trim() === ''}
+          <p class="videohint">A unique Zoom meeting will be created when you save.</p>
+        {:else if zoomCanCreate}
+          <p class="videohint">This existing Zoom link will be used; clear it to create a new meeting.</p>
+        {:else if zoomStatus?.configured}
+          <p class="videohint">Connect Zoom in Settings → Accounts, or paste an existing link.</p>
+        {:else}
+          <p class="videohint">Configure Zoom in Settings → Accounts, or paste an existing link.</p>
+        {/if}
       {:else if videoChoice === 'other'}
         <p class="videohint">This event’s existing video call will be preserved.</p>
       {/if}
