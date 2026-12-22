@@ -223,6 +223,10 @@ export const EVENT_SHORTCUTS = [
   { id: 'yes',    key: 'y',     label: 'y',     text: 'RSVP yes' },
   { id: 'maybe',  key: 'm',     label: 'm',     text: 'RSVP maybe' },
   { id: 'no',     key: 'n',     label: 'n',     text: 'RSVP no' },
+  // `i` for ignore: `h`, the natural letter, already means "back" outside
+  // the popover, and a key that hides an event should not be one a hand
+  // reaches for to do something else.
+  { id: 'hide',   key: 'i',     label: 'i',     text: 'Hide invitation (no reply is sent)' },
   { id: 'join',   key: 'enter', label: 'Enter', text: 'Join meeting' },
 ] as const satisfies readonly EventShortcut[];
 

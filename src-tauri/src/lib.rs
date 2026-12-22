@@ -19,6 +19,7 @@ mod export;
 mod fixtures;
 mod font;
 mod geocode;
+mod hidden;
 /// Test-only: the golden-file mechanism the UI fixtures read. Gated so nothing
 /// that reads or writes `ui/tests/` is compiled into the shipped app.
 #[cfg(test)]
@@ -1966,6 +1967,9 @@ pub fn run() {
             import::pick_ics_file,
             invites::pending_invites,
             invites::dismiss_invite,
+            hidden::hide_event,
+            hidden::unhide_event,
+            hidden::hidden_events,
             invites::declined_guests,
             invites::dismiss_decline_notice,
             invites::dismiss_all_decline_notices,

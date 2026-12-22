@@ -35,6 +35,7 @@
   import { refreshTasks, setTaskRows, taskListRows, taskRows } from './lib/taskstore.svelte';
   import { isIcs, type ImportReport } from './lib/importics';
   import { changedMeetings, declinedGuests, pendingInvites, type TrayJump } from './lib/invites';
+  import { hideEvent } from './lib/hidden';
   import {
     addGoogleCalendar, calendarColor, getCalendars, offerableCalendarId, setCalendarSelected, type Calendar,
   } from './lib/calendars';
@@ -2276,6 +2277,24 @@
     await reload();
   }
 
+  /** Hide, from the popover or the delete panel (`hidden.ts`): local only,
+   *  so no sync after it, just the reload a tray dismissal does — the event
+   *  leaves the views and the tray together. This calendar's copy only, as
+   *  every change from the popover is ("Changes apply only to this
+   *  calendar's copy"). */
+  async function hideOccurrence(occurrence: Occurrence) {
+    closeGridEvent();
+    try {
+      await hideEvent(occurrence.detail.id);
+    } catch (e) {
+      // Not followed by the reload: a reload clears `error`, and nothing
+      // changed to reload for.
+      error = `Could not hide the event: ${e}`;
+      return;
+    }
+    await refreshAfterDismissal();
+  }
+
   let responseRefreshRunning = false;
   let responseRefreshRequested = false;
   async function refreshAfterResponse() {
@@ -3063,7 +3082,7 @@
                   onpan={panView}
                   panAlign={view === 'week' && !weekStartsToday ? panAlignColumns : null}
                   oncreate={newEventAt} oncreateallday={newAllDayEventOver}
-                  onedit={openEdit} ondelete={askDelete}
+                  onedit={openEdit} ondelete={askDelete} onhide={hideOccurrence}
                   oncopy={copyOccurrence}
                   onduplicate={createCalendarId === null ? null : duplicateOccurrence}
           onmove={moveOccurrence}
@@ -3160,6 +3179,7 @@
     onresponded={refreshAfterResponse}
     onedit={() => openEdit(occurrence, rect)}
     ondelete={() => askDelete(occurrence, rect)}
+    onhide={() => hideOccurrence(occurrence)}
     oncopy={() => copyOccurrence(occurrence)}
     onduplicate={createCalendarId === null ? null : () => duplicateOccurrence(occurrence, rect)}
   />
@@ -3206,6 +3226,7 @@
     detail={pendingDelete.occurrence.detail}
     anchor={pendingDelete.anchor}
     onconfirm={runDelete}
+    onhide={() => { const { occurrence } = pendingDelete!; pendingDelete = null; void hideOccurrence(occurrence); }}
     oncancel={() => (pendingDelete = null)}
   />
 {/if}

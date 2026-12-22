@@ -241,8 +241,12 @@ fn invites_sql(extra_clause: &str) -> String {
             AND (e.organizer_email IS NULL
                  OR (LOWER(e.organizer_email) != LOWER(a.email)
                      AND LOWER(e.organizer_email) != LOWER(c.google_id)))
+            -- Nor one the user hid (0023): hiding it was the answer to
+            -- how to be rid of it without replying.
+            AND {not_hidden}
             {extra_clause}
           ORDER BY e.start_utc, e.id",
+        not_hidden = crate::hidden::NOT_HIDDEN,
     )
 }
 

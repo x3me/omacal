@@ -260,6 +260,9 @@ if (name === 'App') {
           ondelete: (occurrence: unknown, rect: unknown) => {
             (window as any).__lastDelete = { occurrence, rect };
           },
+          onhide: (occurrence: unknown, rect: unknown) => {
+            (window as any).__lastHide = { occurrence, rect };
+          },
           // Ctrl+C in the popover. No rect — a copy points at nothing.
           onduplicate: null,
           oncopy: (occurrence: unknown) => {
@@ -361,6 +364,7 @@ if (name === 'App') {
       // nothing was confirmed at all, and one slot cannot tell "never called"
       // from "called and overwritten".
       (window as any).__confirms = [];
+      (window as any).__hides = 0;
       let app: object;
       app = mount(DeleteConfirm, {
         target,
@@ -368,6 +372,9 @@ if (name === 'App') {
           ...props,
           onconfirm: (scope: unknown) => {
             (window as any).__confirms.push(scope);
+          },
+          onhide: () => {
+            (window as any).__hides += 1;
           },
           // Same reasoning as `EventPopover`/`EventForm` below: in the real app
           // the parent owns whether this panel exists, so cancelling has to
@@ -388,6 +395,7 @@ if (name === 'App') {
       (window as any).__lastCopy = null;
       (window as any).__lastEdit = null;
       (window as any).__lastDelete = null;
+      (window as any).__hides = 0;
       let app: object;
       app = mount(EventPopover, {
         target,
@@ -399,6 +407,11 @@ if (name === 'App') {
           },
           ondelete: () => {
             (window as any).__lastDelete = { deleted: true };
+          },
+          // A count, not a flag: a spec asserting that a key hid nothing
+          // must tell "never" from "once".
+          onhide: () => {
+            (window as any).__hides += 1;
           },
           onduplicate: null,
           oncopy: () => {

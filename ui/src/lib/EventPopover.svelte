@@ -21,6 +21,7 @@
   import { isPending } from './pending.svelte';
   import { focusInitialChoice, handleChoiceKey } from './choicefocus';
   import { EVENT_SHORTCUT_LIST, type EventShortcutId, shortcutKeyFor } from './shortcuts';
+  import { canHide } from './hidden';
 
   let {
     detail,
@@ -31,6 +32,7 @@
     onresponded,
     onedit,
     ondelete,
+    onhide,
     oncopy,
     onduplicate,
     copies = [],
@@ -80,6 +82,11 @@
      *  by clicking this: the caller owns the confirmation, which has three
      *  scopes, a guest count and no undo behind it. */
     ondelete: () => void;
+    /** Asked to hide this event without answering it (`hidden.ts`): offered
+     *  on an invitation only, and the caller owns the command and the reload,
+     *  as it does for a delete. Required, like `ondelete`, so a call site
+     *  cannot render a Hide that does nothing. */
+    onhide: () => void;
     /** Ctrl+C (⌘C) landed on the popover itself rather than one of its
      *  focusable copy fields: the caller should remember this occurrence as
      *  what Ctrl+V will paste. Living here rather
@@ -392,6 +399,9 @@
   /** A change to this occurrence is still being written: no Edit or Delete
    *  until it lands (pending-changes spec §2.6). */
   const locked = $derived(isPending(detail.id, occurrenceStartMs));
+  /** Hide, for an invitation (`canHide`). Not behind `locked` as Edit and
+   *  Delete are: a hide writes nothing a pending change could race. */
+  const hideable = $derived(canHide(detail));
   const shown = $derived(queuedResponse ?? chosen ?? detail.self_response);
   const savingResponse = $derived(responsePending(detail.id) || busy.size > 0);
 
@@ -552,6 +562,11 @@
     delete: () => {
       if (!detail.can_edit || locked) return false;
       ondelete();
+      return true;
+    },
+    hide: () => {
+      if (!hideable) return false;
+      onhide();
       return true;
     },
     yes: () => clickResponse('accepted'),
@@ -812,6 +827,9 @@
     {#if onduplicate}<button onclick={onduplicate}>Duplicate</button>{/if}
     <button onclick={exportIcs} disabled={exporting}>{exporting ? 'Exporting…' : 'Export'}</button>
     {#if detail.can_edit && !locked}<button onclick={ondelete}>Delete</button>{/if}
+    <!-- Not gated on `can_edit`: hiding writes nothing to the calendar, so an
+         invitation on a calendar OmaCal cannot write to hides as well. -->
+    {#if hideable}<button onclick={onhide} title="Take it off OmaCal without replying. Settings → Appearance can show it again.">Hide</button>{/if}
   </div>
 
   {#if responseError}<p class="note err" role="alert">{responseError.message}

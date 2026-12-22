@@ -10,7 +10,7 @@ import {
 } from '../src/lib/shortcuts';
 import {
   APP_MON, APP_NOW, KEYBOARD_FIRST_ID, weekLabel,
-  APP_SOLO_SERIES_ID,
+  APP_SOLO_SERIES_ID, APP_GUEST_OF_ID,
   APP_PRIMARY_CALENDAR_ID, APP_READER_CALENDAR_ID,
   APP_SERIES_DTSTART, APP_SERIES_OCCURRENCE,
   APP_ALLDAY_OCCURRENCE, APP_ALLDAY_SERIES_DTSTART,
@@ -4274,6 +4274,81 @@ test.describe('App', () => {
     await confirmPanel(page).getByRole('button', { name: 'Remove from my calendar' }).click();
 
     await expect.poll(() => callsTo(page, 'delete_event_cmd')).toHaveLength(1);
+  });
+
+  /** Hide (2026-12-22, from a spam invitation): the invitation leaves the
+   *  grid and nothing is sent, no delete and no reply. Settings → Appearance
+   *  lists it, on the user's clock, with its calendar and who sent it, and
+   *  Show again brings it back. */
+  test('Hide takes an invitation off the grid without replying, and Settings shows it again', async ({ page }) => {
+    await page.addInitScript(() =>
+      sessionStorage.setItem('omacal-stub-settings', JSON.stringify({ timeFormat: '12h' })));
+    await writable(page);
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    expect(await callsTo(page, 'hide_event')).toEqual([{ eventId: APP_GUEST_OF_ID }]);
+    expect(await callsTo(page, 'delete_event_cmd')).toHaveLength(0);
+    expect(await callsTo(page, 'respond_to_event')).toHaveLength(0);
+
+    await page.getByRole('button', { name: 'Menu', exact: true }).click();
+    await page.getByRole('button', { name: 'Settings…', exact: true }).click();
+    await page.getByRole('tab', { name: 'Appearance', exact: true }).click();
+    const hidden = page.getByTestId('hidden-events');
+    await expect(hidden.getByRole('listitem')).toHaveCount(1);
+    await expect(hidden.getByRole('listitem')).toContainText('Vendor review');
+    await expect(hidden.getByRole('listitem')).toContainText('ana@x.com');
+    await expect(hidden.getByRole('listitem')).toContainText(/\d{1,2}:\d{2} [AP]M · Work/);
+    await hidden.getByRole('button', { name: 'Show “Vendor review” again' }).click();
+
+    await expect(hidden.getByRole('listitem')).toHaveCount(0);
+    await expect(hidden).toContainText('None.');
+    expect(await callsTo(page, 'unhide_event'))
+      .toEqual([{ calendarId: APP_PRIMARY_CALENDAR_ID, gid: `g${APP_GUEST_OF_ID}` }]);
+    await page.keyboard.press('Escape');
+    await expect(block(page, 'Vendor review')).toHaveCount(1);
+  });
+
+  /** Month draws its own popover (App's, not the week grid's), and its
+   *  Hide asks for the invitation that was clicked. */
+  test('Hide in Month hides the invitation that was clicked', async ({ page }) => {
+    await writable(page);
+    await page.evaluate(({ m, id }) => {
+      const cell = m.rows[4].cells[0];
+      cell.timed = [{ ...cell.timed[0], id, title: 'Vendor review' }];
+      window.__harness.setResponseData({ month: m });
+    }, { m: appJanuaryMonth(), id: APP_GUEST_OF_ID });
+    await page.keyboard.press('3');
+    await page.locator('.timed').filter({ hasText: 'Vendor review' }).click();
+    await page.getByRole('dialog', { name: 'Vendor review' }).getByRole('button', { name: 'Hide', exact: true }).click();
+
+    await expect.poll(() => callsTo(page, 'hide_event')).toEqual([{ eventId: APP_GUEST_OF_ID }]);
+    await expect(page.getByRole('dialog', { name: 'Vendor review' })).toHaveCount(0);
+  });
+
+  /** The delete panel's way out for an invitation: Hide instead hides, and
+   *  the delete that would have declined it is never sent. */
+  test('"Hide instead" in the delete panel hides rather than declines', async ({ page }) => {
+    await writable(page);
+    await block(page, 'Vendor review').click();
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await confirmPanel(page).getByRole('button', { name: 'Hide instead' }).click();
+
+    await expect(confirmPanel(page)).toHaveCount(0);
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    expect(await callsTo(page, 'hide_event')).toEqual([{ eventId: APP_GUEST_OF_ID }]);
+    expect(await callsTo(page, 'delete_event_cmd')).toHaveLength(0);
+  });
+
+  test('a hide that fails says so, and the invitation stays', async ({ page }) => {
+    await writable(page);
+    await page.evaluate(() => window.__harness.failNextHide('database is locked'));
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+
+    await expect(page.locator('.err')).toContainText('Could not hide the event: database is locked');
+    await expect(block(page, 'Vendor review')).toHaveCount(1);
   });
 
   /** Declined meetings are hidden until asked for, since a guest's "Remove

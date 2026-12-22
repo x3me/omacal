@@ -167,6 +167,10 @@ omacal events respond 41 no --keep-meeting --json   # own meeting: out, not off
    **`--scope following` on a meeting the user is a guest on is refused**:
    only the organizer can end a series; use `--scope this` or `all`. Off
    Google OmaCal emails nobody.
+ - **Events the user hid are left out here too.** In the app, Hide takes an
+   invitation off OmaCal without replying to it (a delete would decline it),
+   and the lists and searches here leave it out as the app does. Only the
+   app's Settings → Appearance shows one again; there is no command for it.
  - **A No on the user's own meeting (`organizer: true`) is refused (exit 2)
    until you say which they meant.** Google emails a guest's No to the
    organizer, so when the organizer says No nobody is told and the meeting
