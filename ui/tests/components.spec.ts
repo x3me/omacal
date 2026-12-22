@@ -3,7 +3,7 @@ import {
   APP_PRIMARY_CALENDAR_ID, EXPORT_OCCURRENCE_START,
   FIXED_NOW, FORM_FALLBACK_ID, FORM_NOW, FORM_OTHER_ACCOUNT_NAME, FORM_UNWRITABLE_ID,
   FORM_UNWRITABLE_NAMES, LONG_ICS,
-  MON, MONTH_2026_NOW, POPOVER_DETAILS, POPOVER_REFRESHED_DETAIL,
+  MON, MONTH_2026_NOW, POPOVER_DETAILS, POPOVER_REFRESHED_DETAIL, SHARE_OCCURRENCE_START,
   TRIP_END_DATE, TRIP_FIRST_DAY, TRIP_LAST_DAY, popoverWeekWithResponse, UNBREAKABLE,
   WEEK_NOW, WEEK_NOW_INSIDE, YEAR_2026_NOW,
 } from './fixtures';
@@ -2749,6 +2749,68 @@ test.describe('EventPopover', () => {
     });
     await page.getByRole('button', { name: 'Copy link to the video call' }).click();
     await expect(page.locator('.pop .note')).toHaveText('Copied meeting link');
+  });
+
+  test('Copy link copies Google\'s link to the occurrence clicked, by button and by l', async ({ page }) => {
+    await page.goto(show('shareable'));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (value: string) => { (window as any).__fieldCopy = value; } },
+      });
+    });
+    const link = `https://www.google.com/calendar/event?eid=test-91-${SHARE_OCCURRENCE_START}`;
+    const copy = page.getByRole('button', { name: 'Copy link to this event' });
+    await expect(copy).toBeEnabled();
+    await copy.click();
+    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe(link);
+    await expect(page.locator('.pop .note')).toHaveText('Copied event link');
+    // Copying is not the event-wide copy that Ctrl+V pastes as a new event.
+    expect(await page.evaluate(() => (window as any).__lastCopy)).toBeNull();
+
+    await page.evaluate(() => { (window as any).__fieldCopy = null; });
+    await page.locator('.pop').focus();
+    await page.keyboard.press('l');
+    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe(link);
+
+    // Asked once, as the card opened, for the occurrence and not the series.
+    const calls = await page.evaluate(() => (window as any).__harness.calls);
+    expect(calls.filter((c: any) => c.cmd === 'event_link').map((c: any) => c.args))
+      .toEqual([{ id: 91, startMs: SHARE_OCCURRENCE_START }]);
+  });
+
+  test('an event Google has no page for offers no Copy link, and l does nothing', async ({ page }) => {
+    await page.goto(show('standup'));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (value: string) => { (window as any).__fieldCopy = value; } },
+      });
+    });
+    await expect(page.locator('.pop')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Copy link to this event' })).toHaveCount(0);
+    await page.locator('.pop').focus();
+    await page.keyboard.press('l');
+    await expect(page.locator('.pop .note')).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).__fieldCopy ?? null)).toBeNull();
+    const calls = await page.evaluate(() => (window as any).__harness.calls);
+    expect(calls.filter((c: any) => c.cmd === 'event_link')).toHaveLength(0);
+  });
+
+  test('a link that could not be had says why when asked for', async ({ page }) => {
+    await page.addInitScript(() => sessionStorage.setItem('omacal-stub-event-link-error', 'That event is no longer here.'));
+    await page.goto(show('shareable'));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (value: string) => { (window as any).__fieldCopy = value; } },
+      });
+    });
+    const copy = page.getByRole('button', { name: 'Copy link to this event' });
+    await expect(copy).toBeEnabled();
+    await copy.click();
+    await expect(page.locator('.pop .note.err')).toContainText('That event is no longer here.');
+    expect(await page.evaluate(() => (window as any).__fieldCopy ?? null)).toBeNull();
   });
 
   test('copy meeting link is absent when there is no video call', async ({ page }) => {

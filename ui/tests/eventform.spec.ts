@@ -726,7 +726,7 @@ const timedDetail = (startMs: number, endMs: number): EventDetail => ({
   repeat_interval: 1,
   repeat_end: { kind: 'never' }, color: null,
   organizer_email: null, self_response: null, can_respond: true, can_edit: true, is_organizer: true, guests_can_modify: false,
-  transparency: 'opaque', visibility: 'default', mails_guests: true,
+  transparency: 'opaque', visibility: 'default', mails_guests: true, has_web_link: true,
   attendees: [],
   reminders: { use_default: true, overrides: [] }, calendar_default_reminders: [],
 });

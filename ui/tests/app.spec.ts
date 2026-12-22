@@ -12,7 +12,7 @@ import {
   APP_MON, APP_NOW, KEYBOARD_FIRST_ID, weekLabel,
   APP_SOLO_SERIES_ID,
   APP_PRIMARY_CALENDAR_ID, APP_READER_CALENDAR_ID,
-  APP_SERIES_DTSTART, APP_SERIES_OCCURRENCE,
+  APP_SERIES_DTSTART, APP_SERIES_OCCURRENCE, APP_SERIES_ID,
   APP_ALLDAY_OCCURRENCE, APP_ALLDAY_SERIES_DTSTART,
   XZONE_NOW, XZONE_STORED_START, XZONE_WEEK_START, XZONE_DAY,
   XZONE_DISPLAY_MISREADING,
@@ -4191,6 +4191,50 @@ test.describe('App', () => {
       .getByLabel('Repeat', { exact: true })
       .evaluate((el) => getComputedStyle(el).appearance);
     expect(appearance).toBe('none');
+  });
+
+  /// The same property for "Copy link": a series' link names the occurrence
+  /// that was clicked, so the block's start is what the backend is asked for.
+  test('Copy link on the grid copies the clicked occurrence\'s link, not the series\'', async ({ page }) => {
+    await writable(page);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (value: string) => { (window as any).__fieldCopy = value; } },
+      });
+    });
+    await block(page, 'Standup').click();
+    await page.getByRole('button', { name: 'Copy link to this event' }).click();
+    await expect(page.locator('.pop .note')).toHaveText('Copied event link');
+    const copied = await page.evaluate(() => (window as any).__fieldCopy);
+    expect(copied).toBe(`https://www.google.com/calendar/event?eid=test-${APP_SERIES_ID}-${APP_SERIES_OCCURRENCE}`);
+    expect(copied).not.toContain(String(APP_SERIES_DTSTART));
+  });
+
+  /// Five actions under a meeting of your own, now that Copy link is one: a
+  /// wide font (the Omarchy font is a monospace one) cannot fit them in a
+  /// 320px panel, and the row then breaks between buttons rather than inside
+  /// one. "Duplicat|e" and a two-line "Copy link" were what it did instead.
+  test('the action row breaks between buttons, never inside a word', async ({ page }) => {
+    await writable(page);
+    await page.addStyleTag({ content: '.pop { font-family: monospace; }' });
+    await block(page, 'Standup').click();
+    const own = page.locator('.pop .own button');
+    await expect(own).toHaveText(['Edit', 'Duplicate', 'Export', 'Copy link', 'Delete']);
+    // One line box per label, nothing cut off inside a button, and every
+    // button inside the row: the panel clips sideways, so a row that never
+    // wraps hides its last buttons past the edge instead of breaking words.
+    const lines = await own.evaluateAll((buttons) => buttons.map((b) => {
+      const text = document.createRange();
+      text.selectNodeContents(b);
+      const row = b.parentElement!.getBoundingClientRect();
+      const box = b.getBoundingClientRect();
+      return {
+        label: b.textContent, lines: text.getClientRects().length, clipped: b.scrollWidth > b.clientWidth,
+        inside: box.left >= row.left - 0.5 && box.right <= row.right + 0.5,
+      };
+    }));
+    for (const l of lines) expect(l).toEqual({ label: l.label, lines: 1, clipped: false, inside: true });
   });
 
   /// The occurrence-identity property, at the top of the stack: the clicked

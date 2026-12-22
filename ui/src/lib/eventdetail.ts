@@ -115,6 +115,10 @@ export type EventDetail = {
    *  "told by email" line anywhere — see `MoveConfirm` and `DeleteConfirm`.
    *  The form reads the same fact off the calendar's `provider`. */
   mails_guests: boolean;
+  /** Whether Google has a web page for this event that "Copy link" can hand
+   *  out (`eventLink`): a Google calendar, outside the demo. CalDAV has no
+   *  such page. */
+  has_web_link: boolean;
   attendees: Attendee[];
   /** What this event asks for: the calendar's defaults, or its own
    *  overrides — the two fields are alternatives (reminders spec §3). */

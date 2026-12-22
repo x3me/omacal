@@ -14,6 +14,7 @@ mod combined;
 #[cfg(target_os = "linux")]
 mod edge_cursor;
 mod errors;
+mod event_link;
 mod events;
 mod export;
 mod fixtures;
@@ -1963,6 +1964,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             export::export_event,
+            event_link::event_link,
             import::pick_ics_file,
             invites::pending_invites,
             invites::dismiss_invite,

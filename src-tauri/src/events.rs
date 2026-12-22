@@ -104,6 +104,10 @@ pub struct EventDetail {
     /// The move and delete dialogs read it; the form reads the same fact off
     /// the selected calendar's provider, since a create has no detail.
     pub mails_guests: bool,
+    /// Whether Google has a web page for this event that "Copy link" can
+    /// hand out (`event_link`): true on a Google calendar, and false in the
+    /// demo, whose events are not on Google at all. CalDAV has no such page.
+    pub has_web_link: bool,
     pub attendees: Vec<omacal_store::Attendee>,
     /// What this event asks for: the calendar's defaults, or its own
     /// overrides — the store's shape, unconverted (reminders spec §3).
@@ -320,6 +324,7 @@ pub(crate) async fn event_detail_impl(state: &AppState, id: i64) -> anyhow::Resu
         transparency: event.transparency,
         visibility: event.visibility,
         mails_guests,
+        has_web_link: mails_guests && !state.demo,
         attendees: event.attendees,
         reminders: event.reminders,
         calendar_default_reminders: event.calendar_default_reminders,
@@ -4459,7 +4464,7 @@ mod tests {
             "is_all_day", "is_recurring", "is_series_exception", "recurrence", "repeat", "weekly_days",
             "repeat_interval", "repeat_end", "color",
             "organizer_email", "self_response", "can_respond", "can_edit", "is_organizer", "guests_can_modify",
-            "transparency", "visibility", "mails_guests", "attendees", "reminders", "calendar_default_reminders",
+            "transparency", "visibility", "mails_guests", "has_web_link", "attendees", "reminders", "calendar_default_reminders",
         ];
         expected.sort_unstable();
         assert_eq!(keys, expected, "the UI reads these by name off `invoke`'s result");
@@ -4505,6 +4510,22 @@ mod tests {
 
         sqlx::query("UPDATE accounts SET provider = 'caldav'").execute(&state.pool).await.unwrap();
         assert!(!event_detail_impl(&state, id).await.unwrap().mails_guests, "CalDAV does not");
+    }
+
+    /// "Copy link" is offered for a Google event only, and never in the demo,
+    /// whose events are not on Google: a link there would open somebody
+    /// else's event or none.
+    #[tokio::test]
+    async fn only_a_real_google_event_offers_a_link() {
+        let mut ev = all_day_row("2026-08-10", "2026-08-11", "Europe/Lisbon");
+        let (pool, id) = seeded_pool_on_cal(&mut ev, "Europe/Lisbon").await;
+        let state = state_with(pool.clone(), false);
+        assert!(event_detail_impl(&state, id).await.unwrap().has_web_link, "Google");
+        let demo = state_with(pool, true);
+        assert!(!event_detail_impl(&demo, id).await.unwrap().has_web_link, "the demo");
+
+        sqlx::query("UPDATE accounts SET provider = 'caldav'").execute(&state.pool).await.unwrap();
+        assert!(!event_detail_impl(&state, id).await.unwrap().has_web_link, "CalDAV");
     }
 
     /// `respond_impl`'s own `can_respond(state.demo, …)` — the second demo

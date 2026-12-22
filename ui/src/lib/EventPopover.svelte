@@ -5,7 +5,7 @@
   import { meetingUrl } from './location';
   import type { EventCopy } from './api';
   import { calendarInk, type Calendar } from './calendars';
-  import { exportEvent, openConference, openLink } from './api';
+  import { eventLink, exportEvent, openConference, openLink } from './api';
   import { clockFormat } from './clock.svelte';
   import { formatClock, secondClock } from './timefmt';
   import { secondZone } from './secondzone.svelte';
@@ -501,6 +501,33 @@
     return [detail.title ?? '(no title)', whenLine, detail.location ?? ''].filter(Boolean).join('\n');
   };
 
+  /** Google's link to this occurrence, asked for as the card opens rather
+   *  than on the click: WebKit, the engine under the Linux and macOS
+   *  webviews, lets a page write the clipboard only while the click is being
+   *  handled, and a write that waited on the backend first can be refused.
+   *  Asked again when the card moves to another occurrence, since a series'
+   *  link names the occurrence. */
+  let webLink = $state<string | null>(null);
+  let webLinkError = $state<string | null>(null);
+  $effect(() => {
+    const id = detail.id;
+    const start = occurrenceStartMs;
+    webLink = null;
+    webLinkError = null;
+    if (!detail.has_web_link) return;
+    let live = true;
+    eventLink(id, start).then(
+      (url) => { if (live) webLink = url; },
+      (err) => { if (live) webLinkError = String(err); },
+    );
+    return () => { live = false; };
+  });
+
+  function copyWebLink() {
+    if (webLink) void copyField(webLink, 'event link');
+    else if (webLinkError) note = { text: webLinkError, kind: 'error' };
+  }
+
   async function copyField(value: string, label: string) {
     try {
       await navigator.clipboard.writeText(value);
@@ -560,6 +587,11 @@
     join: () => {
       if (!joinUrl) return false;
       void openConference(detail.id);
+      return true;
+    },
+    link: () => {
+      if (!webLink && !webLinkError) return false;
+      copyWebLink();
       return true;
     },
   };
@@ -811,6 +843,10 @@
     {#if detail.can_edit && !locked}<button onclick={onedit}>Edit</button>{/if}
     {#if onduplicate}<button onclick={onduplicate}>Duplicate</button>{/if}
     <button onclick={exportIcs} disabled={exporting}>{exporting ? 'Exporting…' : 'Export'}</button>
+    {#if detail.has_web_link}<button onclick={copyWebLink} disabled={!webLink && !webLinkError}
+        aria-label="Copy link to this event"
+        title="Copy Google Calendar's link to this event. It opens for the event's guests and anyone who can see this calendar."
+        data-copy-label="event link" data-copy-value={webLink ?? undefined}>Copy link</button>{/if}
     {#if detail.can_edit && !locked}<button onclick={ondelete}>Delete</button>{/if}
   </div>
 
@@ -973,9 +1009,14 @@
   /* Quieter than the RSVP row above it, and separated from it by a hairline:
      answering an invitation is what this panel is mostly for, and these two
      are the pair that change the event for everybody. */
-  .own { display: flex; gap: 6px; margin-top: 8px; padding-top: 8px;
+  /* Equal widths while every action fits on one line, and whole buttons on to
+     a second line when they do not: the basis is 0 so the widths come out
+     equal, and `max-content` is what a line break is decided by, so no label
+     is broken inside. Five actions, with Copy link, do not fit a 320px panel
+     in a wide font such as the Omarchy one. */
+  .own { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding-top: 8px;
          border-top: 1px solid var(--hairline); }
-  .own button { flex: 1; padding: 5px 0; }
+  .own button { flex: 1 1 0; min-width: max-content; padding: 5px 6px; }
   .own button, .copy-conference { font: inherit; font-size: 11.5px; cursor: pointer;
                                 background: none; color: var(--muted);
                                 border: 1px solid var(--hairline); border-radius: 6px; }
