@@ -403,6 +403,71 @@ test.describe('quick event natural language', () => {
     expect(parsed.value.location).toBe('HQ');
   });
 
+  // Told by the words either side of it: “look at” takes a thing, “lunch at”
+  // a place, and “at least” is neither.
+  test('an “at” that belongs to the words around it stays in the title', () => {
+    for (const line of [
+      'Look at the budget', 'Take a quick look at the Q3 numbers', 'Looking at new laptops',
+      'Glance at Ana’s draft', 'Have a stab at the crossword', 'Get better at chess',
+      'Be the best at darts', 'Get amazed at magic', 'Act surprised at the cake', 'Poke at the prototype',
+      'Chip away at the backlog', 'Staring at the ceiling',
+      'Bring at least 5 chairs', 'Review accounts at risk', 'Call mom at lunch',
+      'Tidy up at the end of the day',
+    ]) {
+      const parsed = parseQuickEvent(`${line} 3pm`, context());
+      expect(parsed.errors, line).toEqual([]);
+      expect(parsed.value.title, line).toBe(line);
+      expect(parsed.value.location, line).toBe('');
+      expect(parsed.value.start, line).toBe('15:00');
+    }
+  });
+
+  test('a place beside such an “at” is still the place, on either side of it', () => {
+    for (const [line, title, place] of [
+      ['Look at the budget at HQ', 'Look at the budget', 'HQ'],
+      ['Meet at HQ to look at the budget', 'Meet to look at the budget', 'HQ'],
+      ['Meet at HQ and take a look at the budget', 'Meet and take a look at the budget', 'HQ'],
+      ['Drinks at Blue Bottle at sunset', 'Drinks at sunset', 'Blue Bottle'],
+    ]) {
+      const parsed = parseQuickEvent(`${line} 3pm`, context());
+      expect(parsed.errors, line).toEqual([]);
+      expect(parsed.value.title, line).toBe(title);
+      expect(parsed.value.location, line).toBe(place);
+    }
+  });
+
+  test('words like those do not hide a real place', () => {
+    for (const [line, title, place] of [
+      ['Work at the library', 'Work', 'the library'],
+      ['Market outlook at HQ', 'Market outlook', 'HQ'],
+      ['Final look, at HQ', 'Final look', 'HQ'],
+      ['Dinner with the stars at HQ', 'Dinner with the stars', 'HQ'],
+      ['Review action points at HQ', 'Review action points', 'HQ'],
+      ['Dinner at Dawn', 'Dinner', 'Dawn'],
+      ['Snack at lunch counter', 'Snack', 'lunch counter'],
+      ['Picnic at the end of the pier', 'Picnic', 'the end of the pier'],
+      ['Open house look at 100 Main St', 'Open house look', '100 Main St'],
+      ['Final look located at HQ', 'Final look', 'HQ'],
+    ]) {
+      const parsed = parseQuickEvent(`${line} 3pm`, context());
+      expect(parsed.errors, line).toEqual([]);
+      expect(parsed.value.title, line).toBe(title);
+      expect(parsed.value.location, line).toBe(place);
+    }
+  });
+
+  test('a clock with “-ish” after “at” is that clock, not a place', () => {
+    for (const [line, start] of [
+      ['Lunch at noon-ish', '12:00'], ['Lunch at noonish', '12:00'], ['Lunch at 1pm-ish', '13:00'], ['Lunch at 11:15ish', '11:15'],
+    ]) {
+      const parsed = parseQuickEvent(`${line} at HQ`, context());
+      expect(parsed.errors, line).toEqual([]);
+      expect(parsed.value.title, line).toBe('Lunch');
+      expect(parsed.value.start, line).toBe(start);
+      expect(parsed.value.location, line).toBe('HQ');
+    }
+  });
+
   test('loc: outranks “at”, and “at” never takes the whole title', () => {
     const named = parseQuickEvent('Look at the budget loc:HQ', context());
     expect(named.value.title).toBe('Look at the budget');
