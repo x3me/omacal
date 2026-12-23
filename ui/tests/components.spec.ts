@@ -7544,6 +7544,16 @@ test.describe('the ICS import panel', () => {
     // let through when it clipped it.
     expect(await page.evaluate(([x, y]) =>
       !!document.elementFromPoint(x, y)?.closest('[role="listbox"]'), [l!.x + 20, below])).toBe(true);
+    // WebKitGTK also cuts the list at any ancestor that clips or scrolls,
+    // which neither engine here does (seen in the app, 2026-12-23), so the
+    // rule itself is pinned: nothing between the list and the page may.
+    expect(await list.evaluate((el) => {
+      const clips: string[] = [];
+      for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+        if (getComputedStyle(n).overflow !== 'visible') clips.push(n.className);
+      }
+      return clips;
+    })).toEqual([]);
   });
 });
 

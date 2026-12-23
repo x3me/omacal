@@ -129,22 +129,23 @@
     <p class="file" title={fileName(path)}>{fileName(path)}</p>
   </header>
 
-  <div class="body">
-    {#if options.length === 0}
-      <p class="note">No calendar here can be written to.</p>
-    {:else}
-      <!-- The app's own picker, not a `<select>`: GTK draws a select's
-           field and list itself, a white-edged box with the text against
-           its left edge and none of the theme's colours (same report), and
-           every other calendar choice in the app shows the calendar's
-           colour beside its name. -->
-      <div class="pick">
-        <span aria-hidden="true">Into</span>
-        <ListPicker wide label="Import into" choices={choices} value={calendarId}
-                    disabled={busy} onpick={(id) => { if (id !== null) calendarId = id; }} />
-      </div>
-    {/if}
+  <!-- Above the scrolling body, not in it, for the picker's list (`.panel`). -->
+  {#if options.length === 0}
+    <p class="note none">No calendar here can be written to.</p>
+  {:else}
+    <!-- The app's own picker, not a `<select>`: GTK draws a select's
+         field and list itself, a white-edged box with the text against
+         its left edge and none of the theme's colours (same report), and
+         every other calendar choice in the app shows the calendar's
+         colour beside its name. -->
+    <div class="pick">
+      <span aria-hidden="true">Into</span>
+      <ListPicker wide label="Import into" choices={choices} value={calendarId}
+                  disabled={busy} onpick={(id) => { if (id !== null) calendarId = id; }} />
+    </div>
+  {/if}
 
+  <div class="body">
     {#if error}
       <p class="note err" role="alert">{error}</p>
     {:else if plan === null && options.length > 0}
@@ -198,13 +199,16 @@
   /* Quick add's scrim and panel. Centred by its insets rather than a
      transform: a transform makes the panel the containing block of the
      picker's fixed list, and the panel's own clipping then cut the list off
-     at its edge. */
+     at its edge. Nor may the panel clip at all: WebKitGTK cuts the fixed list
+     at an `overflow: hidden` panel even so, where Chromium and Playwright's
+     WebKit do not (2026-12-23), and a scrolling body does the same. So the
+     body scrolls, the panel does not clip, and the picker sits outside both. */
   .scrim { position: fixed; inset: 0; z-index: 40; border: 0;
            background: color-mix(in srgb, var(--bg) 48%, transparent); }
   .panel { position: fixed; z-index: 41; inset: 0; margin: auto;
            width: 460px; max-width: calc(100vw - 32px);
            height: fit-content; max-height: min(80vh, 640px);
-           display: flex; flex-direction: column; overflow: hidden;
+           display: flex; flex-direction: column;
            color: var(--text); background: var(--surface);
            border: 1px solid var(--hairline); border-radius: 12px;
            box-shadow: 0 18px 60px rgba(0, 0, 0, .55); font-size: 13px; }
@@ -215,12 +219,14 @@
           overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .body { display: flex; flex-direction: column; gap: 10px; min-height: 0;
-          overflow-y: auto; padding: 2px 18px 16px; }
+          overflow-y: auto; padding: 0 18px 16px; }
   .body > p { margin: 0; }
 
   /* The picker's field takes the row's height, the height of quick add's
      buttons, rather than its own line's. */
-  .pick { display: flex; align-items: stretch; gap: 10px; height: 30px; }
+  .pick { display: flex; flex: none; align-items: stretch; gap: 10px; height: 30px;
+          padding: 2px 18px 10px; }
+  .none { margin: 0; padding: 2px 18px 10px; }
   .pick > span { align-self: center; color: var(--muted); }
 
   .summary { font-weight: 500; }
