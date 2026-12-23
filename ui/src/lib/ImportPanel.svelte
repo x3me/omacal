@@ -7,6 +7,7 @@
   import { formatClock } from './timefmt';
   import { formatDate } from './datefmt';
   import { writableCalendars, type Calendar } from './calendars';
+  import ListPicker, { type ListChoice } from './ListPicker.svelte';
   import {
     fileName, planIcsImport, planSummary, runIcsImport,
     type ImportReport, type Planned,
@@ -29,6 +30,8 @@
   } = $props();
 
   const options = $derived(writableCalendars(calendars));
+  const choices = $derived<ListChoice[]>(
+    options.map((c) => ({ id: c.id, name: c.summary, color: c.color_hex })));
   let calendarId = $state<number | null>(null);
   let plan = $state<Planned[] | null>(null);
   let report = $state<ImportReport | null>(null);
@@ -97,106 +100,165 @@
 
 <div class="scrim" role="presentation" onclick={() => { if (!busy) onclose(); }}></div>
 <div class="panel" role="dialog" aria-modal="true" aria-label="Import {fileName(path)}">
-  <h2>Import {fileName(path)}</h2>
+  <!-- Quick add's frame: a title, the file it came from under it, the body,
+       and the buttons on a bar of their own. The file's name was the title,
+       and a name a browser saved as `event-<uuid>.ics` filled the whole top
+       of the panel in bold (reported 2026-12-22). It is still here, in full
+       on hover, but as the line that says where the events come from. -->
+  <header>
+    <h2>Import events</h2>
+    <p class="file" title={fileName(path)}>{fileName(path)}</p>
+  </header>
 
-  {#if report}
-    <p class="summary">
-      {report.imported} event{report.imported === 1 ? '' : 's'} imported.
-    </p>
-    {#if report.failed.length > 0}
-      <p class="note err">
-        {report.failed.length} could not be created:
-        {report.failed.map((f) => f.summary).join(', ')}
+  <div class="body">
+    {#if report}
+      <p class="summary">
+        {report.imported} event{report.imported === 1 ? '' : 's'} imported.
       </p>
-    {/if}
-    <div class="actions">
-      <button class="go" onclick={onclose}>Done</button>
-    </div>
-  {:else}
-    {#if options.length === 0}
-      <p class="note">No calendar here can be written to.</p>
+      {#if report.failed.length > 0}
+        <p class="note err">
+          {report.failed.length} could not be created:
+          {report.failed.map((f) => f.summary).join(', ')}
+        </p>
+      {/if}
     {:else}
-      <label class="pick">
-        Into
-        <select bind:value={calendarId} disabled={busy}>
-          {#each options as c (c.id)}
-            <option value={c.id}>{c.summary}</option>
-          {/each}
-        </select>
-      </label>
-    {/if}
-
-    {#if error}
-      <p class="note err" role="alert">{error}</p>
-    {:else if plan === null && options.length > 0}
-      <p class="note">Reading…</p>
-    {:else if plan}
-      <p class="summary">{planSummary(plan)}</p>
-      <!-- Named, not counted — and now on both sides of the line (#112).
-           The skipped list was already here on that principle; a count alone
-           for what *will* arrive asked the user to trust a number about a
-           file they did not write. An import writes many events at once, so
-           the one thing worse than not importing is importing something
-           other than what the file said, and a name and a date is what makes
-           that checkable before the button rather than after it. -->
-      {#if arriving.length > 0}
-        <ul class="arriving">
-          {#each arriving as p (p.summary + p.start_ms)}
-            <li>
-              <span class="what">{p.summary}</span>
-              <span class="when">{whenOf(p)}</span>
-              {#if p.repeat}<span class="rep">{p.repeat}</span>{/if}
-            </li>
-          {/each}
-        </ul>
+      {#if options.length === 0}
+        <p class="note">No calendar here can be written to.</p>
+      {:else}
+        <!-- The app's own picker, not a `<select>`: GTK draws a select's
+             field and list itself, a white-edged box with the text against
+             its left edge and none of the theme's colours (same report), and
+             every other calendar choice in the app shows the calendar's
+             colour beside its name. -->
+        <div class="pick">
+          <span aria-hidden="true">Into</span>
+          <ListPicker wide label="Import into" choices={choices} value={calendarId}
+                      disabled={busy} onpick={(id) => { if (id !== null) calendarId = id; }} />
+        </div>
       {/if}
-      {#if skipped.length > 0}
-        <ul class="skipped">
-          {#each skipped as s (s.summary + s.reason)}
-            <li><span class="what">{s.summary}</span><span class="why">{s.reason}</span></li>
-          {/each}
-        </ul>
-      {/if}
-      <p class="fine">Guests are never invited by an import.</p>
-    {/if}
 
-    <div class="actions">
-      <button onclick={onclose} disabled={busy}>Cancel</button>
+      {#if error}
+        <p class="note err" role="alert">{error}</p>
+      {:else if plan === null && options.length > 0}
+        <p class="note">Reading…</p>
+      {:else if plan}
+        <p class="summary">{planSummary(plan)}</p>
+        <!-- Named, not counted — and now on both sides of the line (#112).
+             The skipped list was already here on that principle; a count alone
+             for what *will* arrive asked the user to trust a number about a
+             file they did not write. An import writes many events at once, so
+             the one thing worse than not importing is importing something
+             other than what the file said, and a name and a date is what makes
+             that checkable before the button rather than after it. -->
+        {#if arriving.length > 0}
+          <ul class="arriving quiet-scroll">
+            {#each arriving as p (p.summary + p.start_ms)}
+              <li>
+                <span class="what">{p.summary}</span>
+                <span class="when">{whenOf(p)}</span>
+                {#if p.repeat}<span class="rep">{p.repeat}</span>{/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if skipped.length > 0}
+          <!-- Its reason under its name, and both in full: beside each other
+               the name got what the reason left, "Third Thur…". -->
+          <span class="label">Skipped</span>
+          <ul class="skipped quiet-scroll">
+            {#each skipped as s (s.summary + s.reason)}
+              <li><span class="what">{s.summary}</span><span class="why">{s.reason}</span></li>
+            {/each}
+          </ul>
+        {/if}
+        <p class="fine">Guests are never invited by an import.</p>
+      {/if}
+    {/if}
+  </div>
+
+  <footer>
+    {#if report}
+      <span class="grow"></span>
+      <button class="go" onclick={onclose}>Done</button>
+    {:else}
+      <button class="quiet" onclick={onclose} disabled={busy}>Cancel</button>
+      <span class="grow"></span>
       <button class="go" onclick={run} disabled={busy || importing === 0}>
         {busy ? 'Importing…' : `Import ${importing}`}
       </button>
-    </div>
-  {/if}
+    {/if}
+  </footer>
 </div>
 
 <style>
-  .scrim { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, .35); border: 0; }
-  .panel { position: fixed; z-index: 41; top: 50%; left: 50%; transform: translate(-50%, -50%);
-           width: 380px; max-height: 70vh; overflow-y: auto;
-           background: var(--surface); border: 1px solid var(--hairline);
-           border-radius: 10px; padding: 16px 18px; box-shadow: 0 10px 34px rgba(0, 0, 0, .5);
-           font-size: 12.5px; color: var(--text); }
-  h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
-  .pick { display: flex; align-items: center; gap: 8px; color: var(--muted); }
-  .pick select { flex: 1; font: inherit; }
-  .summary { margin: 12px 0 6px; font-weight: 500; }
-  .note { margin: 8px 0; color: var(--muted); }
-  .note.err { color: var(--error); }
-  .skipped, .arriving { list-style: none; margin: 6px 0 0; padding: 0; max-height: 30vh;
-                        overflow-y: auto; scrollbar-width: none; }
-  .skipped::-webkit-scrollbar, .arriving::-webkit-scrollbar { display: none; }
-  .skipped li, .arriving li { display: flex; gap: 8px; padding: 3px 0;
-                              border-top: 1px solid var(--hairline); }
-  .when { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
-  .rep { flex: 0 0 auto; color: var(--muted); font-size: 11px; opacity: .8; }
-  .arriving .what { flex: 1 1 auto; }
-  .what { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .why { flex: 1 1 auto; color: var(--muted); font-size: 11px; }
-  .fine { margin: 10px 0 0; color: var(--muted); font-size: 11px; }
-  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
-  .actions button { font: inherit; padding: 5px 12px; border-radius: 6px;
-                    border: 1px solid var(--hairline); background: none; color: var(--text);
-                    cursor: pointer; }
-  .actions .go { background: var(--accent-fill); color: var(--on-accent); border-color: transparent; }
-  .actions button:disabled { opacity: .5; cursor: default; }
+  /* Quick add's scrim and panel. Centred by its insets rather than a
+     transform: a transform makes the panel the containing block of the
+     picker's fixed list, and the panel's own clipping then cut the list off
+     at its edge. */
+  .scrim { position: fixed; inset: 0; z-index: 40; border: 0;
+           background: color-mix(in srgb, var(--bg) 48%, transparent); }
+  .panel { position: fixed; z-index: 41; inset: 0; margin: auto;
+           width: 460px; max-width: calc(100vw - 32px);
+           height: fit-content; max-height: min(80vh, 640px);
+           display: flex; flex-direction: column; overflow: hidden;
+           color: var(--text); background: var(--surface);
+           border: 1px solid var(--hairline); border-radius: 12px;
+           box-shadow: 0 18px 60px rgba(0, 0, 0, .55); font-size: 13px; }
+
+  header { padding: 16px 18px 12px; }
+  h2 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -.015em; }
+  .file { margin: 3px 0 0; color: var(--muted); font-size: 12.5px;
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .body { display: flex; flex-direction: column; gap: 10px; min-height: 0;
+          overflow-y: auto; padding: 2px 18px 16px; }
+  .body > p { margin: 0; }
+
+  /* The picker's field takes the row's height, the height of quick add's
+     buttons, rather than its own line's. */
+  .pick { display: flex; align-items: stretch; gap: 10px; height: 30px; }
+  .pick > span { align-self: center; color: var(--muted); }
+
+  .summary { font-weight: 500; }
+  .note { color: var(--muted); }
+  /* Quick add's error: tinted, so it reads as the answer and not a hint. */
+  .note.err { padding: 6px 8px; border-radius: 6px; font-size: 12px; line-height: 1.4;
+              color: var(--error); background: color-mix(in srgb, var(--error) 9%, transparent); }
+
+  /* Quick add's card: rows on a faint fill, a hairline between them. Each
+     list keeps its own height cap, so a long file's skipped list still shows
+     without scrolling past every event it will import. */
+  .arriving, .skipped { list-style: none; margin: 0; padding: 0; flex: none;
+                        max-height: 30vh; overflow-y: auto;
+                        border: 1px solid var(--hairline); border-radius: 8px;
+                        background: color-mix(in srgb, var(--text) 3%, transparent); }
+  li + li { border-top: 1px solid var(--hairline); }
+  .arriving li { display: flex; align-items: baseline; gap: 8px; padding: 7px 10px; }
+  .arriving .what { flex: 1 1 auto; min-width: 0; overflow: hidden;
+                    text-overflow: ellipsis; white-space: nowrap; }
+  .when { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  /* Quick add's matched chip: a cadence is a property of the row, not more
+     of its time. */
+  .rep { flex: none; padding: 1px 7px; border-radius: 999px; color: var(--muted);
+         font-size: 11px; background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .skipped li { display: flex; flex-direction: column; gap: 2px; padding: 7px 10px; }
+  .skipped .what { overflow-wrap: anywhere; }
+  .why { color: var(--muted); font-size: 12px; line-height: 1.4; }
+  .label { margin: 4px 0 -4px; color: var(--muted); font-size: 10.5px;
+           letter-spacing: .06em; text-transform: uppercase; }
+  .fine { color: var(--muted); font-size: 12px; }
+
+  footer { display: flex; align-items: center; gap: 7px; padding: 10px 14px;
+           border-top: 1px solid var(--hairline); }
+  .grow { flex: 1; }
+  /* `font: inherit` and then the longhands, quick add's reason: a size in the
+     shorthand beside `inherit` drops the whole declaration. */
+  footer button { font: inherit; font-size: 13px; line-height: 1.2; padding: 6px 12px;
+                  border-radius: 6px; border: 1px solid var(--hairline); background: none;
+                  color: var(--text); cursor: pointer; }
+  footer .quiet { color: var(--muted); border-color: transparent; }
+  footer .quiet:hover:not(:disabled) { color: var(--text); }
+  footer .go { background: var(--accent-fill); color: var(--on-accent);
+               border-color: var(--accent-fill); font-weight: 600; }
+  footer button:disabled { opacity: .42; cursor: default; }
 </style>

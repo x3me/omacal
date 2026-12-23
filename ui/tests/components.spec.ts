@@ -1,8 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
 import {
-  EXPORT_OCCURRENCE_START,
+  APP_PRIMARY_CALENDAR_ID, EXPORT_OCCURRENCE_START,
   FIXED_NOW, FORM_FALLBACK_ID, FORM_NOW, FORM_OTHER_ACCOUNT_NAME, FORM_UNWRITABLE_ID,
-  FORM_UNWRITABLE_NAMES,
+  FORM_UNWRITABLE_NAMES, LONG_ICS,
   MON, MONTH_2026_NOW, POPOVER_DETAILS, POPOVER_REFRESHED_DETAIL,
   TRIP_END_DATE, TRIP_FIRST_DAY, TRIP_LAST_DAY, popoverWeekWithResponse, UNBREAKABLE,
   WEEK_NOW, WEEK_NOW_INSIDE, YEAR_2026_NOW,
@@ -7428,6 +7428,72 @@ test.describe('the ICS import panel', () => {
     await p.getByRole('button', { name: 'Import 2' }).click();
     await expect(p.getByText('2 events imported.')).toBeVisible();
     await expect(p.getByRole('button', { name: 'Done' })).toBeVisible();
+  });
+
+  /** Reported 2026-12-22, a screenshot of the panel beside the rest of the
+   *  app: "it looks squished and bad". These pin what was wrong in it. */
+
+  // The `<select>` it had was drawn by GTK: a white-edged box, the name
+  // against its left edge, and a list in the system's colours.
+  test("the calendar is picked from the app's own list, and the plan follows the pick", async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const p = panel(page, 'work.ics');
+    await expect(p.locator('select')).toHaveCount(0);
+    const into = p.getByRole('combobox', { name: 'Import into' });
+    await expect(into).toHaveText('Team');
+    await into.click();
+    await p.getByRole('option', { name: 'Personal' }).click();
+    await expect(into).toHaveText('Personal');
+    await expect.poll(() => page.evaluate(() => window.__harness.calls
+      .filter((c) => c.cmd === 'plan_ics_import').map((c) => (c.args as { calendarId: number }).calendarId).pop()))
+      .toBe(APP_PRIMARY_CALENDAR_ID);
+  });
+
+  // The file's name was the title, and a saved invitation's name is an id.
+  test('a long file name takes one line under the title and stays inside the panel', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'longname'));
+    const p = panel(page, LONG_ICS);
+    await expect(p.getByRole('heading', { name: 'Import events' })).toBeVisible();
+    const file = p.getByTitle(LONG_ICS);
+    await expect(file).toBeVisible();
+    const { lines, right, panelRight } = await file.evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const tops = new Set([...range.getClientRects()].map((r) => Math.round(r.top)));
+      return { lines: tops.size, right: el.getBoundingClientRect().right,
+               panelRight: el.closest('[role="dialog"]')!.getBoundingClientRect().right };
+    });
+    expect(lines).toBe(1);
+    expect(right).toBeLessThanOrEqual(panelRight);
+  });
+
+  // Beside its reason, a skipped event's name got what the reason left over:
+  // "Third Thur…".
+  test('a skipped event is named in full, with its reason under it', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const row = panel(page, 'work.ics').locator('.skipped li');
+    const name = row.getByText('Third Thursday', { exact: true });
+    const why = row.getByText(/repeats in a way/);
+    expect(await name.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    const [n, w] = [await name.boundingBox(), await why.boundingBox()];
+    expect(w!.y).toBeGreaterThanOrEqual(n!.y + n!.height - 1);
+  });
+
+  // Centred by a transform, the panel was the containing block of the
+  // picker's fixed list, and its own clipping cut the list at its edge.
+  test("the calendar list opens whole, past the panel's edge", async ({ page }) => {
+    await page.goto(show('ImportPanel', 'many-calendars'));
+    const p = panel(page, 'nothing-much.ics');
+    await p.getByRole('combobox', { name: 'Import into' }).click();
+    const list = p.getByRole('listbox', { name: 'Import into' });
+    await expect(list).toBeVisible();
+    const [l, d] = [await list.boundingBox(), await p.boundingBox()];
+    const below = d!.y + d!.height + 10;
+    expect(l!.y + l!.height).toBeGreaterThan(below);
+    // What is under the pointer there is the list, not whatever the panel
+    // let through when it clipped it.
+    expect(await page.evaluate(([x, y]) =>
+      !!document.elementFromPoint(x, y)?.closest('[role="listbox"]'), [l!.x + 20, below])).toBe(true);
   });
 });
 
