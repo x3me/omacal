@@ -3215,6 +3215,70 @@ test.describe('App', () => {
     expect(args.fields.weeklyDays).toEqual(['MO', 'WE', 'FR']);
   });
 
+  /** The empty panel opens with both its buttons disabled, and a button faded
+   *  as a whole takes its label and its fill towards each other: Create was
+   *  2.43:1 on Omarchy's Nord and 1.84:1 at the lowest (reported 2026-12-23).
+   *  So the label and its hint keep 3:1 over what is painted under them, any
+   *  fading by the button or the panel included, and what says the button is
+   *  not ready is the accent's fill, there only once it can be pressed. */
+  test("quick-add's buttons can be read before they can be pressed, in every theme", async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    const create = quick.getByRole('button', { name: /^Create event/ });
+    await expect(create).toBeDisabled();
+    await expect(quick.getByRole('button', { name: /^Continue editing/ })).toBeDisabled();
+
+    const builtIn: { appearance: string; palette: Record<string, unknown> }[] =
+      await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('appearance_previews'));
+    const themes = [
+      { appearance: 'nord', palette: { bg: '#2e3440', surface: '#353b47', text: '#d8dee9',
+                                       muted: '#adb5c4', accent: '#81a1c1', is_dark: true } },
+      ...builtIn,
+    ];
+    expect(themes.length).toBeGreaterThan(8);
+    for (const { appearance, palette } of themes) {
+      await page.evaluate((p) => window.__harness.emit('theme-changed', p), palette);
+      const inks = await quick.locator('footer button:disabled, footer button:disabled kbd').evaluateAll((els) => {
+        const parse = (css: string) => {
+          const n = (css.match(/[\d.]+/g) ?? []).map(Number);
+          const scale = css.startsWith('color(') ? 255 : 1;
+          return [n[0] * scale, n[1] * scale, n[2] * scale, n[3] ?? 1];
+        };
+        const mix = (top: number[], under: number[], a: number) =>
+          [0, 1, 2].map((i) => top[i] * a + under[i] * (1 - a));
+        const lum = (c: number[]) => {
+          const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        return els.map((el) => {
+          const chain: Element[] = [];
+          for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e);
+          // An element's opacity fades its fill, its children and its text as
+          // one, so each is painted with everything in it, and then faded.
+          const paint = (i: number, under: number[], ink: boolean): number[] => {
+            if (i === chain.length) return under;
+            const style = getComputedStyle(chain[i]);
+            const fill = parse(style.backgroundColor);
+            let c = paint(i + 1, mix(fill, under, fill[3]), ink);
+            if (ink && i === chain.length - 1) { const t = parse(style.color); c = mix(t, c, t[3]); }
+            return mix(c, under, Number(style.opacity));
+          };
+          const [hi, lo] = [true, false].map((ink) => lum(paint(0, [0, 0, 0], ink))).sort((x, y) => y - x);
+          return { what: el.textContent, ratio: (hi + 0.05) / (lo + 0.05) };
+        });
+      });
+      expect(inks, appearance).toHaveLength(4);
+      for (const { what, ratio } of inks) expect(ratio, `${appearance}: ${what}`).toBeGreaterThanOrEqual(3);
+    }
+
+    const fill = () => create.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(await fill()).toBe('rgba(0, 0, 0, 0)');
+    await quick.getByLabel('Describe the event').fill('Lunch tomorrow noon');
+    await expect(create).toBeEnabled();
+    expect(await fill()).not.toBe('rgba(0, 0, 0, 0)');
+  });
+
   /** Quick add's type, and the weekday row it hands the form to, as their
    *  rules set it. Six of those rules were written `font: <size>/<line-height>
    *  inherit`, which no engine accepts (`inherit` is a whole value, never a

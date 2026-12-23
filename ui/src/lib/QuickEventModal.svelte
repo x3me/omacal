@@ -250,7 +250,14 @@
   footer button { border: 1px solid var(--hairline); border-radius: 6px;
                   padding: 6px 11px; color: var(--text); background: none;
                   font: inherit; font-size: 13px; line-height: 1.2; cursor: pointer; }
-  footer button:disabled { opacity: .42; cursor: default; }
+  /* A button that cannot be pressed yet loses its fill and says its label in
+     a quieter ink, over the panel. Fading the whole button instead, as this
+     did at 42%, drew the label and the accent under it towards each other:
+     Create was 2.43:1 on Omarchy's Nord and 1.84:1 at the lowest (reported
+     2026-12-23). The empty panel opens with both buttons like this, and they
+     are how it says which keys do what. */
+  footer button:disabled { color: color-mix(in srgb, var(--muted) 82%, transparent);
+                           background: none; border-color: var(--hairline); cursor: default; }
   .quiet { color: var(--muted); border-color: transparent; }
   .edit { background: color-mix(in srgb, var(--text) 5%, transparent); }
   /* A hint is drawn on its button, so it takes the button's ink, and all of
