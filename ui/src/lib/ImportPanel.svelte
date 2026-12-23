@@ -270,7 +270,11 @@
   footer .quiet:hover:not(:disabled) { color: var(--text); }
   footer .go { background: var(--accent-fill); color: var(--on-accent);
                border-color: var(--accent-fill); font-weight: 600; }
-  footer button:disabled { opacity: .42; cursor: default; }
+  /* A button that cannot be pressed still has to be read. Fading the whole
+     button took its label and its fill towards each other, so the fill goes
+     instead, and the label is a quieter muted over the panel. */
+  footer button:disabled { color: color-mix(in srgb, var(--muted) 82%, transparent); cursor: default; }
+  footer .go:disabled { background: none; border-color: var(--hairline); }
   /* Quick add's hint on its button, and its reason: the button's ink, all of
      it, with only the box's line fainter. */
   footer kbd { margin-left: 6px; padding: 1px 4px; border-radius: 4px; color: inherit;

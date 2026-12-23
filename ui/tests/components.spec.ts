@@ -7376,6 +7376,82 @@ test.describe('the ICS import panel', () => {
     await expect(p.getByRole('button', { name: 'Import 0' })).toBeDisabled();
   });
 
+  /** A disabled button was the whole button at 42% opacity, which takes its
+   *  label and its fill towards each other. Both of the panel's disabled
+   *  states are measured: a file with nothing in it, and an import that is
+   *  still running, which disables Cancel too. The label and its key hint
+   *  keep 3:1 over what is painted under them, any fading by the button or
+   *  the panel included. */
+  for (const state of ['nothing to import', 'importing'] as const) {
+    test(`a disabled button can be read in every theme: ${state}`, async ({ page }) => {
+      const running = state === 'importing';
+      await page.goto(show('ImportPanel', running ? 'mixed' : 'nothing'));
+      const p = panel(page, running ? 'work.ics' : 'nothing.ics');
+      const go = p.locator('footer button').last();
+      const fill = () => go.evaluate((el) => getComputedStyle(el).backgroundColor);
+      if (running) {
+        await expect(go).toBeEnabled();
+        expect(await fill()).not.toBe('rgba(0, 0, 0, 0)');
+        // An import that never answers, so the panel stays busy.
+        await page.evaluate(() => {
+          const tauri = (window as any).__TAURI_INTERNALS__;
+          const invoke = tauri.invoke;
+          tauri.invoke = (cmd: string, ...rest: unknown[]) =>
+            cmd === 'run_ics_import' ? new Promise(() => {}) : invoke(cmd, ...rest);
+        });
+        await go.click();
+        await expect(go).toHaveText('Importing…');
+      }
+      await expect(go).toBeDisabled();
+      // What says it is not ready is the accent's fill, gone.
+      expect(await fill()).toBe('rgba(0, 0, 0, 0)');
+
+      const builtIn: { appearance: string; palette: Record<string, unknown> }[] =
+        await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('appearance_previews'));
+      const themes = [
+        { appearance: 'nord', palette: { bg: '#2e3440', surface: '#353b47', text: '#d8dee9',
+                                         muted: '#adb5c4', accent: '#81a1c1', is_dark: true } },
+        ...builtIn,
+      ];
+      expect(themes.length).toBeGreaterThan(8);
+      for (const { appearance, palette } of themes) {
+        await page.evaluate((c) => (window as any).__setPalette(c), palette);
+        const inks = await p.locator('footer button:disabled, footer button:disabled kbd').evaluateAll((els) => {
+          const parse = (css: string) => {
+            const n = (css.match(/[\d.]+/g) ?? []).map(Number);
+            const scale = css.startsWith('color(') ? 255 : 1;
+            return [n[0] * scale, n[1] * scale, n[2] * scale, n[3] ?? 1];
+          };
+          const mix = (top: number[], under: number[], a: number) =>
+            [0, 1, 2].map((i) => top[i] * a + under[i] * (1 - a));
+          const lum = (c: number[]) => {
+            const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          };
+          return els.map((el) => {
+            const chain: Element[] = [];
+            for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e);
+            // An element's opacity fades its fill, its children and its text
+            // as one, so each is painted with everything in it, then faded.
+            const paint = (i: number, under: number[], ink: boolean): number[] => {
+              if (i === chain.length) return under;
+              const style = getComputedStyle(chain[i]);
+              const bg = parse(style.backgroundColor);
+              let c = paint(i + 1, mix(bg, under, bg[3]), ink);
+              if (ink && i === chain.length - 1) { const t = parse(style.color); c = mix(t, c, t[3]); }
+              return mix(c, under, Number(style.opacity));
+            };
+            const [hi, lo] = [true, false].map((ink) => lum(paint(0, [0, 0, 0], ink))).sort((x, y) => y - x);
+            return { what: el.textContent, ratio: (hi + 0.05) / (lo + 0.05) };
+          });
+        });
+        // Import and its hint, or Cancel and Import, which has no hint then.
+        expect(inks, appearance).toHaveLength(2);
+        for (const { what, ratio } of inks) expect.soft(ratio, `${appearance}: ${what}`).toBeGreaterThanOrEqual(3);
+      }
+    });
+  }
+
   test('a file that is not a calendar says so instead of a plan', async ({ page }) => {
     await page.goto(show('ImportPanel', 'unreadable'));
     const p = panel(page, 'bad.ics');
