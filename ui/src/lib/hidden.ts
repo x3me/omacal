@@ -27,10 +27,14 @@ export type HiddenEvent = {
   calendar: string;
 };
 
-/** Hides the event `eventId` belongs to: the whole series, if it repeats. */
-export const hideEvent = (eventId: number) => invoke<void>('hide_event', { eventId });
+/** What an event is hidden under, and so what shows it again. */
+export type HiddenKey = Pick<HiddenEvent, 'calendar_id' | 'gid'>;
 
-export const unhideEvent = (h: Pick<HiddenEvent, 'calendar_id' | 'gid'>) =>
+/** Hides the event `eventId` belongs to: the whole series, if it repeats.
+ *  Answers the key that undoes it, `null` if the event was already gone. */
+export const hideEvent = (eventId: number) => invoke<HiddenKey | null>('hide_event', { eventId });
+
+export const unhideEvent = (h: HiddenKey) =>
   invoke<void>('unhide_event', { calendarId: h.calendar_id, gid: h.gid });
 
 export const hiddenEvents = () => invoke<HiddenEvent[]>('hidden_events');

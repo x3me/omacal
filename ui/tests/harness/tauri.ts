@@ -84,6 +84,8 @@ export type Harness = {
   failNextWeek(message: string): void;
   /** Makes the next `hide_event` reject with `message`. */
   failNextHide(message: string): void;
+  /** Answers event `id`'s details as a repeating event's from here on. */
+  makeRepeating(id: number): void;
   /** Start with no task lists and no tasks: the Google-only install, which
    *  has nowhere to put a task until `create_local_task_list` makes one. */
   noTaskLists(): void;
@@ -374,6 +376,7 @@ const harness: Harness = {
   failNextHide(message) {
     failHideOnce = message;
   },
+  makeRepeating(id) { POPOVER_DETAILS[id] = { ...POPOVER_DETAILS[id], is_recurring: true }; },
   noTaskLists() {
     taskLists = [];
     taskRows = [];
@@ -1615,9 +1618,13 @@ export function installTauriStub(scenario: string): Harness {
           repeats: d?.is_recurring ?? false, organizer_email: d?.organizer_email ?? null, calendar: 'Work',
         });
         responseData.invites = (responseData.invites ?? []).filter((inv: { id: number }) => inv.id !== args.eventId);
-        return null;
+        const { calendar_id, gid } = hiddenRows.get(args.eventId)!;
+        return { calendar_id, gid };
       }
       case 'unhide_event':
+        if (sessionStorage.getItem('omacal-stub-unhide-error')) {
+          return Promise.reject(sessionStorage.getItem('omacal-stub-unhide-error'));
+        }
         for (const [id, row] of hiddenRows) {
           if (row.calendar_id === args.calendarId && row.gid === args.gid) hiddenRows.delete(id);
         }

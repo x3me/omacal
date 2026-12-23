@@ -26,18 +26,33 @@ pub const NOT_HIDDEN: &str = "NOT EXISTS (SELECT 1 FROM hidden_events h
 /// Hides the event `event_id` belongs to — the whole series when it repeats,
 /// whichever occurrence was clicked. Idempotent, and a no-op for an id that
 /// is no longer there.
-pub async fn hide_event(pool: &SqlitePool, event_id: i64, now_ms: i64) -> anyhow::Result<()> {
-    sqlx::query(
-        "INSERT INTO hidden_events (calendar_id, gid, hidden_at_ms)
-         SELECT calendar_id, COALESCE(recurring_event_id, google_id), ?2
-           FROM events WHERE id = ?1
-         ON CONFLICT (calendar_id, gid) DO NOTHING",
+///
+/// Answers the calendar and id it is hidden under, which is what
+/// [`unhide_event`] takes to undo it: for an occurrence that is its series'
+/// id and not its own. `None` when there was no such event to hide.
+pub async fn hide_event(
+    pool: &SqlitePool,
+    event_id: i64,
+    now_ms: i64,
+) -> anyhow::Result<Option<(i64, String)>> {
+    let key: Option<(i64, String)> = sqlx::query_as(
+        "SELECT calendar_id, COALESCE(recurring_event_id, google_id) FROM events WHERE id = ?1",
     )
     .bind(event_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((calendar_id, gid)) = key else { return Ok(None) };
+    sqlx::query(
+        "INSERT INTO hidden_events (calendar_id, gid, hidden_at_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT (calendar_id, gid) DO NOTHING",
+    )
+    .bind(calendar_id)
+    .bind(&gid)
     .bind(now_ms)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(Some((calendar_id, gid)))
 }
 
 /// Shows a hidden event again. A no-op when it was not hidden.
@@ -255,7 +270,8 @@ mod tests {
         copy.calendar_id = 2;
         upsert_event(&pool, &copy).await.unwrap();
 
-        hide_event(&pool, moved_id, NOW).await.unwrap();
+        let key = hide_event(&pool, moved_id, NOW).await.unwrap();
+        assert_eq!(key, Some((1, "ser".to_string())), "what undoes it is the series' id");
 
         let left = events_in_window(&pool, NOW - DAY, NOW + 30 * DAY).await.unwrap();
         assert_eq!(left.iter().map(|e| (e.calendar_id, e.google_id.as_str())).collect::<Vec<_>>(), [(2, "ser")]);
@@ -272,7 +288,7 @@ mod tests {
         let id = upsert_event(&pool, &invite("spam", NOW + HOUR)).await.unwrap();
         hide_event(&pool, id, NOW).await.unwrap();
         hide_event(&pool, id, NOW + 5).await.unwrap();
-        hide_event(&pool, 999_999, NOW).await.unwrap();
+        assert_eq!(hide_event(&pool, 999_999, NOW).await.unwrap(), None);
         let rows: Vec<(String, i64)> = sqlx::query_as("SELECT gid, hidden_at_ms FROM hidden_events")
             .fetch_all(&pool).await.unwrap();
         assert_eq!(rows, [("spam".to_string(), NOW)]);

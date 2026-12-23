@@ -35,7 +35,7 @@
   import { refreshTasks, setTaskRows, taskListRows, taskRows } from './lib/taskstore.svelte';
   import { isIcs, type ImportReport } from './lib/importics';
   import { changedMeetings, declinedGuests, pendingInvites, type TrayJump } from './lib/invites';
-  import { hideEvent } from './lib/hidden';
+  import { hideEvent, unhideEvent, type HiddenKey } from './lib/hidden';
   import {
     addGoogleCalendar, calendarColor, getCalendars, offerableCalendarId, setCalendarSelected, type Calendar,
   } from './lib/calendars';
@@ -537,7 +537,9 @@
   /** Word that something is done, for `Toast`; null when there is none. */
   let toast = $state<ToastNews | null>(null);
   let toastCount = 0;
-  const showToast = (text: string) => { toast = { id: ++toastCount, text }; };
+  const showToast = (text: string, action?: ToastNews['action']) => {
+    toast = { id: ++toastCount, text, action };
+  };
 
   /** An import has run. The panel closes, and what it did is news rather
    *  than a second dialog to dismiss (2026-12-22): what landed is a toast,
@@ -2284,12 +2286,33 @@
    *  calendar's copy"). */
   async function hideOccurrence(occurrence: Occurrence) {
     closeGridEvent();
+    let key: HiddenKey | null;
     try {
-      await hideEvent(occurrence.detail.id);
+      key = await hideEvent(occurrence.detail.id);
     } catch (e) {
       // Not followed by the reload: a reload clears `error`, and nothing
       // changed to reload for.
       error = `Could not hide the event: ${e}`;
+      return;
+    }
+    // The event is gone from the screen and Settings is a long way to go for
+    // a slip, so the toast says what went and offers it back. A series goes
+    // whole, which one clicked occurrence does not suggest.
+    if (key) {
+      const undo = key;
+      const { title, is_recurring } = occurrence.detail;
+      const name = title ? `“${title}”` : 'The event';
+      showToast(is_recurring ? `${name} hidden, every occurrence` : `${name} hidden`,
+        { label: 'Undo', run: () => { void showHiddenAgain(undo); } });
+    }
+    await refreshAfterDismissal();
+  }
+
+  async function showHiddenAgain(key: HiddenKey) {
+    try {
+      await unhideEvent(key);
+    } catch (e) {
+      error = `Could not show the event again: ${e}`;
       return;
     }
     await refreshAfterDismissal();

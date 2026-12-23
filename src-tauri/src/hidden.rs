@@ -44,11 +44,23 @@ impl From<omacal_store::HiddenEvent> for HiddenEvent {
     }
 }
 
-pub(crate) async fn hide_event_impl(pool: &SqlitePool, demo: bool, event_id: i64) -> anyhow::Result<()> {
-    omacal_store::hide_event(pool, event_id, crate::now_ms()).await?;
+/// What a hidden event is hidden under, handed back so the hide can be undone
+/// (`unhide_event` takes the same two).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct HiddenKey {
+    pub calendar_id: i64,
+    pub gid: String,
+}
+
+pub(crate) async fn hide_event_impl(
+    pool: &SqlitePool,
+    demo: bool,
+    event_id: i64,
+) -> anyhow::Result<Option<HiddenKey>> {
+    let key = omacal_store::hide_event(pool, event_id, crate::now_ms()).await?;
     // The menu bar and the Omarchy bar read their own copy of what is next.
     crate::upcoming::refresh_soon(pool.clone(), demo);
-    Ok(())
+    Ok(key.map(|(calendar_id, gid)| HiddenKey { calendar_id, gid }))
 }
 
 pub(crate) async fn unhide_event_impl(
@@ -64,12 +76,13 @@ pub(crate) async fn unhide_event_impl(
 
 /// Takes the event `event_id` belongs to — its whole series, if it repeats —
 /// out of every view, reminder, search and the invitation tray, and sends
-/// nothing. Settings → Appearance lists it to be shown again.
+/// nothing. Settings → Appearance lists it to be shown again, and the answer
+/// is what undoes it at once; `null` when the event was already gone.
 #[tauri::command]
 pub(crate) async fn hide_event(
     state: tauri::State<'_, crate::AppState>,
     event_id: i64,
-) -> Result<(), String> {
+) -> Result<Option<HiddenKey>, String> {
     hide_event_impl(&state.pool, state.demo, event_id)
         .await
         .map_err(|e| crate::errors::user_facing(&e))
@@ -149,11 +162,15 @@ mod tests {
         )
         .execute(&pool).await.unwrap();
 
-        hide_event_impl(&pool, false, 1).await.unwrap();
+        let key = hide_event_impl(&pool, false, 1).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&key).unwrap(),
+            serde_json::json!({ "calendar_id": 1, "gid": "spam" })
+        );
         let listed = omacal_store::hidden_events(&pool).await.unwrap();
         assert_eq!(listed.iter().map(|h| h.gid.as_str()).collect::<Vec<_>>(), ["spam"]);
 
-        unhide_event_impl(&pool, false, 1, "spam").await.unwrap();
+        unhide_event_impl(&pool, false, key.calendar_id, &key.gid).await.unwrap();
         assert!(omacal_store::hidden_events(&pool).await.unwrap().is_empty());
     }
 }
