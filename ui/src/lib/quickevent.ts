@@ -77,6 +77,28 @@ const COMPASS_AFTER_NUMBER = /^\s+(?:[NSEW]|NE|NW|SE|SW|North|South|East|West)\.
 const STREET_AFTER_NUMBER = /^(?:\s+[\w.'-]+){0,3}\s+(?:st|street|ave|avenue|rd|road|blvd|boulevard|drive|lane|ln|court|place|hwy|highway|pkwy|parkway|circle|terrace|trail)\.?(?=$|[\s,;|])/i;
 const beginsAddress = (after: string) => COMPASS_AFTER_NUMBER.test(after) || STREET_AFTER_NUMBER.test(after);
 
+/** The end of a line up to “at” whose last words take a thing after it and
+ * not a place: “look at the budget”, “good at chess”, “a stab at the draft”.
+ * The match begins where that phrase does (“take a look”). Only words that
+ * need the “at” are here; “work”, “meet” and “stay” are followed by places,
+ * and so are the nouns “stars” and “points”. */
+const OBJECT_OF_AT = new RegExp(`\\b(?:${[
+  '(?:(?:take|have|get)\\s+)?(?:(?:a|an|another)\\s+)?(?:(?:quick|close|closer|hard|final|last|first|second|deeper|good|brief)\\s+)?(?:look|glance|peek)',
+  '(?:look|peek|laugh|yell|shout|scream|aim|hint|marvel)(?:s|ed|ing)?',
+  '(?:glanc|star|gaz|pok)(?:e|es|ed|ing)|point(?:ed|ing)|chip(?:s|ped|ping)?\\s+away',
+  '(?:(?:take|have)\\s+)?(?:a|an|another)\\s+(?:shot|stab|crack|go|try|attempt)',
+  'good|great|better|best|bad|terrible|excellent|skilled|mad|angry|annoyed|amazed|surprised',
+].join('|')})\\s+$`, 'i');
+
+/** What follows “at” in a phrase that names no place: “at risk”, “at lunch”
+ * (the whole of it), “at least 5”, “at the end of the day” (its start).
+ * Lowercase only, since a capital makes it a name: “at Dawn”, “at Large”. */
+const NOT_A_PLACE = new RegExp(`^(?:(?:${[
+  'all', 'once', 'last', 'risk', 'scale', 'stake', 'large', 'best', 'worst', 'length', 'random', 'odds', 'ease',
+  'hand', 'fault', 'night', 'dawn', 'dusk', 'sunrise', 'sunset', 'breakfast', 'lunch', 'lunchtime', 'dinner',
+  'dinnertime', 'bedtime', 'the (?:end|start|beginning|moment|latest|earliest|same time)',
+].join('|')})$|(?:least|most)\\b|the (?:end|start|beginning) of (?:the |this |next )?(?:day|week|month|quarter|year|sprint|call|meeting)\\b)`);
+
 /** A character-preserving mask. Extractors all scan the original line, while
  * `available` prevents a clock inside `note:"call at 2pm"` from becoming the
  * event time. At the end, exactly the unclaimed characters become the title. */
@@ -756,8 +778,8 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
   // line names no other start and the number does not begin a street
   // address: in “9am … located at 2029 E Example Ridge” the 2029 is a house,
   // not 20:29. Whatever “at” leaves is the place, below. “located at” is a
-  // place whatever follows it.
-  const atTime = new RegExp(`(?<!\\blocated\\s+)(?:\\bat\\s*|@\\s*)(${CLOCK_TOKEN})(?=$|[\\s,;|])`, 'ig');
+  // place whatever follows it. “at noon-ish” and “at 2ish” are that clock.
+  const atTime = new RegExp(`(?<!\\blocated\\s+)(?:\\bat\\s*|@\\s*)(${CLOCK_TOKEN})(?:-?ish)?(?=$|[\\s,;|])`, 'ig');
   const bareNumber = (raw: string) => /^\d{1,4}$/.test(raw);
   scan(atTime, source, (m) => {
     if (!bareNumber(m[1])) chooseTime(parseClock(m[1], null, true), null, m);
@@ -769,26 +791,41 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
     chooseTime(parseClock(m[1], null, true), null, m);
   });
 
-  // The place: what follows the last “at” that nothing above took, up to the
-  // next word something did take or the end of the line, less a connector
-  // left dangling before that word (“at Cafe Central on Fri”). The last, so
-  // “Look at the budget at HQ” meets at HQ. Not when `loc:` already named
-  // one, and not when it would leave no title (“At the dentist 3pm”).
+  // The place: what follows the last “at” that nothing above took and that
+  // can have a place after it (`OBJECT_OF_AT`, `NOT_A_PLACE`), up to the next
+  // word something did take or the end of the line, less a connector left
+  // dangling before that word (“at Cafe Central on Fri”). The last, so “Lunch
+  // at noon at HQ” meets at HQ; read from the end, so an “at” that is only
+  // words bounds the place before it: “Meet at HQ to look at the budget” is
+  // at HQ, to look at the budget. Not when `loc:` already named one, and not
+  // when it would leave no title (“At the dentist 3pm”).
   if (!location) {
-    const places: { start: number; end: number; text: string }[] = [];
-    scan(/\b(?:located\s+)?at\s+/ig, source, (m) => {
-      if (!claims.available(m.index, m.index + m[0].length)) return;
-      let end = m.index + m[0].length;
-      while (end < source.length && claims.available(end, end + 1)) end += 1;
-      const text = source.slice(m.index + m[0].length, end)
+    const ats: { start: number; from: number; located: boolean }[] = [];
+    scan(/\b(located\s+)?at\s+/ig, source, (m) => {
+      const from = m.index + m[0].length;
+      if (claims.available(m.index, from)) ats.push({ start: m.index, from, located: !!m[1] });
+    });
+    let words = source.length; // where a later “at” that is only words begins
+    for (const at of ats.reverse()) {
+      let end = at.from;
+      while (end < words && claims.available(end, end + 1)) end += 1;
+      const text = source.slice(at.from, end)
         .replace(/(?:\s+(?:and|with|on|for|from|to|by|invite|invites)|[\s,;|·–—-])+$/i, '')
         .trim();
-      if (text) places.push({ start: m.index, end, text });
-    });
-    const found = places[places.length - 1];
-    if (found && claims.titleWithout(found.start, found.end) !== ''
-        && claims.claim(found.start, found.end, 'location')) {
-      location = found.text;
+      if (!text) continue;
+      if (!at.located && !beginsAddress(text.replace(/^\d+/, ''))) {
+        const object = source.slice(0, at.start).match(OBJECT_OF_AT);
+        if (object || NOT_A_PLACE.test(text)) {
+          words = object ? object.index! : at.start;
+          continue;
+        }
+      }
+      // Before words that stay in the title, so does the connector to them.
+      if (end === words && words < source.length) end = source.indexOf(text, at.from) + text.length;
+      if (claims.titleWithout(at.start, end) !== '' && claims.claim(at.start, end, 'location')) {
+        location = text;
+      }
+      break;
     }
   }
 
