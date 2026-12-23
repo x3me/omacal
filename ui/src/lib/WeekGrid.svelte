@@ -42,7 +42,7 @@
   import { cursorNamesEvent, type KeyboardCursor } from './keyboardnav';
   import { dateOf } from './eventform';
 
-  let { week, calendars = [], weather = null, weatherStale = false, onweather = null, tasks = null, ontaskmove = null, ontaskdue = null, ontasktoggle = null, formPreview = null, createColor = null, revealNowRequest = 0, keyboardCursor = null, onpan = null, panAlign = null, hourPx = $bindable(HOUR_PX_DEFAULT), visibleStartMs = null, visibleDays = null, onerror = null, oncreate, oncreateallday, onedit, ondelete, oncopy, onduplicate, onmove, ondraftmove = null, onresponded }: {
+  let { week, calendars = [], weather = null, weatherStale = false, onweather = null, tasks = null, ontaskmove = null, ontaskdue = null, ontasktoggle = null, formPreview = null, createColor = null, revealNowRequest = 0, keyboardCursor = null, onpan = null, panAlign = null, hourPx = $bindable(HOUR_PX_DEFAULT), visibleStartMs = null, visibleDays = null, onerror = null, oncreate, oncreateallday, onedit, ondelete, oncopy, ondone, onduplicate, onmove, ondraftmove = null, onresponded }: {
     /** Padded since 2026-09-03: `visibleDays` from `visibleStartMs` are what
      *  is on screen, and the days either side are the track's to slide into
      *  under a finger (`weekwindow.ts`). Both null — a standalone mount, a
@@ -139,9 +139,11 @@
      *  reason. Nothing is deleted by this: the caller confirms first. */
     ondelete: (occurrence: Occurrence, rect: Rect) => void;
     /** Ctrl+C landed in that popover: `App` should hold this occurrence as
-     *  what Ctrl+V pastes. Not through `relay` — a copy leaves the popover
-     *  open, the way every selection survives being copied. */
+     *  what Ctrl+V pastes. Not through `relay`: the popover closes itself
+     *  after a copy, and says so through `ondone`. */
     oncopy: (occurrence: Occurrence) => void;
+    /** What that popover finished before closing, for `App`'s toast. */
+    ondone: (text: string) => void;
     calendars?: Calendar[];
     onduplicate: ((occurrence: Occurrence, rect: Rect) => void) | null;
     /** A completed drag, handed up rather than written here: the grid decides
@@ -2593,6 +2595,7 @@
     onedit={() => relay(onedit, occurrence, rect)}
     ondelete={() => relay(ondelete, occurrence, rect)}
     oncopy={() => oncopy(occurrence)}
+    {ondone}
     onduplicate={onduplicate ? () => relay(onduplicate!, occurrence, rect) : null}
   />
   {/key}

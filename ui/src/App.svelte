@@ -3065,6 +3065,7 @@
                   oncreate={newEventAt} oncreateallday={newAllDayEventOver}
                   onedit={openEdit} ondelete={askDelete}
                   oncopy={copyOccurrence}
+                  ondone={showToast}
                   onduplicate={createCalendarId === null ? null : duplicateOccurrence}
           onmove={moveOccurrence}
           ondraftmove={(span) => formEl?.applySpan(span)}
@@ -3161,6 +3162,7 @@
     onedit={() => openEdit(occurrence, rect)}
     ondelete={() => askDelete(occurrence, rect)}
     oncopy={() => copyOccurrence(occurrence)}
+    ondone={showToast}
     onduplicate={createCalendarId === null ? null : () => duplicateOccurrence(occurrence, rect)}
   />
   {/key}

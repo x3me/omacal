@@ -2739,9 +2739,9 @@ test.describe('App', () => {
     await block(page, 'Standup').click();
     await expect(page.getByRole('dialog', { name: 'Standup' })).toBeVisible();
     await page.keyboard.press('Control+c');
-    await expect(page.locator('.pop .note')).toContainText('Copied');
-    await page.keyboard.press('Escape');
+    // The card is out of the way for the paste, with no Escape needed.
     await expect(page.locator('.pop')).toHaveCount(0);
+    await expect(page.locator('.toast')).toContainText('Event copied, Ctrl+V to paste');
 
     // The paste lands on the day under the mouse (2026-08-20, by request) —
     // point at Thursday's column, a different day from both the copied
@@ -4205,10 +4205,51 @@ test.describe('App', () => {
     });
     await block(page, 'Standup').click();
     await page.getByRole('button', { name: 'Copy link to this event' }).click();
-    await expect(page.locator('.pop .note')).toHaveText('Copied event link');
+    await expect(page.locator('.pop')).toHaveCount(0);
+    await expect(page.locator('.toast')).toContainText('Event link copied');
     const copied = await page.evaluate(() => (window as any).__fieldCopy);
     expect(copied).toBe(`https://www.google.com/calendar/event?eid=test-${APP_SERIES_ID}-${APP_SERIES_OCCURRENCE}`);
     expect(copied).not.toContain(String(APP_SERIES_DTSTART));
+  });
+
+  /// The month's card is `App`'s own and not the grid's, so it is wired apart.
+  test('an exported event closes the card and names the file, in week and month', async ({ page }) => {
+    await writable(page);
+    for (const view of ['week', 'month']) {
+      if (view === 'month') {
+        await page.getByRole('button', { name: 'Month', exact: true }).click();
+        // Gone, not merely covered: a click too soon would test the week twice.
+        await expect(page.locator('.hour-crop')).toHaveCount(0);
+      }
+      await page.getByRole('button', { name: /Standup/ }).first().click();
+      await page.locator('.pop').getByRole('button', { name: 'Export', exact: true }).click();
+      await expect(page.locator('.pop')).toHaveCount(0);
+      await expect(page.locator('.toast')).toContainText('Saved Board prep.ics');
+      await expect(page.locator('.toast')).toHaveCount(0, { timeout: 8_000 });
+    }
+  });
+
+  /// The file chooser is another window: the card can be closed, and another
+  /// opened, while it waits. A late answer is still news, but not about the
+  /// card that is open by then.
+  test('a file saved after its card was closed leaves the next card open', async ({ page }) => {
+    await writable(page);
+    await page.evaluate(() => {
+      const internals = (window as any).__TAURI_INTERNALS__;
+      const real = internals.invoke;
+      internals.invoke = (cmd: string, ...rest: unknown[]) => cmd === 'export_event'
+        ? new Promise((done) => { (window as any).__choose = () => done('/home/u/late.ics'); })
+        : real(cmd, ...rest);
+    });
+    await block(page, 'Standup').click();
+    await page.locator('.pop').getByRole('button', { name: 'Export', exact: true }).click();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.pop')).toHaveCount(0);
+    await block(page, 'Standup').click();
+    await expect(page.locator('.pop')).toBeVisible();
+    await page.evaluate(() => (window as any).__choose());
+    await expect(page.locator('.toast')).toContainText('Saved late.ics');
+    await expect(page.locator('.pop')).toBeVisible();
   });
 
   /// Five actions under a meeting of your own, now that Copy link is one: a

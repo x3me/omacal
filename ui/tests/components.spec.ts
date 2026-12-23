@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import {
   APP_PRIMARY_CALENDAR_ID, EXPORT_OCCURRENCE_START,
   FIXED_NOW, FORM_FALLBACK_ID, FORM_NOW, FORM_OTHER_ACCOUNT_NAME, FORM_UNWRITABLE_ID,
@@ -450,7 +450,7 @@ test.describe('WeekGrid popover flow', () => {
     expect(del.occurrence.startMs).not.toBe(seriesStart);
   });
 
-  test('Ctrl+C hands up the clicked block and leaves the popover open', async ({ page }) => {
+  test('Ctrl+C hands up the clicked block, closes the popover and says so', async ({ page }) => {
     const seriesStart = POPOVER_DETAILS[42].start_ms;
     const blockStart = seriesStart + 3 * 24 * 3_600_000;
 
@@ -463,9 +463,9 @@ test.describe('WeekGrid popover flow', () => {
     const copy = await page.evaluate(() => (window as any).__lastCopy);
     expect(copy.occurrence.startMs).toBe(blockStart);
     expect(copy.occurrence.startMs).not.toBe(seriesStart);
-    // A copy is not a dismissal — the popover stays, and says what happened.
-    await expect(page.locator('.pop')).toBeVisible();
-    await expect(page.locator('.pop .note')).toContainText('Copied');
+    // The paste lands on the grid behind the card, so the card goes.
+    await expect(page.locator('.pop')).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).__lastDone)).toBe('Event copied, Ctrl+V to paste');
   });
 
   test('Ctrl+C over selected text stays native copy, not an event copy', async ({ page }) => {
@@ -2751,7 +2751,12 @@ test.describe('EventPopover', () => {
     await expect(page.locator('.pop .note')).toHaveText('Copied meeting link');
   });
 
-  test('Copy link copies Google\'s link to the occurrence clicked, by button and by l', async ({ page }) => {
+  for (const [how, act] of [
+    ['its button', (_: Page, b: Locator) => b.click()],
+    ['l', async (p: Page) => { await p.locator('.pop').focus(); await p.keyboard.press('l'); }],
+    ['Ctrl+C on its button', async (p: Page, b: Locator) => { await b.focus(); await p.keyboard.press('Control+c'); }],
+  ] as [string, (p: Page, b: Locator) => Promise<void>][]) {
+  test(`Copy link by ${how} copies Google's link to the occurrence clicked, and closes the card`, async ({ page }) => {
     await page.goto(show('shareable'));
     await page.evaluate(() => {
       Object.defineProperty(navigator, 'clipboard', {
@@ -2762,21 +2767,30 @@ test.describe('EventPopover', () => {
     const link = `https://www.google.com/calendar/event?eid=test-91-${SHARE_OCCURRENCE_START}`;
     const copy = page.getByRole('button', { name: 'Copy link to this event' });
     await expect(copy).toBeEnabled();
-    await copy.click();
-    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe(link);
-    await expect(page.locator('.pop .note')).toHaveText('Copied event link');
+    await act(page, copy);
+    await expect(page.locator('.pop')).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).__fieldCopy)).toBe(link);
+    expect(await page.evaluate(() => (window as any).__lastDone)).toBe('Event link copied');
     // Copying is not the event-wide copy that Ctrl+V pastes as a new event.
     expect(await page.evaluate(() => (window as any).__lastCopy)).toBeNull();
-
-    await page.evaluate(() => { (window as any).__fieldCopy = null; });
-    await page.locator('.pop').focus();
-    await page.keyboard.press('l');
-    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe(link);
 
     // Asked once, as the card opened, for the occurrence and not the series.
     const calls = await page.evaluate(() => (window as any).__harness.calls);
     expect(calls.filter((c: any) => c.cmd === 'event_link').map((c: any) => c.args))
       .toEqual([{ id: 91, startMs: SHARE_OCCURRENCE_START }]);
+  });
+  }
+
+  test('a link the clipboard refused keeps the card, and says so there', async ({ page }) => {
+    await page.goto(show('shareable'));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: { writeText: async () => { throw new Error('denied'); } },
+      });
+    });
+    await page.getByRole('button', { name: 'Copy link to this event' }).click();
+    await expect(page.locator('.pop .note.err')).toHaveText('Could not copy event link. Try again.');
+    expect(await page.evaluate(() => (window as any).__lastDone ?? null)).toBeNull();
   });
 
   test('an event Google has no page for offers no Copy link, and l does nothing', async ({ page }) => {
@@ -7374,7 +7388,7 @@ test.describe('exporting an event', () => {
   test('exports the occurrence that is open, not the series DTSTART', async ({ page }) => {
     await page.goto(show('EventPopover', 'export-occurrence'));
     await pop(page).getByRole('button', { name: 'Export', exact: true }).click();
-    await expect(pop(page).getByText(/^Saved /)).toBeVisible();
+    await expect(pop(page)).toHaveCount(0);
 
     const [call] = await page.evaluate(() => window.__harness.calls
       .filter((c) => c.cmd === 'export_event').map((c) => c.args as any));
@@ -7389,7 +7403,8 @@ test.describe('exporting an event', () => {
     await page.goto(show('EventPopover', 'export-occurrence'));
     await page.evaluate(() => window.__harness.exportAnswers('/home/u/Documents/Board prep.ics'));
     await pop(page).getByRole('button', { name: 'Export', exact: true }).click();
-    await expect(pop(page).getByText('Saved Board prep.ics')).toBeVisible();
+    await expect(pop(page)).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).__lastDone)).toBe('Saved Board prep.ics');
   });
 
   test('a dismissed chooser says nothing', async ({ page }) => {
@@ -7400,7 +7415,9 @@ test.describe('exporting an event', () => {
     // that does nothing and a button that refuses look the same from here.
     await expect.poll(async () => (await page.evaluate(() => window.__harness.calls
       .filter((c) => c.cmd === 'export_event'))).length).toBe(1);
-    await expect(pop(page).getByText(/^Saved /)).toHaveCount(0);
+    // Back on the card, ready to be pressed again, with nothing announced.
+    await expect(pop(page).getByRole('button', { name: 'Export', exact: true })).toBeEnabled();
+    expect(await page.evaluate(() => (window as any).__lastDone ?? null)).toBeNull();
   });
 
   /** Writing a file changes nothing on anybody's calendar, so a read-only
