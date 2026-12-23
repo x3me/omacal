@@ -7422,12 +7422,62 @@ test.describe('the ICS import panel', () => {
     await expect(panel(page, 'nothing.ics').locator('.arriving li')).toHaveCount(0);
   });
 
-  test('importing reports what landed', async ({ page }) => {
+  const runs = (page: Page) =>
+    page.evaluate(() => window.__harness.calls.filter((c) => c.cmd === 'run_ics_import').length);
+
+  // The panel used to turn into a report with a Done button: a second dialog
+  // to dismiss for news that needed no answer (2026-12-22). The app says
+  // what landed now, so the panel only hands it on.
+  test('importing hands on what it did and where, and shows no second step', async ({ page }) => {
     await page.goto(show('ImportPanel', 'mixed'));
     const p = panel(page, 'work.ics');
     await p.getByRole('button', { name: 'Import 2' }).click();
-    await expect(p.getByText('2 events imported.')).toBeVisible();
-    await expect(p.getByRole('button', { name: 'Done' })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => (window as any).__imported))
+      .toEqual({ imported: 2, calendarId: 8 });
+    await expect(p.getByRole('button', { name: 'Done' })).toHaveCount(0);
+    await expect(p.getByText(/imported\./)).toHaveCount(0);
+  });
+
+  test('Enter imports, as the button does', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const p = panel(page, 'work.ics');
+    await expect(p.getByRole('button', { name: 'Import 2' })).toBeEnabled();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => page.evaluate(() => (window as any).__imported))
+      .toEqual({ imported: 2, calendarId: 8 });
+    expect(await runs(page)).toBe(1);
+  });
+
+  test('Enter imports nothing from a file with nothing to import', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'nothing'));
+    const p = panel(page, 'nothing.ics');
+    await expect(p.getByRole('button', { name: 'Import 0' })).toBeDisabled();
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(200);
+    expect(await runs(page)).toBe(0);
+  });
+
+  // What answers Enter itself keeps it.
+  test('Enter on a focused Cancel cancels and imports nothing', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const p = panel(page, 'work.ics');
+    await expect(p.getByRole('button', { name: 'Import 2' })).toBeEnabled();
+    await p.getByRole('button', { name: 'Cancel' }).focus();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => page.evaluate(() => (window as any).__importClosed)).toBe(true);
+    await page.waitForTimeout(200);
+    expect(await runs(page)).toBe(0);
+  });
+
+  test('Enter in the calendar picker opens its list and imports nothing', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const p = panel(page, 'work.ics');
+    await expect(p.getByRole('button', { name: 'Import 2' })).toBeEnabled();
+    await p.getByRole('combobox', { name: 'Import into' }).focus();
+    await page.keyboard.press('Enter');
+    await expect(p.getByRole('listbox', { name: 'Import into' })).toBeVisible();
+    await page.waitForTimeout(200);
+    expect(await runs(page)).toBe(0);
   });
 
   /** Reported 2026-12-22, a screenshot of the panel beside the rest of the

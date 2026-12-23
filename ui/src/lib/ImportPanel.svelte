@@ -25,8 +25,10 @@
     path: string;
     calendars: Calendar[];
     onclose: () => void;
-    /** Told when events landed, so the caller can refetch the view. */
-    onimported: () => void;
+    /** Told once the import has run, with what it did and where. The panel
+     *  has nothing left to show after that: the caller closes it, and says
+     *  what landed and what did not where the app says such things. */
+    onimported: (report: ImportReport, calendarId: number) => void;
   } = $props();
 
   const options = $derived(writableCalendars(calendars));
@@ -34,7 +36,6 @@
     options.map((c) => ({ id: c.id, name: c.summary, color: c.color_hex })));
   let calendarId = $state<number | null>(null);
   let plan = $state<Planned[] | null>(null);
-  let report = $state<ImportReport | null>(null);
   let busy = $state(false);
   let error = $state<string | null>(null);
 
@@ -42,6 +43,24 @@
     if (calendarId === null && options.length > 0) calendarId = options[0].id;
   });
   escapeCloses(() => !busy, () => onclose());
+
+  // Enter imports, as quick add's Enter creates: the preview is read, the
+  // calendar chosen, and the one thing left is the button (2026-12-22). A
+  // window listener rather than focus on the button, because the button is
+  // disabled until the plan arrives and the focus would have nowhere to go.
+  // What answers Enter itself keeps it: a focused button is pressed by it
+  // (Cancel cancels), and the picker claims it to open or pick.
+  $effect(() => {
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter' || e.defaultPrevented || e.isComposing || e.repeat) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (e.target instanceof Element && e.target.closest('button')) return;
+      e.preventDefault();
+      void run();
+    };
+    window.addEventListener('keydown', onKeydown);
+    return () => window.removeEventListener('keydown', onKeydown);
+  });
 
   // Re-planned whenever the calendar changes: the answer depends on it —
   // its zone resolves floating times, and its own events are what "already
@@ -61,12 +80,12 @@
   });
 
   async function run() {
-    if (busy || calendarId === null) return;
+    if (busy || calendarId === null || importing === 0) return;
+    const into = calendarId;
     busy = true;
     error = null;
     try {
-      report = await runIcsImport(calendarId, path);
-      if (report.imported > 0) onimported();
+      onimported(await runIcsImport(into, path), into);
     } catch (e) {
       error = String(e);
     } finally {
@@ -111,82 +130,67 @@
   </header>
 
   <div class="body">
-    {#if report}
-      <p class="summary">
-        {report.imported} event{report.imported === 1 ? '' : 's'} imported.
-      </p>
-      {#if report.failed.length > 0}
-        <p class="note err">
-          {report.failed.length} could not be created:
-          {report.failed.map((f) => f.summary).join(', ')}
-        </p>
-      {/if}
+    {#if options.length === 0}
+      <p class="note">No calendar here can be written to.</p>
     {:else}
-      {#if options.length === 0}
-        <p class="note">No calendar here can be written to.</p>
-      {:else}
-        <!-- The app's own picker, not a `<select>`: GTK draws a select's
-             field and list itself, a white-edged box with the text against
-             its left edge and none of the theme's colours (same report), and
-             every other calendar choice in the app shows the calendar's
-             colour beside its name. -->
-        <div class="pick">
-          <span aria-hidden="true">Into</span>
-          <ListPicker wide label="Import into" choices={choices} value={calendarId}
-                      disabled={busy} onpick={(id) => { if (id !== null) calendarId = id; }} />
-        </div>
-      {/if}
+      <!-- The app's own picker, not a `<select>`: GTK draws a select's
+           field and list itself, a white-edged box with the text against
+           its left edge and none of the theme's colours (same report), and
+           every other calendar choice in the app shows the calendar's
+           colour beside its name. -->
+      <div class="pick">
+        <span aria-hidden="true">Into</span>
+        <ListPicker wide label="Import into" choices={choices} value={calendarId}
+                    disabled={busy} onpick={(id) => { if (id !== null) calendarId = id; }} />
+      </div>
+    {/if}
 
-      {#if error}
-        <p class="note err" role="alert">{error}</p>
-      {:else if plan === null && options.length > 0}
-        <p class="note">Reading…</p>
-      {:else if plan}
-        <p class="summary">{planSummary(plan)}</p>
-        <!-- Named, not counted — and now on both sides of the line (#112).
-             The skipped list was already here on that principle; a count alone
-             for what *will* arrive asked the user to trust a number about a
-             file they did not write. An import writes many events at once, so
-             the one thing worse than not importing is importing something
-             other than what the file said, and a name and a date is what makes
-             that checkable before the button rather than after it. -->
-        {#if arriving.length > 0}
-          <ul class="arriving quiet-scroll">
-            {#each arriving as p (p.summary + p.start_ms)}
-              <li>
-                <span class="what">{p.summary}</span>
-                <span class="when">{whenOf(p)}</span>
-                {#if p.repeat}<span class="rep">{p.repeat}</span>{/if}
-              </li>
-            {/each}
-          </ul>
-        {/if}
-        {#if skipped.length > 0}
-          <!-- Its reason under its name, and both in full: beside each other
-               the name got what the reason left, "Third Thur…". -->
-          <span class="label">Skipped</span>
-          <ul class="skipped quiet-scroll">
-            {#each skipped as s (s.summary + s.reason)}
-              <li><span class="what">{s.summary}</span><span class="why">{s.reason}</span></li>
-            {/each}
-          </ul>
-        {/if}
-        <p class="fine">Guests are never invited by an import.</p>
+    {#if error}
+      <p class="note err" role="alert">{error}</p>
+    {:else if plan === null && options.length > 0}
+      <p class="note">Reading…</p>
+    {:else if plan}
+      <p class="summary">{planSummary(plan)}</p>
+      <!-- Named, not counted — and now on both sides of the line (#112).
+           The skipped list was already here on that principle; a count alone
+           for what *will* arrive asked the user to trust a number about a
+           file they did not write. An import writes many events at once, so
+           the one thing worse than not importing is importing something
+           other than what the file said, and a name and a date is what makes
+           that checkable before the button rather than after it. -->
+      {#if arriving.length > 0}
+        <ul class="arriving quiet-scroll">
+          {#each arriving as p (p.summary + p.start_ms)}
+            <li>
+              <span class="what">{p.summary}</span>
+              <span class="when">{whenOf(p)}</span>
+              {#if p.repeat}<span class="rep">{p.repeat}</span>{/if}
+            </li>
+          {/each}
+        </ul>
       {/if}
+      {#if skipped.length > 0}
+        <!-- Its reason under its name, and both in full: beside each other
+             the name got what the reason left, "Third Thur…". -->
+        <span class="label">Skipped</span>
+        <ul class="skipped quiet-scroll">
+          {#each skipped as s (s.summary + s.reason)}
+            <li><span class="what">{s.summary}</span><span class="why">{s.reason}</span></li>
+          {/each}
+        </ul>
+      {/if}
+      <p class="fine">Guests are never invited by an import.</p>
     {/if}
   </div>
 
   <footer>
-    {#if report}
-      <span class="grow"></span>
-      <button class="go" onclick={onclose}>Done</button>
-    {:else}
-      <button class="quiet" onclick={onclose} disabled={busy}>Cancel</button>
-      <span class="grow"></span>
-      <button class="go" onclick={run} disabled={busy || importing === 0}>
-        {busy ? 'Importing…' : `Import ${importing}`}
-      </button>
-    {/if}
+    <button class="quiet" onclick={onclose} disabled={busy}>Cancel</button>
+    <span class="grow"></span>
+    <!-- Quick add's key hint, out of the button's name: a screen reader
+         hears "Import 2", and the key is for the eye. -->
+    <button class="go" onclick={run} disabled={busy || importing === 0}>
+      {busy ? 'Importing…' : `Import ${importing}`}{#if !busy}<kbd aria-hidden="true">Enter</kbd>{/if}
+    </button>
   </footer>
 </div>
 
@@ -261,4 +265,9 @@
   footer .go { background: var(--accent-fill); color: var(--on-accent);
                border-color: var(--accent-fill); font-weight: 600; }
   footer button:disabled { opacity: .42; cursor: default; }
+  /* Quick add's hint on its button, and its reason: the button's ink, all of
+     it, with only the box's line fainter. */
+  footer kbd { margin-left: 6px; padding: 1px 4px; border-radius: 4px; color: inherit;
+               border: 1px solid color-mix(in srgb, currentColor 45%, transparent);
+               font: inherit; font-size: 10px; font-weight: 500; line-height: 1.3; }
 </style>

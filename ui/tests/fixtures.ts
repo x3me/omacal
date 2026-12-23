@@ -2232,9 +2232,14 @@ const MANY_IMPORT_CALENDARS: Calendar[] = Array.from({ length: 14 }, (_, i) =>
         access_role: 'owner', color_hex: '#2fbf71' }));
 
 export const IMPORT_PANEL_FIXTURES = {
+  // What the panel hands on, kept where a spec can read it: the harness
+  // mounts the panel alone, so nothing closes it after an import or a Cancel.
   mixed: {
     path: '/home/u/Downloads/work.ics', calendars: APP_WRITE_CALENDARS,
-    onclose: () => {}, onimported: () => {},
+    onclose: () => { (window as any).__importClosed = true; },
+    onimported: (report: { imported: number }, calendarId: number) => {
+      (window as any).__imported = { imported: report.imported, calendarId };
+    },
   },
   nothing: {
     path: '/home/u/Downloads/nothing.ics', calendars: APP_WRITE_CALENDARS,

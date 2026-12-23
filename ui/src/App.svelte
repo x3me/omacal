@@ -27,12 +27,13 @@
   import { dateKey, freshness, getWeather, weatherByDate, type DayWeather, type WeatherReport } from './lib/weather';
   import WeatherPopover from './lib/WeatherPopover.svelte';
   import ImportPanel from './lib/ImportPanel.svelte';
+  import Toast, { type ToastNews } from './lib/Toast.svelte';
   import { pickIcsFile } from './lib/importics';
   import TasksSidebar from './lib/TasksSidebar.svelte';
   import { taskChips } from './lib/taskchips';
   import { setTaskCompleted, updateTask } from './lib/tasks';
   import { refreshTasks, setTaskRows, taskListRows, taskRows } from './lib/taskstore.svelte';
-  import { isIcs } from './lib/importics';
+  import { isIcs, type ImportReport } from './lib/importics';
   import { changedMeetings, declinedGuests, pendingInvites, type TrayJump } from './lib/invites';
   import {
     addGoogleCalendar, calendarColor, getCalendars, offerableCalendarId, setCalendarSelected, type Calendar,
@@ -532,6 +533,30 @@
    *  then the same panel a dropped file opens. Choosing a file means bringing
    *  events in rather than writing this one, so the form closes; dismissing
    *  the chooser leaves it as it was, typed fields and all. */
+  /** Word that something is done, for `Toast`; null when there is none. */
+  let toast = $state<ToastNews | null>(null);
+  let toastCount = 0;
+  const showToast = (text: string) => { toast = { id: ++toastCount, text }; };
+
+  /** An import has run. The panel closes, and what it did is news rather
+   *  than a second dialog to dismiss (2026-12-22): what landed is a toast,
+   *  and what the server turned down is a `writeError`, named one by one,
+   *  which stays until dismissed, because a loss should not fade on a timer. */
+  function importDone(report: ImportReport, calendarId: number) {
+    importPath = null;
+    const n = report.imported;
+    if (n > 0) {
+      void refreshAfterWrite();
+      const into = calendars.find((c) => c.id === calendarId)?.summary;
+      showToast(`${n} event${n === 1 ? '' : 's'} imported${into ? ` into ${into}` : ''}`);
+    }
+    const lost = report.failed.length;
+    if (lost > 0) {
+      writeError = `${lost} event${lost === 1 ? '' : 's'} could not be imported: `
+        + report.failed.map((f) => f.summary).join(', ');
+    }
+  }
+
   async function importFromForm() {
     try {
       const path = await pickIcsFile();
@@ -3156,9 +3181,11 @@
     path={importPath}
     {calendars}
     onclose={() => (importPath = null)}
-    onimported={() => { void refreshAfterWrite(); }}
+    onimported={importDone}
   />
 {/if}
+
+<Toast news={toast} ondone={() => (toast = null)} />
 
 {#if form}
   <EventForm

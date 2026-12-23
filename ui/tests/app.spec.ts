@@ -8622,6 +8622,38 @@ test.describe('dropping a file on the calendar', () => {
     await drop(page, ['/home/u/a.ics', '/home/u/b.ics']);
     await expect(page.getByRole('dialog', { name: /^Import / })).toHaveCount(0);
   });
+
+  /** What an import did is news, not a dialog (2026-12-22): the panel closes,
+   *  what landed is a toast that goes by itself, and what the server turned
+   *  down stays in the header until dismissed. */
+  const importing = async (page: import('@playwright/test').Page, file: string) => {
+    await page.clock.install({ time: APP_NOW });
+    await page.goto(app('writable'));
+    await drop(page, [`/home/u/Downloads/${file}`]);
+    const p = page.getByRole('dialog', { name: `Import ${file}` });
+    await expect(p.getByRole('button', { name: 'Import 2' })).toBeEnabled();
+    await page.keyboard.press('Enter');
+    await expect(p).toHaveCount(0);
+  };
+  const toast = (page: import('@playwright/test').Page) =>
+    page.getByRole('status').filter({ hasText: /imported into/ });
+
+  test('an import closes the panel and says what landed in a toast that goes by itself', async ({ page }) => {
+    await importing(page, 'work.ics');
+    await expect(toast(page)).toContainText('2 events imported into Team');
+    await page.clock.runFor(5_000);
+    await expect(toast(page)).toHaveCount(0);
+  });
+
+  test('what an import could not create stays on screen after the toast has gone', async ({ page }) => {
+    await importing(page, 'partial.ics');
+    await expect(toast(page)).toContainText('1 event imported into Team');
+    const lost = page.getByText('1 event could not be imported: Standup');
+    await expect(lost).toBeVisible();
+    await page.clock.runFor(5_000);
+    await expect(toast(page)).toHaveCount(0);
+    await expect(lost).toBeVisible();
+  });
 });
 
 /**

@@ -1728,8 +1728,15 @@ export function installTauriStub(scenario: string): Harness {
         const plan = ['nothing', 'allday'].find((k) => path.includes(k)) ?? 'mixed';
         return IMPORT_PLANS[plan];
       }
-      case 'run_ics_import':
-        return { imported: 2, skipped: IMPORT_PLANS.mixed.filter((p) => p.kind === 'skip'), failed: [] };
+      // A path with `partial` in it is a run the server turned one event of
+      // down, for the app's report of a loss.
+      case 'run_ics_import': {
+        const skipped = IMPORT_PLANS.mixed.filter((p) => p.kind === 'skip');
+        if ((args.path as string).includes('partial')) {
+          return { imported: 1, skipped, failed: [IMPORT_PLANS.mixed.find((p) => p.summary === 'Standup')] };
+        }
+        return { imported: 2, skipped, failed: [] };
+      }
       case 'list_tasks':
         // Like `tasks_for_ui`, which joins on `c.selected = 1`: in this
         // scenario a task on a hidden calendar is not in the answer.
