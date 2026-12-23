@@ -133,3 +133,61 @@ test('drag feedback shows the snapped duration live, including reverse drags', a
   await expect(page.getByRole('dialog', { name: 'New event', exact: true })).toBeVisible();
   expect(await writes(page)).toEqual([]);
 });
+
+/** The box a drag draws is the box the open form leaves on the grid. It was
+ *  a fainter fill with no edge, and over an event of the same calendar it
+ *  could hardly be seen until the button was let go (2026-12-23). */
+const box = (page: Page, selector: string) => page.locator(selector).evaluateAll((els) =>
+  els.map((el) => {
+    const s = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    // An edge that is not drawn has no colour to compare.
+    const sides = ['top', 'right', 'bottom', 'left'].map((side) => {
+      const [style, width, color] = ['style', 'width', 'color'].map((p) => s.getPropertyValue(`border-${side}-${p}`));
+      return style === 'none' ? 'none' : `${style} ${width} ${color}`;
+    });
+    const radii = ['top-left', 'top-right', 'bottom-right', 'bottom-left'].map((c) =>
+      s.getPropertyValue(`border-${c}-radius`));
+    return { at: [r.x, r.y, r.width, r.height].map((n) => Math.round(n)), sides, radii,
+             fill: s.backgroundColor, shadow: s.boxShadow, opacity: s.opacity };
+  }));
+
+for (const days of [1, 2]) {
+  test(`letting go of a ${days}-day drag leaves the box as it was drawn`, async ({ page }) => {
+    const { col, x, y } = await start(page);
+    if (days === 1) await page.mouse.move(x, y + col.height / 24, { steps: 5 });
+    else await page.mouse.move(x + col.width, y + 12, { steps: 6 });
+    await expect(page.locator('.sweep')).toHaveCount(days);
+    const drawn = await box(page, '.sweep');
+    // Dashed on every outer edge: the edge is what shows over an event of the
+    // same colour. A day the box continues into has none between.
+    expect(drawn[0].sides[0]).toMatch(/^dashed 1/);
+    expect(drawn[0].sides[3]).toMatch(/^dashed 1/);
+    expect(drawn[days - 1].sides[1]).toMatch(/^dashed 1/);
+    if (days === 2) expect(drawn[0].sides[1]).toBe('none');
+
+    await page.mouse.up();
+    await page.keyboard.up('Alt');
+    await expect(page.getByRole('dialog', { name: 'New event', exact: true })).toBeVisible();
+    await expect(page.getByTestId('form-preview')).toHaveCount(days);
+    expect(await box(page, '[data-testid="form-preview"]')).toEqual(drawn);
+  });
+}
+
+test('the event under a drag keeps its own fill, so the box over it stands out', async ({ page }) => {
+  const { event, x, y, col } = await start(page);
+  const fill = () => event.evaluate((el) => getComputedStyle(el).backgroundColor);
+  await page.mouse.move(x, y + col.height / 96, { steps: 4 });
+  await expect(page.locator('.sweep')).toBeVisible();
+  // Past any transition, with the pointer still inside the event.
+  await page.waitForTimeout(300);
+  expect(await event.evaluate((el) => el.matches(':hover'))).toBe(true);
+  const dragging = await fill();
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await page.keyboard.up('Alt');
+  // The pointer asking about the event itself still deepens it.
+  await expect.poll(fill).not.toBe(dragging);
+  await page.mouse.move(2, 2);
+  await expect.poll(fill).toBe(dragging);
+});

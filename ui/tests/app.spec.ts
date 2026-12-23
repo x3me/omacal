@@ -4141,10 +4141,8 @@ test.describe('App', () => {
     await page.mouse.down();
     await page.mouse.move(box.x + box.width / 2, y + box.height / 12, { steps: 6 });
 
-    // Mid-gesture: the spine down the left of the ribbon, in Team's green.
-    await expect(page.locator('.sweep')).toHaveCSS(
-      'box-shadow', 'rgb(47, 191, 113) 2px 0px 0px 0px inset',
-    );
+    // Mid-gesture: the box's dashed edge, in Team's green.
+    await expect(page.locator('.sweep')).toHaveCSS('border-top-color', 'rgb(47, 191, 113)');
     await page.mouse.up();
 
     // And the draft it becomes keeps it.

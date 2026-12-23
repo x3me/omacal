@@ -573,15 +573,18 @@
   /* Deepens the fill on hover so an expanded block reads as lifted above the
      ones it covers. Every state is already opaque at rest, so this is emphasis
      rather than the occlusion fix itself. Last among the state rules so it
-     wins over the per-state backgrounds above at equal specificity. */
-  .ev:hover { --event-fill: color-mix(in var(--event-tint-space, srgb), var(--cal) var(--event-tint-hover, 16%), var(--bg));
+     wins over the per-state backgrounds above at equal specificity.
+     Not while a new event is being drawn over the block: the pointer is not
+     asking about this one, and a deeper fill takes contrast from the box on
+     top of it. `:where` keeps the specificity as it was. */
+  .ev:where(:not(.create-mode)):hover { --event-fill: color-mix(in var(--event-tint-space, srgb), var(--cal) var(--event-tint-hover, 16%), var(--bg));
               background-color: color-mix(in var(--event-tint-space, srgb), var(--cal) var(--event-tint-hover, 16%), var(--bg)); }
   /* A declined block hovers to the stock 16% whatever the theme's tint. Its
      spine is the calendar's colour at 45%, and a theme's deeper hover fill
      (Daylight's 31%) all but matched it: the one coloured edge a declined
      block keeps vanished under the pointer. The muted, struck-through title
      was also chosen against a faint fill, not a strong one. */
-  .ev.declined:hover { --event-fill: color-mix(in srgb, var(--cal) 16%, var(--bg));
+  .ev.declined:where(:not(.create-mode)):hover { --event-fill: color-mix(in srgb, var(--cal) 16%, var(--bg));
                        background-color: color-mix(in srgb, var(--cal) 16%, var(--bg)); }
 
   /* The preference fades the fill colour, never the element: opacity here
