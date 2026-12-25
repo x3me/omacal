@@ -11,4 +11,15 @@ ignore = [
     # Check: `cargo tree --workspace --all-features --target all -i rsa`
     # prints nothing.
     "RUSTSEC-2023-0071",
+    # SQLite before 3.54 can show stale memory when it opens a database
+    # beside a crafted `-wal` file. The fix is libsqlite3-sys 0.39, and
+    # sqlx 0.8 holds it at 0.30; sqlx 0.9 allows it, so this entry goes with
+    # that upgrade (#230). Until then: the attack is local and needs write
+    # access to the folder the app opens its database from. OmaCal opens
+    # only its own `omacal.db` (or `omacal-demo.db`), at a fixed name in its
+    # own data directory, owner-only on Unix, and never a file somebody
+    # chose or received.
+    # Check: `grep -rnE "omacal_store::connect(_readonly)?\(" src-tauri/src`
+    # shows the two openers (lib.rs, cli.rs) and one test.
+    "RUSTSEC-2026-0459",
 ]
