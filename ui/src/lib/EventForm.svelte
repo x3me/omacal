@@ -1404,10 +1404,14 @@
 
   .weekdayfield { display: flex; flex-direction: column; gap: 4px; }
   .weekdayrow { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+  /* `font: inherit` and then the longhands: a single `font: 600 11px/1 inherit`
+     is dropped by every engine, `inherit` being a whole value and never a
+     family, which left these days in the engine's button font (2026-12-16). */
   .weekdayrow button { min-width: 0; height: 28px; padding: 0; border-radius: 999px;
                        border: 1px solid var(--hairline); color: var(--muted);
                        background: color-mix(in srgb, var(--text) 3%, transparent);
-                       font: 600 11px/1 inherit; cursor: pointer; }
+                       font: inherit; font-size: 11px; font-weight: 600; line-height: 1;
+                       cursor: pointer; }
   .weekdayrow button:hover { color: var(--text); border-color: var(--muted); }
   .weekdayrow button.active { color: var(--on-accent); border-color: var(--accent-fill);
                               background: var(--accent-fill); }

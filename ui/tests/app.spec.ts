@@ -3215,6 +3215,147 @@ test.describe('App', () => {
     expect(args.fields.weeklyDays).toEqual(['MO', 'WE', 'FR']);
   });
 
+  /** The empty panel opens with both its buttons disabled, and a button faded
+   *  as a whole takes its label and its fill towards each other: Create was
+   *  2.43:1 on Omarchy's Nord and 1.84:1 at the lowest (reported 2026-12-23).
+   *  So the label and its hint keep 3:1 over what is painted under them, any
+   *  fading by the button or the panel included, and what says the button is
+   *  not ready is the accent's fill, there only once it can be pressed. */
+  test("quick-add's buttons can be read before they can be pressed, in every theme", async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    const create = quick.getByRole('button', { name: /^Create event/ });
+    await expect(create).toBeDisabled();
+    await expect(quick.getByRole('button', { name: /^Continue editing/ })).toBeDisabled();
+
+    const builtIn: { appearance: string; palette: Record<string, unknown> }[] =
+      await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('appearance_previews'));
+    const themes = [
+      { appearance: 'nord', palette: { bg: '#2e3440', surface: '#353b47', text: '#d8dee9',
+                                       muted: '#adb5c4', accent: '#81a1c1', is_dark: true } },
+      ...builtIn,
+    ];
+    expect(themes.length).toBeGreaterThan(8);
+    for (const { appearance, palette } of themes) {
+      await page.evaluate((p) => window.__harness.emit('theme-changed', p), palette);
+      const inks = await quick.locator('footer button:disabled, footer button:disabled kbd').evaluateAll((els) => {
+        const parse = (css: string) => {
+          const n = (css.match(/[\d.]+/g) ?? []).map(Number);
+          const scale = css.startsWith('color(') ? 255 : 1;
+          return [n[0] * scale, n[1] * scale, n[2] * scale, n[3] ?? 1];
+        };
+        const mix = (top: number[], under: number[], a: number) =>
+          [0, 1, 2].map((i) => top[i] * a + under[i] * (1 - a));
+        const lum = (c: number[]) => {
+          const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        return els.map((el) => {
+          const chain: Element[] = [];
+          for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e);
+          // An element's opacity fades its fill, its children and its text as
+          // one, so each is painted with everything in it, and then faded.
+          const paint = (i: number, under: number[], ink: boolean): number[] => {
+            if (i === chain.length) return under;
+            const style = getComputedStyle(chain[i]);
+            const fill = parse(style.backgroundColor);
+            let c = paint(i + 1, mix(fill, under, fill[3]), ink);
+            if (ink && i === chain.length - 1) { const t = parse(style.color); c = mix(t, c, t[3]); }
+            return mix(c, under, Number(style.opacity));
+          };
+          const [hi, lo] = [true, false].map((ink) => lum(paint(0, [0, 0, 0], ink))).sort((x, y) => y - x);
+          return { what: el.textContent, ratio: (hi + 0.05) / (lo + 0.05) };
+        });
+      });
+      expect(inks, appearance).toHaveLength(4);
+      for (const { what, ratio } of inks) expect(ratio, `${appearance}: ${what}`).toBeGreaterThanOrEqual(3);
+    }
+
+    const fill = () => create.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(await fill()).toBe('rgba(0, 0, 0, 0)');
+    await quick.getByLabel('Describe the event').fill('Lunch tomorrow noon');
+    await expect(create).toBeEnabled();
+    expect(await fill()).not.toBe('rgba(0, 0, 0, 0)');
+  });
+
+  /** Quick add's type, and the weekday row it hands the form to, as their
+   *  rules set it. Six of those rules were written `font: <size>/<line-height>
+   *  inherit`, which no engine accepts (`inherit` is a whole value, never a
+   *  family), so each was dropped and its element fell back to whatever the
+   *  engine gives it: a control's own font and size for the field and the
+   *  buttons, monospace for the hints, the inherited size for the matched
+   *  chips. So every one is asked for the app's family and for the size,
+   *  weight and line height its rule names. The chips are why the size is
+   *  asked as well as the family: a `b` inherits the family either way. */
+  test("quick-add and the weekday row take the app's font at the sizes their rules set", async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    const field = quick.getByLabel('Describe the event');
+    const family = await page.evaluate(() => getComputedStyle(document.body).fontFamily);
+    const typeOf = async (what: string, el: import('@playwright/test').Locator,
+                          size: number, weight: string, line: number) => {
+      const got = await el.evaluate((node) => {
+        const s = getComputedStyle(node);
+        return { family: s.fontFamily, size: parseFloat(s.fontSize), weight: s.fontWeight,
+                 line: parseFloat(s.lineHeight) };
+      });
+      expect(got.family, `${what}: the app's family`).toBe(family);
+      expect(got.size, `${what}: its size`).toBe(size);
+      expect(got.weight, `${what}: its weight`).toBe(weight);
+      expect(got.line, `${what}: its line height`).toBeCloseTo(size * line, 1);
+    };
+
+    // Empty, the panel offers examples; the footer's hints sit in its buttons.
+    await typeOf('the header hint', quick.locator('header kbd'), 11, '400', 1.3);
+    await typeOf('the field', field, 18, '500', 1.45);
+    await typeOf('an example', quick.locator('.examples button').first(), 13, '400', 1.35);
+    await typeOf('a footer button', quick.getByRole('button', { name: /^Continue editing/ }), 13, '400', 1.2);
+    await typeOf('a footer hint', quick.locator('footer kbd').first(), 10, '400', 1.3);
+
+    await field.fill('MWF at 9am Team sync');
+    await typeOf('a matched chip', quick.locator('.matched b').first(), 11, '500', 1.35);
+
+    await quick.getByRole('button', { name: /^Continue editing/ }).click();
+    const days = newForm(page).getByRole('group', { name: 'Repeat on' });
+    await typeOf('a weekday', days.getByRole('button', { name: 'Monday' }), 11, '600', 1);
+  });
+
+  /** Nothing in quick add is set under 10px, in any state it draws: empty
+   *  (the examples and the syntax line), filled (the chips, the preview's
+   *  labels and values, a warning), and refusing (an error). The panel was
+   *  first drawn at 8.5px to 11.5px around its field, which read small once
+   *  its fonts took effect (2026-12-19). Every element with text of its own is
+   *  measured, so a rule added later is held to the same floor. */
+  test('nothing in quick add is set under 10px, empty, filled or refusing', async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    const field = quick.getByLabel('Describe the event');
+    const smallest = () => quick.evaluate((panel) => {
+      let least = { size: Infinity, what: '' };
+      for (const el of panel.querySelectorAll('*')) {
+        const own = [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent!.trim());
+        const size = parseFloat(getComputedStyle(el).fontSize);
+        if (own && size < least.size) least = { size, what: `${el.tagName.toLowerCase()} “${el.textContent!.trim().slice(0, 24)}”` };
+      }
+      return least;
+    });
+    const states: [string, string, import('@playwright/test').Locator][] = [
+      ['empty', '', quick.locator('.examples p')],
+      ['filled', 'at 2 Call Tim invite tim@example.com', quick.locator('.warning')],
+      ['refusing', '2p 3p Call', quick.locator('.error')],
+    ];
+    for (const [state, line, shown] of states) {
+      await field.fill(line);
+      // The state's own element is there, so its type is among what is measured.
+      await expect(shown, state).toBeVisible();
+      const least = await smallest();
+      expect(least.size, `${state}: ${least.what}`).toBeGreaterThanOrEqual(10);
+    }
+  });
+
   test('Make it a zoom continues into the Zoom hook and saves a pasted link', async ({ page }) => {
     await writable(page);
     await page.keyboard.press('q');
