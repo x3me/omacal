@@ -1075,8 +1075,8 @@ pub const CALENDAR_GROUPS_KEY: &str = "calendar_groups";
 ///   not be a removed row when `from` is a synced one.
 /// - The name and colour given here are `into`'s, or `from`'s where `into`
 ///   has none.
-/// - The default calendar, the saved groups and the acknowledged declines
-///   that named `from` name `into`.
+/// - The default calendar, the saved groups, the acknowledged declines and
+///   the hidden events that named `from` name `into`.
 ///
 /// `from`'s events and tasks are dropped, not moved: `into` holds its own
 /// copy of the same ones, or is about to fetch it.
@@ -1094,11 +1094,13 @@ pub async fn fold_calendar(tx: &mut sqlx::SqliteConnection, from: i64, into: i64
     .bind(into)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE OR IGNORE dismissed_declines SET calendar_id = ?2 WHERE calendar_id = ?1")
-        .bind(from)
-        .bind(into)
-        .execute(&mut *tx)
-        .await?;
+    for table in ["dismissed_declines", "hidden_events"] {
+        sqlx::query(&format!("UPDATE OR IGNORE {table} SET calendar_id = ?2 WHERE calendar_id = ?1"))
+            .bind(from)
+            .bind(into)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query("UPDATE settings SET value = ?3 WHERE key = ?1 AND value = ?2")
         .bind(DEFAULT_CALENDAR_KEY)
         .bind(from.to_string())
@@ -1157,8 +1159,9 @@ mod cascade_tests {
     use super::*;
 
     /// Folding carries over what was said about the row that goes: the name
-    /// and colour the kept one lacks, the default calendar, the groups, and
-    /// the declines already acknowledged. The neighbour's are not touched.
+    /// and colour the kept one lacks, the default calendar, the groups, the
+    /// declines already acknowledged and the events hidden. The neighbour's
+    /// are not touched.
     #[tokio::test]
     async fn folding_a_calendar_carries_the_choices_made_on_it() {
         let pool = crate::connect_memory().await.unwrap();
@@ -1192,6 +1195,12 @@ mod cascade_tests {
         }
         sqlx::query("INSERT INTO dismissed_declines VALUES (2, 'twin', 'g@x', 0)")
             .execute(&pool).await.unwrap();
+        // Hidden on both rows, on the one that goes only, and on a neighbour.
+        for (cal, gid, at) in [(1, "both", 10), (2, "both", 20), (2, "twin", 30), (3, "other", 40)] {
+            sqlx::query("INSERT INTO hidden_events (calendar_id, gid, hidden_at_ms) VALUES (?1, ?2, ?3)")
+                .bind(cal).bind(gid).bind(at)
+                .execute(&pool).await.unwrap();
+        }
 
         let mut tx = pool.begin().await.unwrap();
         fold_calendar(&mut tx, 2, 1).await.unwrap();
@@ -1219,6 +1228,10 @@ mod cascade_tests {
             sqlx::query_scalar("SELECT gid FROM dismissed_declines WHERE calendar_id = 1 ORDER BY gid")
                 .fetch_all(&pool).await.unwrap();
         assert_eq!(declines, ["both", "twin"]);
+        let hidden: Vec<(i64, String, i64)> =
+            sqlx::query_as("SELECT calendar_id, gid, hidden_at_ms FROM hidden_events ORDER BY calendar_id, gid")
+                .fetch_all(&pool).await.unwrap();
+        assert_eq!(hidden, [(1, "both".into(), 10), (1, "twin".into(), 30), (3, "other".into(), 40)]);
     }
 
     /// SQLite hands a deleted calendar's id to the next one added, when it

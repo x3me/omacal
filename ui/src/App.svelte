@@ -531,10 +531,6 @@
     });
     return () => { un.then((f) => f()); };
   });
-  /** The new-event form's "Import .ics…" (#180): the platform's chooser,
-   *  then the same panel a dropped file opens. Choosing a file means bringing
-   *  events in rather than writing this one, so the form closes; dismissing
-   *  the chooser leaves it as it was, typed fields and all. */
   /** Word that something is done, for `Toast`; null when there is none. */
   let toast = $state<ToastNews | null>(null);
   let toastCount = 0;
@@ -561,6 +557,10 @@
     }
   }
 
+  /** The new-event form's "Import .ics…" (#180): the platform's chooser,
+   *  then the same panel a dropped file opens. Choosing a file means bringing
+   *  events in rather than writing this one, so the form closes; dismissing
+   *  the chooser leaves it as it was, typed fields and all. */
   async function importFromForm() {
     try {
       const path = await pickIcsFile();
