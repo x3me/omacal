@@ -4,11 +4,13 @@
   import type { Rect } from './position';
   import type { EventDetail } from './eventdetail';
   import type { Scope } from './eventform';
+  import { canHide } from './hidden';
 
   let {
     detail,
     anchor,
     onconfirm,
+    onhide,
     oncancel,
   }: {
     /** The event as it was loaded. Only ever read here — this panel writes
@@ -21,6 +23,11 @@
      *  the chooser is not offered because the three scopes would name the same
      *  single deletion three times. */
     onconfirm: (scope: Scope) => void;
+    /** Hide it instead (`hidden.ts`), offered on an invitation: the answer to
+     *  "I want it gone, but I never asked for it", which a delete cannot give
+     *  on Google without telling the sender. The caller hides and reloads.
+     *  Required, like `onconfirm`, so the offer is never a dead button. */
+    onhide: () => void;
     oncancel: () => void;
   } = $props();
 
@@ -45,6 +52,7 @@
    *  says Delete. */
   const ownCopy = $derived(detail.mails_guests && !detail.is_organizer);
   const organizer = $derived(detail.organizer_email ?? 'the organizer');
+  const hideOffered = $derived(canHide(detail));
 </script>
 
 <ConfirmPanel {anchor} label="Delete event" title={`Delete “${title}”?`} {oncancel}>
@@ -143,6 +151,17 @@
       </p>
     {/if}
 
+    {#if hideOffered}
+      <!-- Below what the delete does, so the two can be weighed: the delete's
+           reach, then the way to be rid of it with no reach at all. Every
+           scope alike — a hide takes the whole series, which is what "I never
+           asked for this" means. -->
+      <p class="notice" data-testid="delete-hide-notice">
+        Or hide it instead: OmaCal stops showing it{detail.is_recurring ? ', every occurrence,' : ''} and
+        nobody is told. Settings → Appearance can show it again.
+      </p>
+    {/if}
+
     <!-- Last, immediately above the button that does it. Google keeps no copy
          OmaCal can reach, and for "All events" the past occurrences go with the
          series. -->
@@ -151,6 +170,7 @@
 
   {#snippet actions()}
     <button type="button" class="ghost" data-cancel onclick={oncancel}>Cancel</button>
+    {#if hideOffered}<button type="button" class="ghost" onclick={onhide}>Hide instead</button>{/if}
     <button
       type="button"
       class="primary"

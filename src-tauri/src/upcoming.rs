@@ -911,6 +911,27 @@ mod tests {
         assert!(feed.events.iter().all(|e| e.start_ms != T0900Z + DAY + HOUR), "and no Standup back in its slot");
     }
 
+    /// A hidden event (2026-12-22) is in none of the menu bar's three
+    /// surfaces: the label's window, today's day view and the agenda.
+    #[tokio::test]
+    async fn the_menu_bar_leaves_a_hidden_event_out() {
+        let pool = omacal_store::connect_memory().await.unwrap();
+        sqlx::query("INSERT INTO accounts (google_sub, email, created_at) VALUES ('s','e@x',0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO calendars (account_id, google_id, summary, timezone, access_role, default_reminders_json) VALUES (1, 'primary', 'Work', 'UTC', 'owner', '[]')")
+            .execute(&pool).await.unwrap();
+        let spam = omacal_store::upsert_event(&pool, &titled("spam", "Masterclass", T0900Z, T0900Z + 2 * HOUR)).await.unwrap();
+        omacal_store::upsert_event(&pool, &titled("standup", "Standup", T0900Z + HOUR, T0900Z + HOUR + HOUR / 2)).await.unwrap();
+        omacal_store::hide_event(&pool, spam, T0900Z).await.unwrap();
+
+        let feed = current(&pool, T0900Z + HOUR / 6).await.unwrap();
+        let panel = feed.panel.as_ref().unwrap();
+        assert_eq!(titles_of(&feed.events), ["Standup"], "the label's window");
+        assert_eq!(titles_of(&panel.events), ["Standup"], "today's day view");
+        let agenda: Vec<&str> = panel.agenda_days.iter().flat_map(|d| titles_of(&d.events)).collect();
+        assert_eq!(agenda, ["Standup"], "the agenda");
+    }
+
     /// The switch, through `current`: on (the default), the label's window,
     /// today's day view and the agenda all leave the quiet title out, so the
     /// popups cannot disagree with the label; off, it is back everywhere.

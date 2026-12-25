@@ -1078,6 +1078,40 @@ pub(crate) async fn open_conference(
     })
 }
 
+/// Opens an event's location on a map, the way Settings → General says
+/// (`crate::maps`): a map window of its own on Omarchy, the desktop's default
+/// map elsewhere. Asked by a click on the location and by its right-click
+/// menu's "Open on a map".
+///
+/// `open_conference`'s rule: the UI names the event and this reads the
+/// location from the store, so the webview never chooses what the map, or the
+/// opener behind it, is handed. A location that is a link is a meeting's, and
+/// the popover copies it instead of asking for this.
+#[tauri::command]
+pub(crate) async fn open_location(
+    state: tauri::State<'_, crate::AppState>,
+    id: i64,
+) -> Result<(), String> {
+    let location: Option<Option<String>> = sqlx::query_scalar("SELECT location FROM events WHERE id = ?1")
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| crate::errors::user_facing(&e.into()))?;
+    let Some(location) = location else {
+        return Err("This event is no longer on the calendar.".into());
+    };
+    let location = location.filter(|l| crate::maps::place(l).is_some())
+        .ok_or_else(|| "This event has no place to show on a map.".to_string())?;
+    let choice = crate::settings::location_click(&state.pool).await;
+    crate::maps::open_location(&location, choice, cfg!(target_os = "macos"), &crate::maps::RealDesktop).map_err(|e| {
+        tracing::warn!(%e, "could not open the map");
+        MAP_FAILED.to_string()
+    })
+}
+
+/// What the popover says when no map would open.
+pub(crate) const MAP_FAILED: &str = "Could not open the map. Try again, or copy the location with Ctrl+C.";
+
 #[cfg(test)]
 mod tests {
     use super::*;

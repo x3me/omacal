@@ -5,7 +5,8 @@
   import { meetingUrl } from './location';
   import type { EventCopy } from './api';
   import { calendarInk, type Calendar } from './calendars';
-  import { eventLink, exportEvent, openConference, openLink } from './api';
+  import { eventLink, exportEvent, openConference, openLink, openLocation } from './api';
+  import { locationClick } from './locationclick.svelte';
   import { clockFormat } from './clock.svelte';
   import { formatClock, secondClock } from './timefmt';
   import { secondZone } from './secondzone.svelte';
@@ -21,6 +22,7 @@
   import { isPending } from './pending.svelte';
   import { focusInitialChoice, handleChoiceKey } from './choicefocus';
   import { EVENT_SHORTCUT_LIST, type EventShortcutId, shortcutKeyFor } from './shortcuts';
+  import { canHide } from './hidden';
 
   let {
     detail,
@@ -31,6 +33,7 @@
     onresponded,
     onedit,
     ondelete,
+    onhide,
     oncopy,
     ondone,
     onduplicate,
@@ -81,6 +84,11 @@
      *  by clicking this: the caller owns the confirmation, which has three
      *  scopes, a guest count and no undo behind it. */
     ondelete: () => void;
+    /** Asked to hide this event without answering it (`hidden.ts`): offered
+     *  on an invitation only, and the caller owns the command and the reload,
+     *  as it does for a delete. Required, like `ondelete`, so a call site
+     *  cannot render a Hide that does nothing. */
+    onhide: () => void;
     /** Ctrl+C (⌘C) landed on the popover itself rather than one of its
      *  focusable copy fields: the caller should remember this occurrence as
      *  what Ctrl+V will paste. Living here rather
@@ -415,6 +423,9 @@
   /** A change to this occurrence is still being written: no Edit or Delete
    *  until it lands (pending-changes spec §2.6). */
   const locked = $derived(isPending(detail.id, occurrenceStartMs));
+  /** Hide, for an invitation (`canHide`). Not behind `locked` as Edit and
+   *  Delete are: a hide writes nothing a pending change could race. */
+  const hideable = $derived(canHide(detail));
   const shown = $derived(queuedResponse ?? chosen ?? detail.self_response);
   const savingResponse = $derived(responsePending(detail.id) || busy.size > 0);
 
@@ -515,7 +526,7 @@
   // mid-submit (see `busy` above) can drop focus to `<body>`, exactly the
   // failure `CalendarPopover`'s own comment documents — nothing short of
   // `window` hears Escape from there.
-  escapeCloses(() => true, () => onclose());
+  escapeCloses(() => !locationMenu, () => onclose());
 
   /** What Ctrl+C puts on the OS clipboard, so a copy is also a copy in the
    *  ordinary sense — pasteable into a chat as text. The same formatters the
@@ -523,6 +534,102 @@
   const clipboardLine = () => {
     return [detail.title ?? '(no title)', whenLine, detail.location ?? ''].filter(Boolean).join('\n');
   };
+
+  /** Whether a click on the location opens it on a map rather than copying
+   *  it: what Settings says, for a location that is a place. A link there is
+   *  a meeting's, and stays a copy, as the backend would refuse it. */
+  const locationOpensMap = $derived(
+    !!locationShown && !locationShown.includes('://') && locationClick() !== 'copy',
+  );
+
+  async function openMap() {
+    note = null;
+    try {
+      await openLocation(detail.id);
+    } catch (e) {
+      note = { text: String(e), kind: 'error' };
+    }
+  }
+
+  /** The location's right-click menu: both things a click could do,
+   *  whichever one Settings gave the click. Where it was asked for, in the
+   *  window's pixels; `null` while closed. */
+  let locationMenu = $state<{ x: number; y: number } | null>(null);
+  let locationButton = $state<HTMLButtonElement | null>(null);
+  let locationMenuEl = $state<HTMLDivElement | null>(null);
+
+  async function openLocationMenu(e: MouseEvent) {
+    e.preventDefault();
+    const r = locationButton!.getBoundingClientRect();
+    // The menu key and Shift+F10 fire this too, with a point that is not on
+    // the location; the menu then opens under it, as a native one would.
+    const onIt = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    locationMenu = onIt ? { x: e.clientX, y: e.clientY } : { x: r.left, y: r.bottom + 2 };
+    await tick();
+    if (!locationMenuEl || !locationMenu) return;
+    // Kept inside the window: flipped left of the point, or above it, where
+    // it would run off an edge.
+    const m = locationMenuEl.getBoundingClientRect();
+    const x = locationMenu.x + m.width > window.innerWidth - 4 ? Math.max(4, locationMenu.x - m.width) : locationMenu.x;
+    const y = locationMenu.y + m.height > window.innerHeight - 4 ? Math.max(4, locationMenu.y - m.height) : locationMenu.y;
+    locationMenu = { x, y };
+    locationMenuEl.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+  }
+
+  function closeLocationMenu(refocus = true) {
+    locationMenu = null;
+    if (refocus) locationButton?.focus();
+  }
+
+  function chooseFromLocationMenu(action: 'map' | 'copy') {
+    closeLocationMenu();
+    if (action === 'map') void openMap();
+    else void copyField(locationShown!, 'location');
+  }
+
+  /** Every key pressed in the menu is the menu's: the panel's own bare keys
+   *  (Enter joins, a letter edits or deletes) and its Escape must not see
+   *  them. Up and down move between the items; Enter and Space are the
+   *  focused button's own. */
+  function locationMenuKey(e: KeyboardEvent) {
+    e.stopPropagation();
+    const items = [...locationMenuEl!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeLocationMenu();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      items[(at + step + items.length) % items.length]?.focus();
+    } else if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      items[e.key === 'Home' ? 0 : items.length - 1]?.focus();
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      closeLocationMenu();
+    }
+  }
+
+  // Escape with the focus somewhere other than the menu closes the menu, and
+  // only the menu: the panel's own Escape, registered above this one, stands
+  // aside while the menu is open.
+  escapeCloses(() => !!locationMenu, () => closeLocationMenu());
+
+  // A press anywhere but the menu closes it, and so does the panel or the
+  // page scrolling out from under it: it is fixed where it was opened.
+  $effect(() => {
+    if (!locationMenu) return;
+    const away = (e: Event) => {
+      if (!locationMenuEl?.contains(e.target as Node)) closeLocationMenu(false);
+    };
+    window.addEventListener('pointerdown', away, true);
+    window.addEventListener('scroll', away, true);
+    return () => {
+      window.removeEventListener('pointerdown', away, true);
+      window.removeEventListener('scroll', away, true);
+    };
+  });
 
   /** Google's link to this occurrence, asked for as the card opens rather
    *  than on the click: WebKit, the engine under the Linux and macOS
@@ -614,6 +721,11 @@
     delete: () => {
       if (!detail.can_edit || locked) return false;
       ondelete();
+      return true;
+    },
+    hide: () => {
+      if (!hideable) return false;
+      onhide();
       return true;
     },
     yes: () => clickResponse('accepted'),
@@ -732,10 +844,27 @@
     </div>
   {/if}
 
-  {#if locationShown}<p class="loc"><button type="button" class="copyfield" aria-label="Copy location"
+  <!-- Ctrl+C copies the focused location whichever the click does: the
+       `data-copy-*` pair is what that shortcut reads. -->
+  <!-- A place has a right-click menu with both; a link is a meeting's and
+       has nothing to open on a map. -->
+  {#if locationShown}{@const place = !locationShown.includes('://')}<p class="loc"><button type="button" class="copyfield" class:mapfield={locationOpensMap}
+                            bind:this={locationButton}
+                            aria-label={locationOpensMap ? 'Open location on a map' : 'Copy location'}
+                            aria-haspopup={place ? 'menu' : undefined}
+                            title={!place ? undefined : locationOpensMap ? 'Open on a map. Right-click to copy.' : 'Copy. Right-click to open on a map.'}
                             data-copy-label="location" data-copy-value={locationShown}
-                            onclick={() => copyField(locationShown!, 'location')}
-                            >{locationShown}</button></p>{/if}
+                            onclick={() => (locationOpensMap ? openMap() : copyField(locationShown!, 'location'))}
+                            oncontextmenu={place ? openLocationMenu : undefined}
+                            >{locationShown}</button></p>
+    {#if locationMenu}
+      <div class="locmenu" role="menu" aria-label="Location" tabindex="-1" bind:this={locationMenuEl}
+           style="left: {locationMenu.x}px; top: {locationMenu.y}px" onkeydown={locationMenuKey}>
+        <button type="button" role="menuitem" tabindex="-1" onclick={() => chooseFromLocationMenu('map')}>Open on a map</button>
+        <button type="button" role="menuitem" tabindex="-1" onclick={() => chooseFromLocationMenu('copy')}>Copy location</button>
+      </div>
+    {/if}
+  {/if}
   {#if joinUrl}
     <!-- The `href` stays for what an anchor gives away free — copy-link,
          middle-click, the status-bar preview — but a plain left click is
@@ -883,6 +1012,9 @@
         title="Copy Google Calendar's link to this event. It opens for the event's guests and anyone who can see this calendar."
         data-copy-label="event link" data-copy-value={webLink ?? undefined}>Copy link</button>{/if}
     {#if detail.can_edit && !locked}<button onclick={ondelete}>Delete</button>{/if}
+    <!-- Not gated on `can_edit`: hiding writes nothing to the calendar, so an
+         invitation on a calendar OmaCal cannot write to hides as well. -->
+    {#if hideable}<button onclick={onhide} title="Take it off OmaCal without replying. Settings → Appearance can show it again.">Hide</button>{/if}
   </div>
 
   {#if responseError}<p class="note err" role="alert">{responseError.message}
@@ -941,6 +1073,17 @@
   .copyfield { appearance: none; -webkit-appearance: none; font: inherit; color: inherit;
                background: none; border: 0; padding: 0; margin: 0; text-align: left;
                cursor: copy; }
+  .copyfield.mapfield { cursor: pointer; }
+  /* Fixed, so the panel's own scroll box does not clip it; the panel has no
+     transform, so fixed is the window's pixels, where it was asked for. */
+  .locmenu { position: fixed; z-index: 42; min-width: 150px; display: flex; flex-direction: column;
+             padding: 4px; border-radius: 8px; background: var(--surface); border: 1px solid var(--hairline);
+             box-shadow: 0 8px 24px rgba(0, 0, 0, .35); }
+  .locmenu button { text-align: left; background: none; border: 0; color: var(--text);
+                    padding: 6px 10px; border-radius: 5px; font: inherit; font-size: 12px; cursor: pointer; }
+  .locmenu button:hover, .locmenu button:focus-visible, .locmenu button:focus {
+    background: color-mix(in srgb, var(--text) 8%, transparent); outline: none; }
+  .copyfield.mapfield:hover { text-decoration: underline; text-underline-offset: 2px; }
   .copyfield:focus-visible, .copydesc:focus-visible {
     outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px;
   }

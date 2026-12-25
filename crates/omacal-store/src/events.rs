@@ -534,7 +534,7 @@ pub struct KnownGuest {
 /// Rooms and projected calendars (`*.calendar.google.com`) are not people,
 /// and the user's own account addresses are not guests to suggest.
 pub async fn known_guests(pool: &SqlitePool) -> anyhow::Result<Vec<KnownGuest>> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "SELECT LOWER(json_extract(j.value, '$.email')) AS email,
                 MAX(NULLIF(json_extract(j.value, '$.display_name'), '')) AS display_name,
                 COUNT(*) AS met,
@@ -545,9 +545,11 @@ pub async fn known_guests(pool: &SqlitePool) -> anyhow::Result<Vec<KnownGuest>> 
                     NOT LIKE '%.calendar.google.com'
             AND LOWER(json_extract(j.value, '$.email'))
                     NOT IN (SELECT LOWER(email) FROM accounts)
+            AND {NOT_HIDDEN}
           GROUP BY LOWER(json_extract(j.value, '$.email'))
           ORDER BY met DESC, last_met_utc DESC",
-    )
+        NOT_HIDDEN = crate::hidden::NOT_HIDDEN,
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -576,16 +578,18 @@ pub struct KnownLocation {
 /// because it is the record of a slot, and its location is still a place
 /// they went.
 pub async fn known_locations(pool: &SqlitePool) -> anyhow::Result<Vec<KnownLocation>> {
-    let rows = sqlx::query(
-        "SELECT location AS label, MAX(start_utc) AS last_utc, COUNT(*) AS used
-           FROM events
-          WHERE location IS NOT NULL
-            AND TRIM(location) != ''
-            AND (status != 'cancelled' OR recurring_event_id IS NOT NULL)
-          GROUP BY location
+    let rows = sqlx::query(&format!(
+        "SELECT e.location AS label, MAX(e.start_utc) AS last_utc, COUNT(*) AS used
+           FROM events e
+          WHERE e.location IS NOT NULL
+            AND TRIM(e.location) != ''
+            AND (e.status != 'cancelled' OR e.recurring_event_id IS NOT NULL)
+            AND {NOT_HIDDEN}
+          GROUP BY e.location
           ORDER BY last_utc DESC
           LIMIT 50",
-    )
+        NOT_HIDDEN = crate::hidden::NOT_HIDDEN,
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -665,7 +669,9 @@ pub async fn search_events(
          WHERE c.selected = 1
            AND e.status != 'cancelled'
            AND {column} IS NOT NULL
-           AND fold_ci({column}) LIKE ?1 ESCAPE '\\'"
+           AND fold_ci({column}) LIKE ?1 ESCAPE '\\'
+           AND {not_hidden}",
+        not_hidden = crate::hidden::NOT_HIDDEN,
     );
 
     let rows = sqlx::query(&sql).bind(pattern).fetch_all(pool).await?;
@@ -758,9 +764,11 @@ fn window_sql(extra: &str) -> String {
          CROSS JOIN events e ON e.id = win.id
          JOIN calendars c ON c.id = e.calendar_id
          WHERE (e.status != 'cancelled' OR e.recurring_event_id IS NOT NULL)
+           AND {not_hidden}
            {extra}
          ORDER BY e.start_utc, e.id",
         original_end = crate::history::ORIGINAL_SLOT_END,
+        not_hidden = crate::hidden::NOT_HIDDEN,
     )
 }
 
@@ -2272,7 +2280,7 @@ mod tests {
         let fresh = crate::connect_memory().await.unwrap();
         let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success")
             .fetch_one(&fresh).await.unwrap();
-        assert_eq!(versions, 22);
+        assert_eq!(versions, 23);
     }
 
 }

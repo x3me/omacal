@@ -9,7 +9,7 @@
 // object therefore stubs commands and events together, with no module mocking
 // and no build-time aliasing — the app imports the real `@tauri-apps/api`.
 
-import type { WeekPayload, MonthPayload, YearPayload, BigYearPayload } from '../../src/lib/api';
+import type { WeekPayload, MonthPayload, YearPayload, BigYearPayload, UiEvent } from '../../src/lib/api';
 import type { Hit } from '../../src/lib/search';
 import type { AppStatus } from '../../src/lib/status';
 import type { Calendar } from '../../src/lib/calendars';
@@ -43,7 +43,7 @@ const PALETTE = {
  *  (`theme::Palette::named` and the built-in two), and Auto as this stub's own
  *  `get_palette` resolves it. Also what `set_setting` sorts a theme onto a
  *  side of Auto by, as the backend reads `is_dark` off the same palettes. */
-const STUB_PREVIEWS: ReadonlyArray<[Appearance, Palette]> = [
+export const STUB_PREVIEWS: ReadonlyArray<[Appearance, Palette]> = [
   ['auto', PALETTE],
   ['light', { bg: '#fbfbfd', surface: '#f1f1f4', text: '#1b1b1f', muted: '#63636b', accent: '#3566d6', is_dark: false }],
   ['dark', { bg: '#17171a', surface: '#1e1e22', text: '#e8e8ea', muted: '#8a8a90', accent: '#5b8def', is_dark: true }],
@@ -82,6 +82,10 @@ export type Harness = {
   release(weekStartMs: number): Promise<void>;
   /** Make the next `get_week` reject, whoever asks for it. */
   failNextWeek(message: string): void;
+  /** Makes the next `hide_event` reject with `message`. */
+  failNextHide(message: string): void;
+  /** Answers event `id`'s details as a repeating event's from here on. */
+  makeRepeating(id: number): void;
   /** Start with no task lists and no tasks: the Google-only install, which
    *  has nowhere to put a task until `create_local_task_list` makes one. */
   noTaskLists(): void;
@@ -104,6 +108,12 @@ export type Harness = {
   /** Make the next `create_event` reject — what the duplicate-create guard
    *  spec uses to stand in for "Google succeeded, the local half did not". */
   failNextCreate(message: string): void;
+  /** Make the next `open_location` reject, as a map that would not open. */
+  failNextOpenLocation(message: string): void;
+  /** Change what `event_detail` answers for one event from now on: how an
+   *  app-level spec reaches a field (a location) no app fixture carries
+   *  without moving every golden that draws the fixture. */
+  patchDetail(id: number, patch: Partial<EventDetail>): void;
   /** Make the next `set_setting` for this key reject, as a write the store
    *  could not make would: what the Settings specs use to reach a failed
    *  save that no refusal can produce. */
@@ -244,6 +254,7 @@ let nextId = 1;
 let failWeekOnce: string | null = null;
 let failUpdateOnce: string | null = null;
 let failCreateOnce: string | null = null;
+let failOpenLocationOnce: string | null = null;
 let failSettingOnce: { key: string; message: string } | null = null;
 let failCalendarOnce: { cmd: string; message: string } | null = null;
 /** Held search calls, oldest first — see `holdNextSearch`. Module level, like
@@ -264,6 +275,36 @@ type ResponseData = {year?: YearPayload; week?: WeekPayload; month?: MonthPayloa
    *  `sync-finished`, to stand in for collections made or deleted elsewhere. */
   calendars?: Calendar[]};
 let responseData: ResponseData = {};
+
+/** What `hide_event` has hidden (2026-12-22), by event id, as the store
+ *  would list it. The week reads leave these out, as the backend's window
+ *  query does, so an App spec sees the block go and come back. */
+type HiddenRow = {
+  calendar_id: number; gid: string; title: string | null; start_ms: number; is_all_day: boolean;
+  start_date: string | null; repeats: boolean; organizer_email: string | null; calendar: string;
+};
+const hiddenRows = new Map<number, HiddenRow>();
+let failHideOnce: string | null = null;
+
+/** `events` without the hidden ones, and `placed` (indices into `events`)
+ *  renumbered to match: dropping a block without its placement would point
+ *  the grid at its neighbour. */
+function keepShown<T extends { idx: number }>(events: UiEvent[], placed: T[]): [UiEvent[], T[]] {
+  const at = new Map<number, number>();
+  const kept: UiEvent[] = [];
+  events.forEach((e, i) => { if (!hiddenRows.has(e.id)) { at.set(i, kept.length); kept.push(e); } });
+  return [kept, placed.filter((p) => at.has(p.idx)).map((p) => ({ ...p, idx: at.get(p.idx)! }))];
+}
+function withoutHidden(w: WeekPayload): WeekPayload {
+  if (hiddenRows.size === 0) return w;
+  const [all_day_events, all_day] = keepShown(w.all_day_events, w.all_day);
+  return {
+    ...w,
+    all_day_events,
+    all_day,
+    days: w.days.map((d) => { const [events, placed] = keepShown(d.events, d.placed); return { ...d, events, placed }; }),
+  };
+}
 let parkedSettings: (() => void) | null = null;
 let holdMenubarOnce: string | null = null;
 const parkedMenubar = new Map<string, () => void>();
@@ -344,6 +385,10 @@ const harness: Harness = {
   failNextWeek(message) {
     failWeekOnce = message;
   },
+  failNextHide(message) {
+    failHideOnce = message;
+  },
+  makeRepeating(id) { POPOVER_DETAILS[id] = { ...POPOVER_DETAILS[id], is_recurring: true }; },
   noTaskLists() {
     taskLists = [];
     taskRows = [];
@@ -359,6 +404,12 @@ const harness: Harness = {
   },
   failNextCreate(message) {
     failCreateOnce = message;
+  },
+  failNextOpenLocation(message) {
+    failOpenLocationOnce = message;
+  },
+  patchDetail(id, patch) {
+    POPOVER_DETAILS[id] = { ...POPOVER_DETAILS[id]!, ...patch };
   },
   failNextSetting(key, message) {
     failSettingOnce = { key, message };
@@ -852,6 +903,7 @@ type StubSettings = {
   // `WindowFrame | null` on the wire; the stub is Linux-shaped, so a spec
   // that wants the macOS answer seeds `null` explicitly.
   windowFrame: WindowFrame | null;
+  locationClick: 'map-window' | 'map-app' | 'copy';
 };
 
 /** The stub's task rows, mutable for the life of the page. */
@@ -987,6 +1039,9 @@ const DEFAULT_SETTINGS: StubSettings = {
   // The backend's default, Linux-shaped: the row exists (macOS reports none)
   // and follows the desktop.
   windowFrame: 'auto',
+  // The backend's default off Omarchy, which the stub's desktop is: the
+  // default map. A spec on Omarchy seeds the map window with the desktop.
+  locationClick: 'map-app',
 };
 
 /** The backend resolves `effective_timezone` before any settings object
@@ -1177,6 +1232,14 @@ export function installTauriStub(scenario: string): Harness {
       case 'open_conference':
       case 'open_link':
         return null;
+      case 'open_location': {
+        if (failOpenLocationOnce !== null) {
+          const m = failOpenLocationOnce;
+          failOpenLocationOnce = null;
+          throw new Error(m);
+        }
+        return null;
+      }
       // The export's file chooser is the platform's, so a spec can only ever
       // assert the call and what the popover does with the answer. Both
       // answers matter and both are reachable: a path, and the `null` a
@@ -1245,9 +1308,9 @@ export function installTauriStub(scenario: string): Harness {
         }
         return 91;
       case 'get_week':
-        return getWeek(scenario, args.weekStartMs).then((w) => padded(w, args.pad, padBuilder(scenario)));
+        return getWeek(scenario, args.weekStartMs).then(withoutHidden).then((w) => padded(w, args.pad, padBuilder(scenario)));
       case 'get_range':
-        return getWeek(scenario, args.dayStartMs, args.dayCount)
+        return getWeek(scenario, args.dayStartMs, args.dayCount).then(withoutHidden)
           .then((w) => padded(w, args.pad, padBuilder(scenario)));
       case 'get_day':
         return padded(getDay(args.dayStartMs), args.pad, (start, n) => ({
@@ -1580,6 +1643,32 @@ export function installTauriStub(scenario: string): Harness {
         responseData.invites = (responseData.invites ?? []).filter((inv: { id: number }) => inv.id !== args.eventId);
         return null;
       }
+      case 'hide_event': {
+        if (failHideOnce !== null) {
+          const message = failHideOnce;
+          failHideOnce = null;
+          return Promise.reject(message);
+        }
+        const d = POPOVER_DETAILS[args.eventId];
+        hiddenRows.set(args.eventId, {
+          calendar_id: d?.calendar_id ?? 1, gid: `g${args.eventId}`, title: d?.title ?? null,
+          start_ms: d?.start_ms ?? 0, is_all_day: d?.is_all_day ?? false, start_date: d?.start_date ?? null,
+          repeats: d?.is_recurring ?? false, organizer_email: d?.organizer_email ?? null, calendar: 'Work',
+        });
+        responseData.invites = (responseData.invites ?? []).filter((inv: { id: number }) => inv.id !== args.eventId);
+        const { calendar_id, gid } = hiddenRows.get(args.eventId)!;
+        return { calendar_id, gid };
+      }
+      case 'unhide_event':
+        if (sessionStorage.getItem('omacal-stub-unhide-error')) {
+          return Promise.reject(sessionStorage.getItem('omacal-stub-unhide-error'));
+        }
+        for (const [id, row] of hiddenRows) {
+          if (row.calendar_id === args.calendarId && row.gid === args.gid) hiddenRows.delete(id);
+        }
+        return null;
+      case 'hidden_events':
+        return structuredClone([...hiddenRows.values()]);
       case 'declined_guests':
         return structuredClone(responseData.declines ?? []);
       // Recorded in `calls` like everything else; the row's disappearance is

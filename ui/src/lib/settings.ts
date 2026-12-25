@@ -116,6 +116,22 @@ export const WINDOW_FRAME_OPTIONS: ReadonlyArray<[WindowFrame, string]> = [
   ['hidden', 'Hidden'],
 ];
 
+/** What clicking an event's location in its popover does. `'map-window'` is
+ *  a map in a floating window of its own, offered on Omarchy only, where the
+ *  backend can make one; `'map-app'` is the desktop's default map (Apple Maps
+ *  on a Mac); `'copy'` is what the click always did. */
+export type LocationClick = 'map-window' | 'map-app' | 'copy';
+
+/** The rows the select offers on `desktop`, in order: the map window only
+ *  where it can be made. */
+export function locationClickOptions(desktop: AppSettings['desktop']): ReadonlyArray<[LocationClick, string]> {
+  return [
+    ...(desktop === 'omarchy' ? [['map-window', 'Opens a map window'] as [LocationClick, string]] : []),
+    ['map-app', desktop === 'macos' ? 'Opens Apple Maps' : 'Opens the default map'],
+    ['copy', 'Copies it'],
+  ];
+}
+
 export type AppSettings = {
   /** As **stored**, not as clamped. The loop clamps on the way out, because a
    *  row edited by hand with `sqlite3` — until now the only way to set this,
@@ -279,6 +295,10 @@ export type AppSettings = {
    *  the platform reaches the form, and it arrives as an absence rather than
    *  an OS name (issue #36). */
   windowFrame: WindowFrame | null;
+  /** Absent, the backend answers the map window on Omarchy and the default
+   *  map elsewhere. A stored map window off Omarchy stays as stored, and
+   *  opens the default map there. */
+  locationClick: LocationClick;
   /** Whether closing the window quits omacal rather than hiding it. Off by
    *  default: reminders only fire while the app runs, so this is the user
    *  choosing to give them up until they open it again, and the hint under
@@ -370,6 +390,7 @@ export type SettingValues = {
   /** Stored only: the UI asks for the font again once this lands. */
   useOmarchyFont: boolean;
   windowFrame: WindowFrame;
+  locationClick: LocationClick;
   quitOnClose: boolean;
   startOnLogin: StartOnLogin;
   /** `[]` is the feature turned off. */

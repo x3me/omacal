@@ -23,6 +23,7 @@ import { installTauriStub } from './tauri';
 import { setPalette } from '../../src/lib/theme';
 import { setSecondZone } from '../../src/lib/secondzone.svelte';
 import { setTemperatureUnit } from '../../src/lib/tempunit.svelte';
+import { setLocationClick } from '../../src/lib/locationclick.svelte';
 import { VIEW_BOX_CSS } from './viewbox';
 
 // The form's pure date functions, reachable from a spec.
@@ -56,6 +57,9 @@ import { VIEW_BOX_CSS } from './viewbox';
 // `__setSecondZone`'s exact reason: in the app `App` is the only writer, and
 // a component mounted standalone has none above it.
 (window as any).__setTemperatureUnit = setTemperatureUnit;
+
+// The location-click rune's writer, for the same reason again.
+(window as any).__setLocationClick = setLocationClick;
 
 // Palette normally arrives from the Rust get_palette command; the harness
 // applies the same `fallback_dark` values (`src-tauri/src/theme.rs`) so
@@ -260,6 +264,9 @@ if (name === 'App') {
           ondelete: (occurrence: unknown, rect: unknown) => {
             (window as any).__lastDelete = { occurrence, rect };
           },
+          onhide: (occurrence: unknown, rect: unknown) => {
+            (window as any).__lastHide = { occurrence, rect };
+          },
           // Ctrl+C in the popover. No rect — a copy points at nothing.
           onduplicate: null,
           oncopy: (occurrence: unknown) => {
@@ -362,6 +369,7 @@ if (name === 'App') {
       // nothing was confirmed at all, and one slot cannot tell "never called"
       // from "called and overwritten".
       (window as any).__confirms = [];
+      (window as any).__hides = 0;
       let app: object;
       app = mount(DeleteConfirm, {
         target,
@@ -369,6 +377,9 @@ if (name === 'App') {
           ...props,
           onconfirm: (scope: unknown) => {
             (window as any).__confirms.push(scope);
+          },
+          onhide: () => {
+            (window as any).__hides += 1;
           },
           // Same reasoning as `EventPopover`/`EventForm` below: in the real app
           // the parent owns whether this panel exists, so cancelling has to
@@ -389,6 +400,7 @@ if (name === 'App') {
       (window as any).__lastCopy = null;
       (window as any).__lastEdit = null;
       (window as any).__lastDelete = null;
+      (window as any).__hides = 0;
       let app: object;
       app = mount(EventPopover, {
         target,
@@ -400,6 +412,11 @@ if (name === 'App') {
           },
           ondelete: () => {
             (window as any).__lastDelete = { deleted: true };
+          },
+          // A count, not a flag: a spec asserting that a key hid nothing
+          // must tell "never" from "once".
+          onhide: () => {
+            (window as any).__hides += 1;
           },
           onduplicate: null,
           oncopy: () => {

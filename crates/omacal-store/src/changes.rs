@@ -95,6 +95,11 @@ pub async fn changed_meetings(
             -- A subscribed feed asks nothing of the user: its events are
             -- somebody's published schedule, not meetings they attend.
             AND a.provider != 'webcal'
+            -- Nor a meeting the user hid (0023), including after its row is
+            -- gone: a hidden invitation the sender cancels is news to nobody.
+            AND NOT EXISTS (SELECT 1 FROM hidden_events h
+                             WHERE h.calendar_id = ec.calendar_id
+                               AND (h.gid = ec.gid OR h.gid = ec.series_gid))
           ORDER BY ec.old_start_utc, ec.gid",
     )
     .fetch_all(pool)
@@ -516,6 +521,30 @@ mod tests {
         assert_eq!(found[0].kind, "cancelled");
         assert_eq!(found[0].summary.as_deref(), Some("NVP sync"));
         assert_eq!(found[0].new_start_utc, None);
+    }
+
+    /// A meeting the user hid (0023) is nobody's news when its sender
+    /// cancels it, though sync deletes its row: the hide is kept by id, not
+    /// by row. A cancelled occurrence of a hidden series is no news either.
+    #[tokio::test]
+    async fn a_hidden_meeting_cancelled_after_its_row_is_gone_says_nothing() {
+        let pool = seeded_pool().await;
+        let id = upsert_event(&pool, &attended("gone", NOW + 2 * HOUR)).await.unwrap();
+        let mut master = attended("ser", NOW + HOUR);
+        master.recurrence = Some("RRULE:FREQ=WEEKLY".into());
+        let ser = upsert_event(&pool, &master).await.unwrap();
+        crate::hide_event(&pool, id, NOW).await.unwrap();
+        crate::hide_event(&pool, ser, NOW).await.unwrap();
+
+        delete_event(&pool, 1, "gone").await.unwrap();
+        let mut tomb = attended("ser_x", NOW + 8 * 24 * HOUR);
+        tomb.summary = None;
+        tomb.status = "cancelled".into();
+        tomb.recurring_event_id = Some("ser".into());
+        tomb.original_start_utc = Some(NOW + 8 * 24 * HOUR);
+        upsert_event(&pool, &tomb).await.unwrap();
+
+        assert!(changed_meetings(&pool, NOW).await.unwrap().is_empty());
     }
 
     /// A cancelled occurrence arrives as a tombstone exception — title-less,

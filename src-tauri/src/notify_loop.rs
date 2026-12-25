@@ -824,6 +824,20 @@ mod tests {
         assert_eq!(posted, vec![(2, 10)], "declined stays silent; a maybe still rings");
     }
 
+    /// A hidden event (2026-12-22) rings no more than a declined one: the
+    /// user took it off their schedule without answering it, and a reminder
+    /// for a spam invitation is the spam again. The one beside it still fires.
+    #[tokio::test]
+    async fn a_hidden_events_reminder_notifies_nothing() {
+        let pool = seeded("UTC", "[]").await;
+        let spam = omacal_store::upsert_event(&pool, &event("e1", T0900Z, T0900Z + HOUR, own(10))).await.unwrap();
+        omacal_store::upsert_event(&pool, &event("e2", T0900Z, T0900Z + HOUR, own(10))).await.unwrap();
+        omacal_store::hide_event(&pool, spam, T0900Z - DAY).await.unwrap();
+
+        let (_, posted) = pass_at(&pool, T0900Z - 10 * MINUTE).await;
+        assert_eq!(posted, vec![(2, 10)], "the hidden one stays silent");
+    }
+
     /// Declining one occurrence of a series silences that occurrence alone.
     /// Google records the decline on an exception row; the exception suppresses
     /// its parent's slot and is itself skipped, while the rest of the series

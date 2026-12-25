@@ -18,10 +18,11 @@
   import {
     getSettings, setSetting, setDisplayTimezone, setWeatherLocation, listTimezones,
     minutesOf, msOfMinutes, DEFAULT_VIEW_OPTIONS, START_ON_LOGIN_OPTIONS, HISTORY_SPAN_OPTIONS,
-    APPEARANCE_OPTIONS, WINDOW_FRAME_OPTIONS, type DefaultViewChoice, type AppSettings,
+    APPEARANCE_OPTIONS, WINDOW_FRAME_OPTIONS, locationClickOptions, type LocationClick, type DefaultViewChoice, type AppSettings,
     type Appearance, type HistorySpan, type StartOnLogin, type WeekViewDays, type WindowFrame,
   } from './settings';
   import { formatClock, type TimeFormat } from './timefmt';
+  import { hiddenEvents, hiddenWhen, unhideEvent, type HiddenEvent } from './hidden';
   import ThemePicker from './ThemePicker.svelte';
   import ListPicker, { type ListChoice } from './ListPicker.svelte';
   import { appearancePreviews } from './settings';
@@ -59,6 +60,20 @@
   async function changeShowDeclinedEvents(on: boolean) {
     try { settings = await setSetting('showDeclinedEvents', on); onsettingschange?.(settings); }
     catch (e) { note = { text: String(e), kind: 'error' }; settings = settings ? { ...settings } : null; }
+  }
+  /** What has been hidden (`hidden.ts`), read once as the modal opens.
+   *  `null` until it lands. A failed read lists nothing rather than an
+   *  error, as the tray keeps quiet about a failed read of its own. */
+  let hidden = $state<HiddenEvent[] | null>(null);
+  onMount(() => { hiddenEvents().then((v) => { hidden = v; }, () => { hidden = []; }); });
+  async function showAgain(h: HiddenEvent) {
+    try {
+      await unhideEvent(h);
+      hidden = (hidden ?? []).filter((x) => x !== h);
+      oncalendarchange();
+    } catch (e) {
+      note = { text: String(e), kind: 'error' };
+    }
   }
   async function changeCombineIdenticalEvents(on: boolean) {
     try { settings = await setSetting('combineIdenticalEvents', on); onsettingschange?.(settings); }
@@ -127,8 +142,9 @@
     /** Opens the `?` keyboard-shortcut sheet after closing this dialog (#244). */
     onshortcuts?: () => void;
     onSignIn: () => void;
-    /** A calendar was shown, hidden, added or removed: reload. Passed through
-     *  untouched, exactly as the popover passes it. */
+    /** A calendar was shown, hidden, added or removed, or a hidden event
+     *  was shown again: reload. Passed through untouched, exactly as the
+     *  popover passes it. */
     oncalendarchange: () => void;
   } = $props();
 
@@ -1029,6 +1045,24 @@
     }
   }
 
+  async function saveLocationClick(choice: LocationClick) {
+    note = null;
+    try {
+      settings = await setSetting('locationClick', choice);
+      onsettingschange?.(settings);
+    } catch (e) {
+      note = { text: String(e), kind: 'error' };
+      settings = settings ? { ...settings } : null;
+    }
+  }
+
+  /** The row's value: a map window stored where none is offered (a database
+   *  moved from Omarchy) opens the default map, so that is what it shows. */
+  const locationClickShown = $derived.by((): LocationClick => {
+    const c = settings?.locationClick ?? 'map-app';
+    return c === 'map-window' && settings?.desktop !== 'omarchy' ? 'map-app' : c;
+  });
+
   async function toggleQuitOnClose(on: boolean) {
     note = null;
     try {
@@ -1316,6 +1350,31 @@
       <p class="hint">
         Used when a new event has a start time but no end time selected yet.
         Dragging a range still uses the range you chose.
+      </p>
+
+      <div class="row">
+        <label class="lab" for="location-click">Clicking a location</label>
+        <div class="inline">
+          <select
+            id="location-click"
+            disabled={!settings}
+            value={locationClickShown}
+            onchange={(e) => saveLocationClick((e.currentTarget as HTMLSelectElement).value as LocationClick)}
+          >
+            {#each locationClickOptions(settings?.desktop ?? 'linux') as [id, label] (id)}
+              <option value={id}>{label}</option>
+            {/each}
+          </select>
+        </div>
+      </div>
+      <p class="hint">
+        In an event's details.
+        {#if settings?.desktop === 'omarchy'}A map window floats over the calendar, a quarter of the screen,
+          on the web map your desktop opens map links with.
+        {:else if settings?.desktop === 'macos'}Apple Maps opens at the place.
+        {:else}The default map is whatever opens map links on this desktop, or
+          OpenStreetMap in your browser when nothing does.{/if}
+        Right-click a location to open it on a map or copy it, whichever a click does.
       </p>
 
       <div class="row section-start">
@@ -1691,6 +1750,31 @@
           Show meetings I've declined
         </label>
         <p class="hint">Struck through, rather than hidden. Removing somebody else's meeting from your calendar declines it, so with this off it disappears.</p>
+        <!-- Under declined meetings because it is the other way an event
+             leaves the views, and the one a declined meeting is confused
+             with: hiding answers nobody, so the switch above never brings a
+             hidden event back. This list is the only way back. -->
+        <div class="hidden-events" data-testid="hidden-events">
+          <span class="hidden-heading" id="hidden-events-heading">Hidden events</span>
+          {#if hidden && hidden.length > 0}
+            <ul aria-labelledby="hidden-events-heading">
+              {#each hidden as h (`${h.calendar_id}:${h.gid}`)}
+                <li>
+                  <span class="hidden-text">
+                    <span class="hidden-title">{h.title ?? '(no title)'}</span>
+                    <span class="hidden-meta">{hiddenWhen(h, settings?.timeFormat ?? '24h')} · {h.calendar}{h.organizer_email ? ` · ${h.organizer_email}` : ''}</span>
+                  </span>
+                  <button type="button" aria-label={`Show “${h.title ?? '(no title)'}” again`} onclick={() => showAgain(h)}>Show again</button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <p class="hint">
+            {#if hidden && hidden.length > 0}Shown nowhere in OmaCal: not the views, reminders, search or the invitation tray. Nobody was told.
+            {:else}None.{/if}
+            Hide an invitation from its details to take it off OmaCal without replying.
+          </p>
+        </div>
         <!-- Offered only where the window can be seen through, like the
              canvas slider above (2026-09-12, reported from macOS as "not
              doing anything"). The fade goes toward `transparent`, and on
@@ -2676,6 +2760,16 @@
     background: var(--bg); border: 1px solid var(--hairline); border-radius: 5px;
     padding: 5px 8px; }
   .caldav-form input:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+  .hidden-events { display: flex; flex-direction: column; gap: 6px; }
+  .hidden-heading { font-size: 12.5px; }
+  .hidden-events ul { list-style: none; margin: 0; padding: 0; display: flex;
+                      flex-direction: column; gap: 4px; }
+  .hidden-events li { display: flex; align-items: center; gap: 10px; }
+  .hidden-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  .hidden-title { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hidden-meta { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hidden-events li button { flex: none; }
 
   .accounts { list-style: none; margin: 0; padding: 0; display: flex;
               flex-direction: column; gap: 3px; font-size: 12.5px; }

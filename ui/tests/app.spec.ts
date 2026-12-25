@@ -10,7 +10,7 @@ import {
 } from '../src/lib/shortcuts';
 import {
   APP_MON, APP_NOW, KEYBOARD_FIRST_ID, weekLabel,
-  APP_SOLO_SERIES_ID,
+  APP_SOLO_SERIES_ID, APP_GUEST_OF_ID,
   APP_PRIMARY_CALENDAR_ID, APP_READER_CALENDAR_ID,
   APP_SERIES_DTSTART, APP_SERIES_OCCURRENCE, APP_SERIES_ID,
   APP_ALLDAY_OCCURRENCE, APP_ALLDAY_SERIES_DTSTART,
@@ -3064,6 +3064,68 @@ test.describe('App', () => {
     expect(new Date(args.fields.when.startMs).getUTCHours()).toBe(14);
   });
 
+  /** A hint is drawn on its button, and the Create button is the accent's
+   *  fill, which no theme chose its `--muted` against: Enter was under 1.4:1
+   *  in every built-in theme and Space under 3.8:1 (reported 2026-12-16 on
+   *  Omarchy's Nord: 1.19:1 and 2.98:1). Measured the way the screen
+   *  composites it: the hint's ink through its own opacity, over the fills
+   *  beneath it. Nord is not a built-in, so it is stated here as
+   *  `theme::parse_colors` makes it from Omarchy's `colors.toml`. */
+  test("quick-add's key hints read on their buttons in every theme", async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    await quick.getByLabel('Describe the event').fill('Lunch tomorrow noon');
+    // A disabled button fades everything on it, label and hint alike, which
+    // is a different statement from the one made here.
+    await expect(quick.getByRole('button', { name: 'Continue editing' })).toBeEnabled();
+    await expect(quick.getByRole('button', { name: /^Create event/ })).toBeEnabled();
+
+    const builtIn: { appearance: string; palette: Record<string, unknown> }[] =
+      await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('appearance_previews'));
+    const themes = [
+      { appearance: 'nord', palette: { bg: '#2e3440', surface: '#353b47', text: '#d8dee9',
+                                       muted: '#adb5c4', accent: '#81a1c1', is_dark: true } },
+      ...builtIn,
+    ];
+    // A list that came back empty would pass the loop without looking.
+    expect(themes.length).toBeGreaterThan(8);
+    for (const { appearance, palette } of themes) {
+      await page.evaluate((p) => window.__harness.emit('theme-changed', p), palette);
+      const hints = await quick.locator('footer kbd').evaluateAll((els) => {
+        // Bytes and an alpha, from either form an engine computes a colour
+        // in: `rgb()`/`rgba()`, or `color(srgb r g b / a)` for a `color-mix`.
+        const parse = (css: string) => {
+          const n = (css.match(/[\d.]+/g) ?? []).map(Number);
+          const scale = css.startsWith('color(') ? 255 : 1;
+          return [n[0] * scale, n[1] * scale, n[2] * scale, n[3] ?? 1];
+        };
+        const over = (fg: number[], bg: number[]) =>
+          [...[0, 1, 2].map((i) => fg[i] * fg[3] + bg[i] * (1 - fg[3])), 1];
+        const lum = (c: number[]) => {
+          const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        return els.map((el) => {
+          const above: Element[] = [];
+          for (let e = el.parentElement; e; e = e.parentElement) above.unshift(e);
+          const ground = above.reduce(
+            (g, e) => over(parse(getComputedStyle(e).backgroundColor), g), [0, 0, 0, 1]);
+          const style = getComputedStyle(el);
+          const ink = parse(style.color);
+          ink[3] *= Number(style.opacity);
+          const [hi, lo] = [lum(over(ink, ground)), lum(ground)].sort((x, y) => y - x);
+          return { key: el.textContent, ratio: (hi + 0.05) / (lo + 0.05),
+                   drawn: `${style.color} at ${style.opacity} on ${ground.slice(0, 3).map(Math.round)}` };
+        });
+      });
+      expect(hints.map((h) => h.key), appearance).toEqual(['Space', 'Enter']);
+      for (const h of hints) {
+        expect(h.ratio, `${appearance}: ${h.key} is ${h.drawn}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
   test('the header entry point opens quick-add too', async ({ page }) => {
     await writable(page);
     await page.getByRole('button', { name: 'Quick add event' }).click();
@@ -3151,6 +3213,147 @@ test.describe('App', () => {
     const [args] = await callsTo(page, 'create_event');
     expect(args.fields.repeat).toBe('weekly');
     expect(args.fields.weeklyDays).toEqual(['MO', 'WE', 'FR']);
+  });
+
+  /** The empty panel opens with both its buttons disabled, and a button faded
+   *  as a whole takes its label and its fill towards each other: Create was
+   *  2.43:1 on Omarchy's Nord and 1.84:1 at the lowest (reported 2026-12-23).
+   *  So the label and its hint keep 3:1 over what is painted under them, any
+   *  fading by the button or the panel included, and what says the button is
+   *  not ready is the accent's fill, there only once it can be pressed. */
+  test("quick-add's buttons can be read before they can be pressed, in every theme", async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    const create = quick.getByRole('button', { name: /^Create event/ });
+    await expect(create).toBeDisabled();
+    await expect(quick.getByRole('button', { name: /^Continue editing/ })).toBeDisabled();
+
+    const builtIn: { appearance: string; palette: Record<string, unknown> }[] =
+      await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('appearance_previews'));
+    const themes = [
+      { appearance: 'nord', palette: { bg: '#2e3440', surface: '#353b47', text: '#d8dee9',
+                                       muted: '#adb5c4', accent: '#81a1c1', is_dark: true } },
+      ...builtIn,
+    ];
+    expect(themes.length).toBeGreaterThan(8);
+    for (const { appearance, palette } of themes) {
+      await page.evaluate((p) => window.__harness.emit('theme-changed', p), palette);
+      const inks = await quick.locator('footer button:disabled, footer button:disabled kbd').evaluateAll((els) => {
+        const parse = (css: string) => {
+          const n = (css.match(/[\d.]+/g) ?? []).map(Number);
+          const scale = css.startsWith('color(') ? 255 : 1;
+          return [n[0] * scale, n[1] * scale, n[2] * scale, n[3] ?? 1];
+        };
+        const mix = (top: number[], under: number[], a: number) =>
+          [0, 1, 2].map((i) => top[i] * a + under[i] * (1 - a));
+        const lum = (c: number[]) => {
+          const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        return els.map((el) => {
+          const chain: Element[] = [];
+          for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e);
+          // An element's opacity fades its fill, its children and its text as
+          // one, so each is painted with everything in it, and then faded.
+          const paint = (i: number, under: number[], ink: boolean): number[] => {
+            if (i === chain.length) return under;
+            const style = getComputedStyle(chain[i]);
+            const fill = parse(style.backgroundColor);
+            let c = paint(i + 1, mix(fill, under, fill[3]), ink);
+            if (ink && i === chain.length - 1) { const t = parse(style.color); c = mix(t, c, t[3]); }
+            return mix(c, under, Number(style.opacity));
+          };
+          const [hi, lo] = [true, false].map((ink) => lum(paint(0, [0, 0, 0], ink))).sort((x, y) => y - x);
+          return { what: el.textContent, ratio: (hi + 0.05) / (lo + 0.05) };
+        });
+      });
+      expect(inks, appearance).toHaveLength(4);
+      for (const { what, ratio } of inks) expect(ratio, `${appearance}: ${what}`).toBeGreaterThanOrEqual(3);
+    }
+
+    const fill = () => create.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(await fill()).toBe('rgba(0, 0, 0, 0)');
+    await quick.getByLabel('Describe the event').fill('Lunch tomorrow noon');
+    await expect(create).toBeEnabled();
+    expect(await fill()).not.toBe('rgba(0, 0, 0, 0)');
+  });
+
+  /** Quick add's type, and the weekday row it hands the form to, as their
+   *  rules set it. Six of those rules were written `font: <size>/<line-height>
+   *  inherit`, which no engine accepts (`inherit` is a whole value, never a
+   *  family), so each was dropped and its element fell back to whatever the
+   *  engine gives it: a control's own font and size for the field and the
+   *  buttons, monospace for the hints, the inherited size for the matched
+   *  chips. So every one is asked for the app's family and for the size,
+   *  weight and line height its rule names. The chips are why the size is
+   *  asked as well as the family: a `b` inherits the family either way. */
+  test("quick-add and the weekday row take the app's font at the sizes their rules set", async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    const field = quick.getByLabel('Describe the event');
+    const family = await page.evaluate(() => getComputedStyle(document.body).fontFamily);
+    const typeOf = async (what: string, el: import('@playwright/test').Locator,
+                          size: number, weight: string, line: number) => {
+      const got = await el.evaluate((node) => {
+        const s = getComputedStyle(node);
+        return { family: s.fontFamily, size: parseFloat(s.fontSize), weight: s.fontWeight,
+                 line: parseFloat(s.lineHeight) };
+      });
+      expect(got.family, `${what}: the app's family`).toBe(family);
+      expect(got.size, `${what}: its size`).toBe(size);
+      expect(got.weight, `${what}: its weight`).toBe(weight);
+      expect(got.line, `${what}: its line height`).toBeCloseTo(size * line, 1);
+    };
+
+    // Empty, the panel offers examples; the footer's hints sit in its buttons.
+    await typeOf('the header hint', quick.locator('header kbd'), 11, '400', 1.3);
+    await typeOf('the field', field, 18, '500', 1.45);
+    await typeOf('an example', quick.locator('.examples button').first(), 13, '400', 1.35);
+    await typeOf('a footer button', quick.getByRole('button', { name: /^Continue editing/ }), 13, '400', 1.2);
+    await typeOf('a footer hint', quick.locator('footer kbd').first(), 10, '400', 1.3);
+
+    await field.fill('MWF at 9am Team sync');
+    await typeOf('a matched chip', quick.locator('.matched b').first(), 11, '500', 1.35);
+
+    await quick.getByRole('button', { name: /^Continue editing/ }).click();
+    const days = newForm(page).getByRole('group', { name: 'Repeat on' });
+    await typeOf('a weekday', days.getByRole('button', { name: 'Monday' }), 11, '600', 1);
+  });
+
+  /** Nothing in quick add is set under 10px, in any state it draws: empty
+   *  (the examples and the syntax line), filled (the chips, the preview's
+   *  labels and values, a warning), and refusing (an error). The panel was
+   *  first drawn at 8.5px to 11.5px around its field, which read small once
+   *  its fonts took effect (2026-12-19). Every element with text of its own is
+   *  measured, so a rule added later is held to the same floor. */
+  test('nothing in quick add is set under 10px, empty, filled or refusing', async ({ page }) => {
+    await writable(page);
+    await page.keyboard.press('q');
+    const quick = page.getByRole('dialog', { name: 'Quick add event' });
+    const field = quick.getByLabel('Describe the event');
+    const smallest = () => quick.evaluate((panel) => {
+      let least = { size: Infinity, what: '' };
+      for (const el of panel.querySelectorAll('*')) {
+        const own = [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent!.trim());
+        const size = parseFloat(getComputedStyle(el).fontSize);
+        if (own && size < least.size) least = { size, what: `${el.tagName.toLowerCase()} “${el.textContent!.trim().slice(0, 24)}”` };
+      }
+      return least;
+    });
+    const states: [string, string, import('@playwright/test').Locator][] = [
+      ['empty', '', quick.locator('.examples p')],
+      ['filled', 'at 2 Call Tim invite tim@example.com', quick.locator('.warning')],
+      ['refusing', '2p 3p Call', quick.locator('.error')],
+    ];
+    for (const [state, line, shown] of states) {
+      await field.fill(line);
+      // The state's own element is there, so its type is among what is measured.
+      await expect(shown, state).toBeVisible();
+      const least = await smallest();
+      expect(least.size, `${state}: ${least.what}`).toBeGreaterThanOrEqual(10);
+    }
   });
 
   test('Make it a zoom continues into the Zoom hook and saves a pasted link', async ({ page }) => {
@@ -4141,10 +4344,8 @@ test.describe('App', () => {
     await page.mouse.down();
     await page.mouse.move(box.x + box.width / 2, y + box.height / 12, { steps: 6 });
 
-    // Mid-gesture: the spine down the left of the ribbon, in Team's green.
-    await expect(page.locator('.sweep')).toHaveCSS(
-      'box-shadow', 'rgb(47, 191, 113) 2px 0px 0px 0px inset',
-    );
+    // Mid-gesture: the box's dashed edge, in Team's green.
+    await expect(page.locator('.sweep')).toHaveCSS('border-top-color', 'rgb(47, 191, 113)');
     await page.mouse.up();
 
     // And the draft it becomes keeps it.
@@ -4359,6 +4560,144 @@ test.describe('App', () => {
     await confirmPanel(page).getByRole('button', { name: 'Remove from my calendar' }).click();
 
     await expect.poll(() => callsTo(page, 'delete_event_cmd')).toHaveLength(1);
+  });
+
+  /** Hide (2026-12-22, from a spam invitation): the invitation leaves the
+   *  grid and nothing is sent, no delete and no reply. Settings → Appearance
+   *  lists it, on the user's clock, with its calendar and who sent it, and
+   *  Show again brings it back. */
+  test('Hide takes an invitation off the grid without replying, and Settings shows it again', async ({ page }) => {
+    await page.addInitScript(() =>
+      sessionStorage.setItem('omacal-stub-settings', JSON.stringify({ timeFormat: '12h' })));
+    await writable(page);
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    expect(await callsTo(page, 'hide_event')).toEqual([{ eventId: APP_GUEST_OF_ID }]);
+    expect(await callsTo(page, 'delete_event_cmd')).toHaveLength(0);
+    expect(await callsTo(page, 'respond_to_event')).toHaveLength(0);
+
+    await page.getByRole('button', { name: 'Menu', exact: true }).click();
+    await page.getByRole('button', { name: 'Settings…', exact: true }).click();
+    await page.getByRole('tab', { name: 'Appearance', exact: true }).click();
+    const hidden = page.getByTestId('hidden-events');
+    await expect(hidden.getByRole('listitem')).toHaveCount(1);
+    await expect(hidden.getByRole('listitem')).toContainText('Vendor review');
+    await expect(hidden.getByRole('listitem')).toContainText('ana@x.com');
+    await expect(hidden.getByRole('listitem')).toContainText(/\d{1,2}:\d{2} [AP]M · Work/);
+    await hidden.getByRole('button', { name: 'Show “Vendor review” again' }).click();
+
+    await expect(hidden.getByRole('listitem')).toHaveCount(0);
+    await expect(hidden).toContainText('None.');
+    expect(await callsTo(page, 'unhide_event'))
+      .toEqual([{ calendarId: APP_PRIMARY_CALENDAR_ID, gid: `g${APP_GUEST_OF_ID}` }]);
+    await page.keyboard.press('Escape');
+    await expect(block(page, 'Vendor review')).toHaveCount(1);
+  });
+
+  /** The toast a hide leaves behind: the event is off the screen, so the way
+   *  back is offered there for a while and not only in Settings. */
+  const hideVendorReview = async (page: Page) => {
+    await page.clock.install({ time: APP_NOW });
+    await writable(page);
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    return page.getByRole('status').filter({ hasText: '“Vendor review” hidden' });
+  };
+
+  test('Undo on the toast brings a hidden invitation back', async ({ page }) => {
+    const toast = await hideVendorReview(page);
+    await toast.getByRole('button', { name: 'Undo' }).click();
+
+    await expect(block(page, 'Vendor review')).toHaveCount(1);
+    await expect(toast).toHaveCount(0);
+    expect(await callsTo(page, 'unhide_event'))
+      .toEqual([{ calendarId: APP_PRIMARY_CALENDAR_ID, gid: `g${APP_GUEST_OF_ID}` }]);
+  });
+
+  test('an Undo that fails says so', async ({ page }) => {
+    const toast = await hideVendorReview(page);
+    await page.evaluate(() => sessionStorage.setItem('omacal-stub-unhide-error', 'database is locked'));
+    await toast.getByRole('button', { name: 'Undo' }).click();
+    await expect(page.locator('.err')).toContainText('Could not show the event again: database is locked');
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+  });
+
+  // One occurrence is clicked and the whole series goes, so the toast says it.
+  test('hiding a repeating invitation says every occurrence went', async ({ page }) => {
+    await writable(page);
+    await page.evaluate((id) => window.__harness.makeRepeating(id), APP_GUEST_OF_ID);
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: '“Vendor review” hidden, every occurrence' })).toBeVisible();
+  });
+
+  test('the Undo toast outlasts a plain one, then goes and leaves the event hidden', async ({ page }) => {
+    const toast = await hideVendorReview(page);
+    await page.clock.runFor(6_000);
+    await expect(toast).toBeVisible();
+    await page.clock.runFor(3_000);
+    await expect(toast).toHaveCount(0);
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    expect(await callsTo(page, 'unhide_event')).toHaveLength(0);
+  });
+
+  test('the Undo toast does not go while its button is under the pointer or focused', async ({ page }) => {
+    const toast = await hideVendorReview(page);
+    const undo = toast.getByRole('button', { name: 'Undo' });
+    await undo.hover();
+    await page.clock.runFor(20_000);
+    await expect(toast).toBeVisible();
+    await undo.focus();
+    await page.mouse.move(5, 5);
+    await page.clock.runFor(20_000);
+    await expect(toast).toBeVisible();
+    await undo.blur();
+    await page.clock.runFor(9_000);
+    await expect(toast).toHaveCount(0);
+  });
+
+  /** Month draws its own popover (App's, not the week grid's), and its
+   *  Hide asks for the invitation that was clicked. */
+  test('Hide in Month hides the invitation that was clicked', async ({ page }) => {
+    await writable(page);
+    await page.evaluate(({ m, id }) => {
+      const cell = m.rows[4].cells[0];
+      cell.timed = [{ ...cell.timed[0], id, title: 'Vendor review' }];
+      window.__harness.setResponseData({ month: m });
+    }, { m: appJanuaryMonth(), id: APP_GUEST_OF_ID });
+    await page.keyboard.press('3');
+    await page.locator('.timed').filter({ hasText: 'Vendor review' }).click();
+    await page.getByRole('dialog', { name: 'Vendor review' }).getByRole('button', { name: 'Hide', exact: true }).click();
+
+    await expect.poll(() => callsTo(page, 'hide_event')).toEqual([{ eventId: APP_GUEST_OF_ID }]);
+    await expect(page.getByRole('dialog', { name: 'Vendor review' })).toHaveCount(0);
+  });
+
+  /** The delete panel's way out for an invitation: Hide instead hides, and
+   *  the delete that would have declined it is never sent. */
+  test('"Hide instead" in the delete panel hides rather than declines', async ({ page }) => {
+    await writable(page);
+    await block(page, 'Vendor review').click();
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await confirmPanel(page).getByRole('button', { name: 'Hide instead' }).click();
+
+    await expect(confirmPanel(page)).toHaveCount(0);
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    expect(await callsTo(page, 'hide_event')).toEqual([{ eventId: APP_GUEST_OF_ID }]);
+    expect(await callsTo(page, 'delete_event_cmd')).toHaveLength(0);
+  });
+
+  test('a hide that fails says so, and the invitation stays', async ({ page }) => {
+    await writable(page);
+    await page.evaluate(() => window.__harness.failNextHide('database is locked'));
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+
+    await expect(page.locator('.err')).toContainText('Could not hide the event: database is locked');
+    await expect(block(page, 'Vendor review')).toHaveCount(1);
   });
 
   /** Declined meetings are hidden until asked for, since a guest's "Remove
@@ -8727,7 +9066,9 @@ test.describe('dropping a file on the calendar', () => {
     await importing(page, 'work.ics');
     await expect(toast(page)).toContainText('2 events imported into Team');
     await page.clock.runFor(5_000);
-    await expect(toast(page)).toHaveCount(0);
+    // Soon, and not the default five seconds: the installed clock keeps
+    // running, and a toast twice as long would go within them.
+    await expect(toast(page)).toHaveCount(0, { timeout: 1_000 });
   });
 
   test('what an import could not create stays on screen after the toast has gone', async ({ page }) => {
@@ -10500,4 +10841,81 @@ test('menu-bar date override and meeting template save and survive reopening', a
   await modal.getByRole('tab', { name: 'Menu bar', exact: true }).click();
   await modal.getByLabel('Menu-bar date format').selectOption('general');
   await expect(modal.getByLabel('Custom date format')).toHaveCount(0);
+});
+
+/**
+ * Clicking an event's location (Settings → General): App hands the stored
+ * choice to the popover and keeps it fresh, and the row offers what this
+ * desktop can do — a map window only on Omarchy, where the backend can float
+ * one, and Apple Maps by name on a Mac.
+ */
+test.describe('App: clicking a location', () => {
+  const seed = (page: Page, s: Record<string, unknown>) =>
+    page.addInitScript(([k, v]) => sessionStorage.setItem(k, v), ['omacal-stub-settings', JSON.stringify(s)] as const);
+  async function general(page: Page) {
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('button', { name: 'Settings…' }).click();
+    const modal = page.getByRole('dialog', { name: 'Settings' });
+    await expect(modal.getByLabel('Clicking a location')).toBeEnabled();
+    return modal;
+  }
+
+  test('the row offers the map window on Omarchy only, and Apple Maps on a Mac', async ({ context }) => {
+    for (const [desktop, stored, offered, shown] of [
+      ['omarchy', 'map-window', ['Opens a map window', 'Opens the default map', 'Copies it'], 'map-window'],
+      ['linux', 'map-app', ['Opens the default map', 'Copies it'], 'map-app'],
+      ['macos', 'copy', ['Opens Apple Maps', 'Copies it'], 'copy'],
+      // A database moved off Omarchy: the window it stored opens the default
+      // map there, and the row says so rather than showing a blank.
+      ['linux', 'map-window', ['Opens the default map', 'Copies it'], 'map-app'],
+    ] as const) {
+      const page = await context.newPage();
+      await seed(page, { desktop, locationClick: stored });
+      await page.goto(app());
+      const row = (await general(page)).getByLabel('Clicking a location');
+      expect(await row.locator('option').allTextContents(), desktop).toEqual(offered);
+      await expect(row, `${desktop} storing ${stored}`).toHaveValue(shown);
+      await page.close();
+    }
+  });
+
+  test('the choice reaches the popover from the start, and a change reaches the next click', async ({ page }) => {
+    // The App specs' frozen clock, which the week's fixture events are drawn against.
+    await page.clock.setFixedTime(APP_NOW);
+    await seed(page, { desktop: 'omarchy', locationClick: 'map-window' });
+    await page.goto(app('connected'));
+    // The event the week draws, and then the same event at a place.
+    await page.locator('.ev').click();
+    await expect(page.locator('.pop')).toBeVisible();
+    const id = await page.evaluate(() => {
+      const details = window.__harness.calls.filter((c) => c.cmd === 'event_detail');
+      return (details[details.length - 1]!.args as { id: number }).id;
+    });
+    await page.keyboard.press('Escape');
+    await page.evaluate((i) => window.__harness.patchDetail(i, { location: 'Harbour Hall\n12 Quay St' }), id);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (v: string) => { (window as any).__fieldCopy = v; } },
+      });
+    });
+    const asked = () => page.evaluate(() =>
+      window.__harness.calls.filter((c) => c.cmd === 'open_location').map((c) => c.args));
+
+    await page.locator('.ev').click();
+    await page.getByRole('button', { name: 'Open location on a map' }).click();
+    await expect.poll(asked).toEqual([{ id }]);
+    await page.keyboard.press('Escape');
+
+    const modal = await general(page);
+    await modal.getByLabel('Clicking a location').selectOption('copy');
+    expect(await page.evaluate(() => window.__harness.settingValues('locationClick'))).toEqual(['copy']);
+    await page.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+
+    await page.locator('.ev').click();
+    await page.getByRole('button', { name: 'Copy location' }).click();
+    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe('Harbour Hall\n12 Quay St');
+    expect(await asked()).toEqual([{ id }]);
+  });
 });

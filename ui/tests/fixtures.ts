@@ -3361,6 +3361,20 @@ export const FIXTURES: Record<string, Record<string, any>> = {
     // its fixture opts in, rather than passing because every fixture happens
     // to be editable. Its pair is `standup` above, which takes the default —
     // between them the two discriminate in both directions.
+    // Somebody else's meeting the user is not on, as a colleague's calendar
+    // shows one: nobody asked them anything, so there is nothing to hide
+    // without answering (2026-12-22).
+    'not-invited': {
+      detail: detail({
+        id: 5, title: 'Their planning', organizer_email: 'ana@x.com', is_organizer: false,
+        attendees: [
+          attendee({ email: 'ana@x.com', response_status: 'accepted' }),
+          attendee({ email: 'petya@x.com', response_status: 'accepted' }),
+        ],
+      }),
+      anchor: ANCHOR, occurrenceStartMs: MON + 9 * H, occurrenceEndMs: MON + 9 * H + 30 * 60_000,
+      onclose: noop, onresponded: noop, onedit: noop, ondelete: noop,
+    },
     editable: {
       detail: detail({ id: 8, title: 'Board prep', can_edit: true }),
       anchor: ANCHOR, occurrenceStartMs: MON + 9 * H, occurrenceEndMs: MON + 9 * H + 30 * 60_000,

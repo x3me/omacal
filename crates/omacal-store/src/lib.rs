@@ -9,6 +9,7 @@ pub mod changes;
 pub mod contacts;
 pub mod declines;
 pub mod events;
+pub mod hidden;
 pub mod history;
 pub mod invites;
 pub mod reminders;
@@ -24,6 +25,7 @@ pub use changes::{is_first_sync, forget_baseline_changes,
 };
 pub use contacts::{known_contacts, replace_account_contacts, KnownContact, StoredContact};
 pub use declines::{declined_guests, dismiss_all_declines, dismiss_decline, DeclinedGuest};
+pub use hidden::{hidden_events, hide_event, unhide_event, HiddenEvent, NOT_HIDDEN};
 pub use invites::{
     dismiss_invite, mark_invites_seeded, pending_invites, record_invite_notice,
     unanswered_invites, unseeded_calendars, InviteCandidate, NextOccurrence,

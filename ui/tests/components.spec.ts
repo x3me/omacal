@@ -7,7 +7,7 @@ import {
   TRIP_END_DATE, TRIP_FIRST_DAY, TRIP_LAST_DAY, popoverWeekWithResponse, UNBREAKABLE,
   WEEK_NOW, WEEK_NOW_INSIDE, YEAR_2026_NOW,
 } from './fixtures';
-import { CALENDAR_SYNC_REMOVED } from './harness/tauri';
+import { CALENDAR_SYNC_REMOVED, STUB_PREVIEWS } from './harness/tauri';
 
 const show = (c: string, f: string) => `/tests/harness/index.html?c=${c}&f=${f}`;
 
@@ -3130,6 +3130,36 @@ test.describe('EventPopover', () => {
     expect(await page.evaluate(() => (window as any).__lastDelete)).toBeNull();
   });
 
+  /** Hide (2026-12-22): an invitation can be taken off OmaCal without
+   *  answering it. Offered where Delete is not, too — `standup` is on a
+   *  calendar the user cannot edit — since a hide writes nothing to the
+   *  calendar. `i` does what the button does, once. */
+  test('an invitation offers Hide, by button and by i, even where it cannot be deleted', async ({ page }) => {
+    await page.goto(show('standup'));
+    const own = page.locator('.own');
+    await expect(own.getByRole('button', { name: 'Delete' })).toHaveCount(0);
+    await own.getByRole('button', { name: 'Hide', exact: true }).click();
+    expect(await page.evaluate(() => (window as any).__hides)).toBe(1);
+
+    await page.goto(show('standup'));
+    await expect(page.locator('.pop')).toBeFocused();
+    await page.keyboard.press('i');
+    expect(await page.evaluate(() => (window as any).__hides)).toBe(1);
+  });
+
+  /** Nobody to not answer: the user's own meeting they can delete, and one
+   *  they are not on asked them nothing. Neither offers Hide, and `i` does
+   *  nothing on either. */
+  test('the user\'s own meeting and one they are not invited to offer no Hide', async ({ page }) => {
+    for (const fixture of ['own-one-on-one', 'not-invited']) {
+      await page.goto(show(fixture));
+      await expect(page.locator('.pop')).toBeFocused();
+      await expect(page.getByRole('button', { name: 'Hide', exact: true })).toHaveCount(0);
+      await page.keyboard.press('i');
+      expect(await page.evaluate(() => (window as any).__hides)).toBe(0);
+    }
+  });
+
   test('y, m and n answer Yes, Maybe and No', async ({ page }) => {
     for (const [key, response] of [
       ['y', 'accepted'],
@@ -3259,6 +3289,188 @@ test.describe('EventPopover', () => {
     await copy.click();
     await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe(original);
     await expect(page.locator('.pop .note')).toHaveText('Copied description');
+  });
+
+  /** A click on the location opens it on a map when Settings says to, by the
+   *  event's id (`open_conference`'s rule: the backend reads the location),
+   *  and Ctrl+C on it still copies it. The popover asks once per click and
+   *  never copies on the way. */
+  test('a location click opens a map by the event id, and Ctrl+C still copies it', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (value: string) => { (window as any).__fieldCopy = value; } },
+      });
+    });
+    const asked = () => page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: any) => c.cmd === 'open_location').map((c: any) => c.args));
+
+    for (const [i, choice] of (['map-window', 'map-app'] as const).entries()) {
+      await page.evaluate((c) => (window as any).__setLocationClick(c), choice);
+      const place = page.getByRole('button', { name: 'Open location on a map' });
+      await expect(place).toHaveText('Room 4A');
+      await place.click();
+      await expect.poll(asked).toHaveLength(i + 1);
+      expect((await asked())[i]).toEqual({ id: 63 });
+    }
+    expect(await page.evaluate(() => (window as any).__fieldCopy ?? null)).toBeNull();
+    await expect(page.locator('.pop .note')).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Open location on a map' }).focus();
+    await page.keyboard.press('Control+c');
+    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe('Room 4A');
+    await expect(page.locator('.pop .note')).toHaveText('Copied location');
+    expect(await asked()).toHaveLength(2);
+  });
+
+  /** Copy is still a choice, and a location that is a link is a meeting's:
+   *  both copy, as the click always did, and no map is asked. */
+  test('set to copy, or with a link for a location, the click copies and asks no map', async ({ page }) => {
+    for (const [fixture, choice, value] of [
+      ['location-room-in-description', 'copy', 'Room 4A'],
+      ['location-url-not-in-description', 'map-window', 'https://zoom.example/j/123?pwd=abc'],
+    ] as const) {
+      await page.goto(show(fixture));
+      await page.evaluate((c) => {
+        (window as any).__setLocationClick(c);
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: async (v: string) => { (window as any).__fieldCopy = v; } },
+        });
+      }, choice);
+      await expect(page.getByRole('button', { name: 'Open location on a map' })).toHaveCount(0);
+      await page.getByRole('button', { name: 'Copy location' }).click();
+      await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe(value);
+      await expect(page.locator('.pop .note')).toHaveText('Copied location');
+      expect(await page.evaluate(() =>
+        (window as any).__harness.calls.filter((c: any) => c.cmd === 'open_location').length)).toBe(0);
+    }
+  });
+
+  /** The backend's refusal reaches the panel in its own words, as an error,
+   *  rather than a click that did nothing. */
+  test('a map that would not open says so in the panel', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    await page.evaluate(() => {
+      (window as any).__setLocationClick('map-window');
+      (window as any).__harness.failNextOpenLocation('Could not open the map. Try again, or copy the location with Ctrl+C.');
+    });
+    await page.getByRole('button', { name: 'Open location on a map' }).click();
+    const note = page.locator('.pop .note');
+    await expect(note).toContainText('Could not open the map. Try again, or copy the location with Ctrl+C.');
+    await expect(note).toHaveClass(/err/);
+  });
+
+  /** Right-click offers both, whatever the click does, and each item does
+   *  what it says: the map by the event's id, the copy with its note. The
+   *  menu goes once an item is chosen. */
+  test('a right-click on a location offers both, and each does what it says', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (value: string) => { (window as any).__fieldCopy = value; } },
+      });
+    });
+    const asked = () => page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: any) => c.cmd === 'open_location').map((c: any) => c.args));
+    const menu = page.getByRole('menu', { name: 'Location' });
+
+    for (const choice of ['copy', 'map-window'] as const) {
+      await page.evaluate((c) => (window as any).__setLocationClick(c), choice);
+      await page.locator('.pop .loc button').click({ button: 'right' });
+      await expect(menu.getByRole('menuitem')).toHaveText(['Open on a map', 'Copy location']);
+      await expect(menu.getByRole('menuitem', { name: 'Open on a map' })).toBeFocused();
+      await menu.getByRole('menuitem', { name: 'Open on a map' }).click();
+      await expect(menu).toHaveCount(0);
+    }
+    await expect.poll(asked).toEqual([{ id: 63 }, { id: 63 }]);
+    expect(await page.evaluate(() => (window as any).__fieldCopy ?? null)).toBeNull();
+
+    await page.locator('.pop .loc button').click({ button: 'right' });
+    await menu.getByRole('menuitem', { name: 'Copy location' }).click();
+    await expect.poll(() => page.evaluate(() => (window as any).__fieldCopy)).toBe('Room 4A');
+    await expect(page.locator('.pop .note')).toHaveText('Copied location');
+    await expect(menu).toHaveCount(0);
+    expect(await asked()).toHaveLength(2);
+  });
+
+  /** The keyboard reaches both items, and Escape, Tab or a press elsewhere
+   *  closes the menu alone: the panel stays open under it, and Escape and Tab
+   *  hand focus back to the location. A bare key in the menu is not the
+   *  panel's shortcut. */
+  test('the location menu answers the keyboard, and closing it leaves the panel open', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    await page.evaluate(() => (window as any).__setLocationClick('map-window'));
+    const place = page.locator('.pop .loc button');
+    const menu = page.getByRole('menu', { name: 'Location' });
+    const item = (name: string) => menu.getByRole('menuitem', { name });
+
+    await place.click({ button: 'right' });
+    await page.keyboard.press('ArrowDown');
+    await expect(item('Copy location')).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(item('Open on a map')).toBeFocused();
+    await page.keyboard.press('ArrowUp');
+    await expect(item('Copy location')).toBeFocused();
+    await page.keyboard.press('Home');
+    await expect(item('Open on a map')).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(page.locator('.pop')).toBeVisible();
+    await expect(place).toBeFocused();
+
+    await place.click({ button: 'right' });
+    await page.keyboard.press('Tab');
+    await expect(menu).toHaveCount(0);
+    await expect(place).toBeFocused();
+
+    await place.click({ button: 'right' });
+    await page.locator('.pop h2').click();
+    await expect(menu).toHaveCount(0);
+    await expect(page.locator('.pop')).toBeVisible();
+
+    // Focus somewhere else in the panel while the menu is open: Escape still
+    // closes the menu alone.
+    await place.click({ button: 'right' });
+    await page.locator('.pop').focus();
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(page.locator('.pop')).toBeVisible();
+    expect(await page.evaluate(() =>
+      (window as any).__harness.calls.filter((c: any) => c.cmd === 'open_location').length)).toBe(0);
+  });
+
+  /** A link for a location is a meeting's: no map to open, so no menu. */
+  test('a link for a location has no right-click menu', async ({ page }) => {
+    await page.goto(show('location-url-not-in-description'));
+    await page.evaluate(() => (window as any).__setLocationClick('map-window'));
+    await page.locator('.pop .loc button').click({ button: 'right' });
+    await expect(page.getByRole('menu', { name: 'Location' })).toHaveCount(0);
+  });
+
+  /** Kept inside the window: opened near the right and bottom edges, it
+   *  flips left of the point and above it rather than running off. */
+  test('the location menu stays inside the window near its edges', async ({ page }) => {
+    await page.goto(show('location-room-in-description'));
+    const place = page.locator('.pop .loc button');
+    const box = (await place.boundingBox())!;
+    const viewport = page.viewportSize()!;
+    // The point is on the location, as a real right-click is; the window is
+    // then made just big enough to hold that point.
+    const x = box.x + box.width - 2, y = box.y + box.height - 2;
+    await page.setViewportSize({ width: Math.ceil(x + 20), height: Math.ceil(y + 20) });
+    await page.mouse.click(x, y, { button: 'right' });
+    const menu = page.getByRole('menu', { name: 'Location' });
+    await expect(menu).toBeVisible();
+    const m = (await menu.boundingBox())!;
+    const now = page.viewportSize()!;
+    expect(m.x + m.width).toBeLessThanOrEqual(now.width);
+    expect(m.y + m.height).toBeLessThanOrEqual(now.height);
+    expect(m.x).toBeGreaterThanOrEqual(0);
+    expect(m.y).toBeGreaterThanOrEqual(0);
+    await page.setViewportSize(viewport);
   });
 
   /** Copy floated alone above the text's right edge, tiny, on a line of its
@@ -3714,6 +3926,136 @@ test.describe('MonthGrid', () => {
     // rendered date — so a day number computed one day out leaves the vector
     // untouched and fails here alone.
     await expect(cells.nth(14).locator('.num')).toHaveText('10');
+  });
+
+  /** Today's number is on the accent's badge, as Week's header and Year's
+   *  grid draw it. Accent ink was all Month had beyond `--today-tint`, a
+   *  neutral that is faint on purpose (reported 2026-12-19, on Omarchy's Nord:
+   *  the cell 1.09:1 against its neighbour, the number 4.27:1 on it). So the
+   *  badge has to stand apart from its cell (3:1, the bar WCAG sets a control's
+   *  shape), carry a number that reads (4.5:1), and do it without moving
+   *  anything: its line keeps the height of every other day's, and it stays
+   *  inside the cell that clips it. The cell itself takes the tint twice: at
+   *  least 1.10:1 against the next cell, which one coat misses in every theme
+   *  that leaves the fill to the app, while a theme that names its own fill
+   *  (Daylight's two) gets that fill and no other. All of that in a month's
+   *  own cell and in a neighbouring month's spill-over row, which `.out` dims,
+   *  and in every theme. Nord is not a built-in, so it is stated as
+   *  `theme::parse_colors` makes it from Omarchy's `colors.toml`. */
+  test("today's number is on a badge, its cell tinted twice, in every theme, moving nothing", async ({ page }) => {
+    const days = [
+      { label: 'in its month', now: MONTH_2026_NOW, num: '10' },
+      // Wed 2 Sep, 23 days on: the grid's last row, after the 31st.
+      { label: 'in the spill-over row', now: MONTH_2026_NOW + 23 * 86_400_000, num: '2' },
+    ];
+    for (const day of days) {
+      await page.clock.setFixedTime(day.now);
+      await page.goto(show('august'));
+      await expect(page.locator('.mcell')).toHaveCount(42);
+      const today = page.locator('.mcell.today');
+      await expect(today).toHaveCount(1);
+      await expect(today.locator('.num')).toHaveText(day.num);
+      // The spill-over case is only that if the cell is dimmed as one.
+      expect(await today.evaluate((el) => el.classList.contains('out')), day.label).toBe(day.num === '2');
+      // The harness paints the page in its fallback's background, once; the
+      // app paints it in the theme's, which is what a light theme's cells sit on.
+      await page.evaluate(() => { document.body.style.background = 'var(--bg)'; });
+
+      // The theme picker's palettes, as the backend's `appearance_previews`
+      // sends them; a component mounted alone has no Tauri to ask.
+      const themes = [
+        { appearance: 'nord', palette: { bg: '#2e3440', surface: '#353b47', text: '#d8dee9',
+                                         muted: '#adb5c4', accent: '#81a1c1', is_dark: true } },
+        ...STUB_PREVIEWS.map(([appearance, palette]) => ({ appearance, palette })),
+      ];
+      // A list that came back empty would pass the loop without looking.
+      expect(themes.length).toBeGreaterThan(8);
+      for (const { appearance, palette } of themes) {
+        await page.evaluate((p) => (window as any).__setPalette(p), palette);
+        const got = await today.evaluate((cell) => {
+          // Bytes and an alpha, from either form an engine computes a colour
+          // in: `rgb()`/`rgba()`, or `color(srgb r g b / a)`.
+          const parse = (css: string) => {
+            const n = (css.match(/[\d.]+/g) ?? []).map(Number);
+            const scale = css.startsWith('color(') ? 255 : 1;
+            return [n[0] * scale, n[1] * scale, n[2] * scale, n[3] ?? 1];
+          };
+          const over = (fg: number[], bg: number[]) =>
+            [...[0, 1, 2].map((i) => fg[i] * fg[3] + bg[i] * (1 - fg[3])), 1];
+          const lum = (c: number[]) => {
+            const [r, g, b] = c.slice(0, 3).map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          };
+          const ratio = (a: number[], b: number[]) => {
+            const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+            return (hi + 0.05) / (lo + 0.05);
+          };
+          // A one-colour gradient, the way a stylesheet lays a second coat
+          // (`background` takes one colour); anything else is not a fill
+          // this can stand for, and says so.
+          const flat = (layer: string) => {
+            const stops = layer.match(/(?:rgba?|color)\([^)]*\)/g) ?? [];
+            const [first] = stops;
+            if (!layer.includes('gradient(') || first === undefined || stops.some((s) => s !== first)) {
+              throw new Error(`not a flat layer: ${layer}`);
+            }
+            return first;
+          };
+          // The fills from the page down to `el`, each through its own alpha:
+          // an element's colour, then its image layers, the bottom one first.
+          // A layer with no image computes as `none` (`A, <colour>` is two
+          // layers, the colour's imageless), and paints nothing of its own.
+          const ground = (el: Element) => {
+            const chain: Element[] = [];
+            for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e);
+            return chain.reduce((g, e) => {
+              const s = getComputedStyle(e);
+              const layers = s.backgroundImage.split(/,\s*(?=none\b|url\(|[a-z-]*gradient\()/)
+                .filter((l) => l !== 'none').reverse().map(flat);
+              return [s.backgroundColor, ...layers].reduce((acc, c) => over(parse(c), acc), g);
+            }, [0, 0, 0, 1]);
+          };
+          // What the screen shows of `el`'s own fill and ink: each through
+          // `el`'s opacity, over what lies under it.
+          const num = cell.querySelector('.num')!;
+          const style = getComputedStyle(num);
+          const under = ground(cell);
+          const fill = parse(style.backgroundColor);
+          fill[3] *= Number(style.opacity);
+          const badge = over(fill, under);
+          const ink = parse(style.color);
+          ink[3] *= Number(style.opacity);
+
+          const plain = [...document.querySelectorAll('.mcell:not(.today) .num')][0];
+          const box = num.getBoundingClientRect();
+          const line = box.height + parseFloat(style.marginTop) + parseFloat(style.marginBottom);
+          const c = cell.getBoundingClientRect();
+          const coats = getComputedStyle(cell);
+          return {
+            cell: ratio(under, ground(plain.closest('.mcell')!)),
+            cellBytes: under.slice(0, 3).map(Math.round),
+            coats: `${coats.backgroundImage} over ${coats.backgroundColor}`,
+            badge: ratio(badge, under), number: ratio(over(ink, badge), badge),
+            drawn: `${style.color} on ${style.backgroundColor} at ${style.opacity}`,
+            line, plainLine: plain.getBoundingClientRect().height,
+            inside: box.left >= c.left && box.top >= c.top && box.right <= c.right && box.bottom <= c.bottom,
+          };
+        });
+        const own = 'style' in palette ? palette.style?.today : undefined;
+        const coated = `${appearance}, ${day.label}: ${got.coats}`;
+        if (own) {
+          const bytes = [1, 3, 5].map((i) => parseInt(own.slice(i, i + 2), 16));
+          expect(got.cellBytes, `${coated}: today's cell in the fill the theme names`).toEqual(bytes);
+        } else {
+          expect(got.cell, `${coated}: today's cell against the next one`).toBeGreaterThanOrEqual(1.1);
+        }
+        const at = `${appearance}, ${day.label}: ${got.drawn}`;
+        expect(got.badge, `${at}: the badge against its cell`).toBeGreaterThanOrEqual(3);
+        expect(got.number, `${at}: the number on its badge`).toBeGreaterThanOrEqual(4.5);
+        expect(got.line, `${at}: the height of the number's line`).toBeCloseTo(got.plainLine, 1);
+        expect(got.inside, `${at}: the badge inside its cell`).toBe(true);
+      }
+    }
   });
 
   test('a multi-day event is one bar, not one chip per day', async ({ page }) => {
@@ -6361,6 +6703,31 @@ test.describe('DeleteConfirm', () => {
    *  happened at all. */
   const confirms = (page: import('@playwright/test').Page) =>
     page.evaluate(() => (window as any).__confirms as any[]);
+
+  /** Hide instead (2026-12-22): an invitation's panel follows what removing
+   *  it does with the way to be rid of it that tells nobody, on Google and
+   *  on CalDAV alike. A repeating one says the hide takes every occurrence.
+   *  Choosing it confirms no delete. */
+  test('an invitation can be hidden instead, confirming no delete', async ({ page }) => {
+    await open(page, 'recurring-guest');
+    const notice = page.getByTestId('delete-hide-notice');
+    await expect(notice).toContainText('nobody is told');
+    await expect(notice).toContainText('every occurrence');
+    await page.getByRole('button', { name: 'Hide instead' }).click();
+    expect(await page.evaluate(() => (window as any).__hides)).toBe(1);
+    expect(await confirms(page)).toEqual([]);
+
+    await open(page, 'caldav-invitation');
+    await expect(notice).toContainText('nobody is told');
+    await expect(notice).not.toContainText('every occurrence');
+    await expect(page.getByRole('button', { name: 'Hide instead' })).toBeVisible();
+  });
+
+  test('the user\'s own meeting offers no Hide instead', async ({ page }) => {
+    await open(page, 'one-off');
+    await expect(page.getByTestId('delete-hide-notice')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Hide instead' })).toHaveCount(0);
+  });
 
   test('names the event, says who gets emailed, and warns there is no undo', async ({ page }) => {
     // Three things a confirmation with no undo behind it has to be honest
