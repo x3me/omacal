@@ -241,8 +241,17 @@
   footer button:disabled { opacity: .42; cursor: default; }
   .quiet { color: var(--muted); border-color: transparent; }
   .edit { background: color-mix(in srgb, var(--text) 5%, transparent); }
-  footer kbd { margin-left: 5px; padding: 1px 4px; border-color: currentColor;
-               opacity: .65; font-size: 8.5px; }
+  /* A hint is drawn on its button, so it takes the button's ink, and all of
+     it. `kbd` above is `--muted`, which a theme chooses against the panel and
+     not against its accent: on the Create button that was between 1.06:1 and
+     1.38:1 in every built-in theme, an Enter nobody could read (reported
+     2026-12-16, on Omarchy's Nord). Nor is there contrast to spend on dimming
+     it: Daylight's label is 4.67:1 on its fill, and this is 8.5px. The box
+     and the size are what set a hint apart from its label, and only the box's
+     line is fainter. */
+  footer kbd { margin-left: 5px; padding: 1px 4px; color: inherit;
+               border-color: color-mix(in srgb, currentColor 45%, transparent);
+               font-size: 8.5px; }
   footer .primary { color: var(--on-accent); background: var(--accent-fill);
                     border-color: var(--accent-fill); font-weight: 600; }
 </style>
