@@ -2221,10 +2221,25 @@ export const IMPORT_PLANS: Record<string, any[]> = {
   ],
 };
 
+/** A file name the way a browser saves an invitation: an id and then the
+ *  event's own words, longer than the panel is wide. */
+export const LONG_ICS = 'invite-0b7e2c1a-5d3f-4e8b-9a6c-2f1d4e7b8c90-team-offsite-planning-session-and-dinner-downtown-with-everyone.ics';
+
+/** More calendars to import into than the panel is tall, so the picker's
+ *  list has to open past the panel's edge to show them. */
+const MANY_IMPORT_CALENDARS: Calendar[] = Array.from({ length: 14 }, (_, i) =>
+  cal({ id: 300 + i, account_email: 'me@x.com', summary: `Calendar ${i + 1}`,
+        access_role: 'owner', color_hex: '#2fbf71' }));
+
 export const IMPORT_PANEL_FIXTURES = {
+  // What the panel hands on, kept where a spec can read it: the harness
+  // mounts the panel alone, so nothing closes it after an import or a Cancel.
   mixed: {
     path: '/home/u/Downloads/work.ics', calendars: APP_WRITE_CALENDARS,
-    onclose: () => {}, onimported: () => {},
+    onclose: () => { (window as any).__importClosed = true; },
+    onimported: (report: { imported: number }, calendarId: number) => {
+      (window as any).__imported = { imported: report.imported, calendarId };
+    },
   },
   nothing: {
     path: '/home/u/Downloads/nothing.ics', calendars: APP_WRITE_CALENDARS,
@@ -2236,6 +2251,16 @@ export const IMPORT_PANEL_FIXTURES = {
   },
   unreadable: {
     path: '/home/u/Downloads/bad.ics', calendars: APP_WRITE_CALENDARS,
+    onclose: () => {}, onimported: () => {},
+  },
+  longname: {
+    path: `/home/u/Downloads/${LONG_ICS}`, calendars: APP_WRITE_CALENDARS,
+    onclose: () => {}, onimported: () => {},
+  },
+  // `nothing` in the path for the stub's empty plan: the shortest panel, so
+  // the list has the furthest to go past its edge.
+  'many-calendars': {
+    path: '/home/u/Downloads/nothing-much.ics', calendars: MANY_IMPORT_CALENDARS,
     onclose: () => {}, onimported: () => {},
   },
 };

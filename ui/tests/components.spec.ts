@@ -1,8 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
 import {
-  EXPORT_OCCURRENCE_START,
+  APP_PRIMARY_CALENDAR_ID, EXPORT_OCCURRENCE_START,
   FIXED_NOW, FORM_FALLBACK_ID, FORM_NOW, FORM_OTHER_ACCOUNT_NAME, FORM_UNWRITABLE_ID,
-  FORM_UNWRITABLE_NAMES,
+  FORM_UNWRITABLE_NAMES, LONG_ICS,
   MON, MONTH_2026_NOW, POPOVER_DETAILS, POPOVER_REFRESHED_DETAIL,
   TRIP_END_DATE, TRIP_FIRST_DAY, TRIP_LAST_DAY, popoverWeekWithResponse, UNBREAKABLE,
   WEEK_NOW, WEEK_NOW_INSIDE, YEAR_2026_NOW,
@@ -7506,6 +7506,82 @@ test.describe('the ICS import panel', () => {
     await expect(p.getByRole('button', { name: 'Import 0' })).toBeDisabled();
   });
 
+  /** A disabled button was the whole button at 42% opacity, which takes its
+   *  label and its fill towards each other. Both of the panel's disabled
+   *  states are measured: a file with nothing in it, and an import that is
+   *  still running, which disables Cancel too. The label and its key hint
+   *  keep 3:1 over what is painted under them, any fading by the button or
+   *  the panel included. */
+  for (const state of ['nothing to import', 'importing'] as const) {
+    test(`a disabled button can be read in every theme: ${state}`, async ({ page }) => {
+      const running = state === 'importing';
+      await page.goto(show('ImportPanel', running ? 'mixed' : 'nothing'));
+      const p = panel(page, running ? 'work.ics' : 'nothing.ics');
+      const go = p.locator('footer button').last();
+      const fill = () => go.evaluate((el) => getComputedStyle(el).backgroundColor);
+      if (running) {
+        await expect(go).toBeEnabled();
+        expect(await fill()).not.toBe('rgba(0, 0, 0, 0)');
+        // An import that never answers, so the panel stays busy.
+        await page.evaluate(() => {
+          const tauri = (window as any).__TAURI_INTERNALS__;
+          const invoke = tauri.invoke;
+          tauri.invoke = (cmd: string, ...rest: unknown[]) =>
+            cmd === 'run_ics_import' ? new Promise(() => {}) : invoke(cmd, ...rest);
+        });
+        await go.click();
+        await expect(go).toHaveText('Importing…');
+      }
+      await expect(go).toBeDisabled();
+      // What says it is not ready is the accent's fill, gone.
+      expect(await fill()).toBe('rgba(0, 0, 0, 0)');
+
+      const builtIn: { appearance: string; palette: Record<string, unknown> }[] =
+        await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('appearance_previews'));
+      const themes = [
+        { appearance: 'nord', palette: { bg: '#2e3440', surface: '#353b47', text: '#d8dee9',
+                                         muted: '#adb5c4', accent: '#81a1c1', is_dark: true } },
+        ...builtIn,
+      ];
+      expect(themes.length).toBeGreaterThan(8);
+      for (const { appearance, palette } of themes) {
+        await page.evaluate((c) => (window as any).__setPalette(c), palette);
+        const inks = await p.locator('footer button:disabled, footer button:disabled kbd').evaluateAll((els) => {
+          const parse = (css: string) => {
+            const n = (css.match(/[\d.]+/g) ?? []).map(Number);
+            const scale = css.startsWith('color(') ? 255 : 1;
+            return [n[0] * scale, n[1] * scale, n[2] * scale, n[3] ?? 1];
+          };
+          const mix = (top: number[], under: number[], a: number) =>
+            [0, 1, 2].map((i) => top[i] * a + under[i] * (1 - a));
+          const lum = (c: number[]) => {
+            const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          };
+          return els.map((el) => {
+            const chain: Element[] = [];
+            for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e);
+            // An element's opacity fades its fill, its children and its text
+            // as one, so each is painted with everything in it, then faded.
+            const paint = (i: number, under: number[], ink: boolean): number[] => {
+              if (i === chain.length) return under;
+              const style = getComputedStyle(chain[i]);
+              const bg = parse(style.backgroundColor);
+              let c = paint(i + 1, mix(bg, under, bg[3]), ink);
+              if (ink && i === chain.length - 1) { const t = parse(style.color); c = mix(t, c, t[3]); }
+              return mix(c, under, Number(style.opacity));
+            };
+            const [hi, lo] = [true, false].map((ink) => lum(paint(0, [0, 0, 0], ink))).sort((x, y) => y - x);
+            return { what: el.textContent, ratio: (hi + 0.05) / (lo + 0.05) };
+          });
+        });
+        // Import and its hint, or Cancel and Import, which has no hint then.
+        expect(inks, appearance).toHaveLength(2);
+        for (const { what, ratio } of inks) expect.soft(ratio, `${appearance}: ${what}`).toBeGreaterThanOrEqual(3);
+      }
+    });
+  }
+
   test('a file that is not a calendar says so instead of a plan', async ({ page }) => {
     await page.goto(show('ImportPanel', 'unreadable'));
     const p = panel(page, 'bad.ics');
@@ -7552,12 +7628,138 @@ test.describe('the ICS import panel', () => {
     await expect(panel(page, 'nothing.ics').locator('.arriving li')).toHaveCount(0);
   });
 
-  test('importing reports what landed', async ({ page }) => {
+  const runs = (page: Page) =>
+    page.evaluate(() => window.__harness.calls.filter((c) => c.cmd === 'run_ics_import').length);
+
+  // The panel used to turn into a report with a Done button: a second dialog
+  // to dismiss for news that needed no answer (2026-12-22). The app says
+  // what landed now, so the panel only hands it on.
+  test('importing hands on what it did and where, and shows no second step', async ({ page }) => {
     await page.goto(show('ImportPanel', 'mixed'));
     const p = panel(page, 'work.ics');
     await p.getByRole('button', { name: 'Import 2' }).click();
-    await expect(p.getByText('2 events imported.')).toBeVisible();
-    await expect(p.getByRole('button', { name: 'Done' })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => (window as any).__imported))
+      .toEqual({ imported: 2, calendarId: 8 });
+    await expect(p.getByRole('button', { name: 'Done' })).toHaveCount(0);
+    await expect(p.getByText(/imported\./)).toHaveCount(0);
+  });
+
+  test('Enter imports, as the button does', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const p = panel(page, 'work.ics');
+    await expect(p.getByRole('button', { name: 'Import 2' })).toBeEnabled();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => page.evaluate(() => (window as any).__imported))
+      .toEqual({ imported: 2, calendarId: 8 });
+    expect(await runs(page)).toBe(1);
+  });
+
+  test('Enter imports nothing from a file with nothing to import', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'nothing'));
+    const p = panel(page, 'nothing.ics');
+    await expect(p.getByRole('button', { name: 'Import 0' })).toBeDisabled();
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(200);
+    expect(await runs(page)).toBe(0);
+  });
+
+  // What answers Enter itself keeps it.
+  test('Enter on a focused Cancel cancels and imports nothing', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const p = panel(page, 'work.ics');
+    await expect(p.getByRole('button', { name: 'Import 2' })).toBeEnabled();
+    await p.getByRole('button', { name: 'Cancel' }).focus();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => page.evaluate(() => (window as any).__importClosed)).toBe(true);
+    await page.waitForTimeout(200);
+    expect(await runs(page)).toBe(0);
+  });
+
+  test('Enter in the calendar picker opens its list and imports nothing', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const p = panel(page, 'work.ics');
+    await expect(p.getByRole('button', { name: 'Import 2' })).toBeEnabled();
+    await p.getByRole('combobox', { name: 'Import into' }).focus();
+    await page.keyboard.press('Enter');
+    await expect(p.getByRole('listbox', { name: 'Import into' })).toBeVisible();
+    await page.waitForTimeout(200);
+    expect(await runs(page)).toBe(0);
+  });
+
+  /** Reported 2026-12-22, a screenshot of the panel beside the rest of the
+   *  app: "it looks squished and bad". These pin what was wrong in it. */
+
+  // The `<select>` it had was drawn by GTK: a white-edged box, the name
+  // against its left edge, and a list in the system's colours.
+  test("the calendar is picked from the app's own list, and the plan follows the pick", async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const p = panel(page, 'work.ics');
+    await expect(p.locator('select')).toHaveCount(0);
+    const into = p.getByRole('combobox', { name: 'Import into' });
+    await expect(into).toHaveText('Team');
+    await into.click();
+    await p.getByRole('option', { name: 'Personal' }).click();
+    await expect(into).toHaveText('Personal');
+    await expect.poll(() => page.evaluate(() => window.__harness.calls
+      .filter((c) => c.cmd === 'plan_ics_import').map((c) => (c.args as { calendarId: number }).calendarId).pop()))
+      .toBe(APP_PRIMARY_CALENDAR_ID);
+  });
+
+  // The file's name was the title, and a saved invitation's name is an id.
+  test('a long file name takes one line under the title and stays inside the panel', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'longname'));
+    const p = panel(page, LONG_ICS);
+    await expect(p.getByRole('heading', { name: 'Import events' })).toBeVisible();
+    const file = p.getByTitle(LONG_ICS);
+    await expect(file).toBeVisible();
+    const { lines, right, panelRight } = await file.evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const tops = new Set([...range.getClientRects()].map((r) => Math.round(r.top)));
+      return { lines: tops.size, right: el.getBoundingClientRect().right,
+               panelRight: el.closest('[role="dialog"]')!.getBoundingClientRect().right };
+    });
+    expect(lines).toBe(1);
+    expect(right).toBeLessThanOrEqual(panelRight);
+  });
+
+  // Beside its reason, a skipped event's name got what the reason left over:
+  // "Third Thur…".
+  test('a skipped event is named in full, with its reason under it', async ({ page }) => {
+    await page.goto(show('ImportPanel', 'mixed'));
+    const row = panel(page, 'work.ics').locator('.skipped li');
+    const name = row.getByText('Third Thursday', { exact: true });
+    const why = row.getByText(/repeats in a way/);
+    expect(await name.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    const [n, w] = [await name.boundingBox(), await why.boundingBox()];
+    expect(w!.y).toBeGreaterThanOrEqual(n!.y + n!.height - 1);
+  });
+
+  // Centred by a transform, the panel was the containing block of the
+  // picker's fixed list, and its own clipping cut the list at its edge.
+  test("the calendar list opens whole, past the panel's edge", async ({ page }) => {
+    await page.goto(show('ImportPanel', 'many-calendars'));
+    const p = panel(page, 'nothing-much.ics');
+    await p.getByRole('combobox', { name: 'Import into' }).click();
+    const list = p.getByRole('listbox', { name: 'Import into' });
+    await expect(list).toBeVisible();
+    const [l, d] = [await list.boundingBox(), await p.boundingBox()];
+    const below = d!.y + d!.height + 10;
+    expect(l!.y + l!.height).toBeGreaterThan(below);
+    // What is under the pointer there is the list, not whatever the panel
+    // let through when it clipped it.
+    expect(await page.evaluate(([x, y]) =>
+      !!document.elementFromPoint(x, y)?.closest('[role="listbox"]'), [l!.x + 20, below])).toBe(true);
+    // WebKitGTK also cuts the list at any ancestor that clips or scrolls,
+    // which neither engine here does (seen in the app, 2026-12-23), so the
+    // rule itself is pinned: nothing between the list and the page may.
+    expect(await list.evaluate((el) => {
+      const clips: string[] = [];
+      for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+        if (getComputedStyle(n).overflow !== 'visible') clips.push(n.className);
+      }
+      return clips;
+    })).toEqual([]);
   });
 });
 
