@@ -3054,6 +3054,36 @@ test.describe('EventPopover', () => {
     expect(await page.evaluate(() => (window as any).__lastDelete)).toBeNull();
   });
 
+  /** Hide (2026-12-22): an invitation can be taken off OmaCal without
+   *  answering it. Offered where Delete is not, too — `standup` is on a
+   *  calendar the user cannot edit — since a hide writes nothing to the
+   *  calendar. `i` does what the button does, once. */
+  test('an invitation offers Hide, by button and by i, even where it cannot be deleted', async ({ page }) => {
+    await page.goto(show('standup'));
+    const own = page.locator('.own');
+    await expect(own.getByRole('button', { name: 'Delete' })).toHaveCount(0);
+    await own.getByRole('button', { name: 'Hide', exact: true }).click();
+    expect(await page.evaluate(() => (window as any).__hides)).toBe(1);
+
+    await page.goto(show('standup'));
+    await expect(page.locator('.pop')).toBeFocused();
+    await page.keyboard.press('i');
+    expect(await page.evaluate(() => (window as any).__hides)).toBe(1);
+  });
+
+  /** Nobody to not answer: the user's own meeting they can delete, and one
+   *  they are not on asked them nothing. Neither offers Hide, and `i` does
+   *  nothing on either. */
+  test('the user\'s own meeting and one they are not invited to offer no Hide', async ({ page }) => {
+    for (const fixture of ['own-one-on-one', 'not-invited']) {
+      await page.goto(show(fixture));
+      await expect(page.locator('.pop')).toBeFocused();
+      await expect(page.getByRole('button', { name: 'Hide', exact: true })).toHaveCount(0);
+      await page.keyboard.press('i');
+      expect(await page.evaluate(() => (window as any).__hides)).toBe(0);
+    }
+  });
+
   test('y, m and n answer Yes, Maybe and No', async ({ page }) => {
     for (const [key, response] of [
       ['y', 'accepted'],
@@ -6415,6 +6445,31 @@ test.describe('DeleteConfirm', () => {
    *  happened at all. */
   const confirms = (page: import('@playwright/test').Page) =>
     page.evaluate(() => (window as any).__confirms as any[]);
+
+  /** Hide instead (2026-12-22): an invitation's panel follows what removing
+   *  it does with the way to be rid of it that tells nobody, on Google and
+   *  on CalDAV alike. A repeating one says the hide takes every occurrence.
+   *  Choosing it confirms no delete. */
+  test('an invitation can be hidden instead, confirming no delete', async ({ page }) => {
+    await open(page, 'recurring-guest');
+    const notice = page.getByTestId('delete-hide-notice');
+    await expect(notice).toContainText('nobody is told');
+    await expect(notice).toContainText('every occurrence');
+    await page.getByRole('button', { name: 'Hide instead' }).click();
+    expect(await page.evaluate(() => (window as any).__hides)).toBe(1);
+    expect(await confirms(page)).toEqual([]);
+
+    await open(page, 'caldav-invitation');
+    await expect(notice).toContainText('nobody is told');
+    await expect(notice).not.toContainText('every occurrence');
+    await expect(page.getByRole('button', { name: 'Hide instead' })).toBeVisible();
+  });
+
+  test('the user\'s own meeting offers no Hide instead', async ({ page }) => {
+    await open(page, 'one-off');
+    await expect(page.getByTestId('delete-hide-notice')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Hide instead' })).toHaveCount(0);
+  });
 
   test('names the event, says who gets emailed, and warns there is no undo', async ({ page }) => {
     // Three things a confirmation with no undo behind it has to be honest

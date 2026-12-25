@@ -42,7 +42,7 @@
   import { cursorNamesEvent, type KeyboardCursor } from './keyboardnav';
   import { dateOf } from './eventform';
 
-  let { week, calendars = [], weather = null, weatherStale = false, onweather = null, tasks = null, ontaskmove = null, ontaskdue = null, ontasktoggle = null, formPreview = null, createColor = null, revealNowRequest = 0, keyboardCursor = null, onpan = null, panAlign = null, hourPx = $bindable(HOUR_PX_DEFAULT), visibleStartMs = null, visibleDays = null, onerror = null, oncreate, oncreateallday, onedit, ondelete, oncopy, onduplicate, onmove, ondraftmove = null, onresponded }: {
+  let { week, calendars = [], weather = null, weatherStale = false, onweather = null, tasks = null, ontaskmove = null, ontaskdue = null, ontasktoggle = null, formPreview = null, createColor = null, revealNowRequest = 0, keyboardCursor = null, onpan = null, panAlign = null, hourPx = $bindable(HOUR_PX_DEFAULT), visibleStartMs = null, visibleDays = null, onerror = null, oncreate, oncreateallday, onedit, ondelete, onhide, oncopy, onduplicate, onmove, ondraftmove = null, onresponded }: {
     /** Padded since 2026-09-03: `visibleDays` from `visibleStartMs` are what
      *  is on screen, and the days either side are the track's to slide into
      *  under a finger (`weekwindow.ts`). Both null — a standalone mount, a
@@ -138,6 +138,9 @@
     /** Delete was clicked there, carrying the same `Occurrence` for the same
      *  reason. Nothing is deleted by this: the caller confirms first. */
     ondelete: (occurrence: Occurrence, rect: Rect) => void;
+    /** The popover's Hide, relayed the way Delete is: the caller hides and
+     *  reloads (see `EventPopover`'s `onhide`). */
+    onhide: (occurrence: Occurrence, rect: Rect) => void;
     /** Ctrl+C landed in that popover: `App` should hold this occurrence as
      *  what Ctrl+V pastes. Not through `relay` — a copy leaves the popover
      *  open, the way every selection survives being copied. */
@@ -2592,6 +2595,7 @@
     onresponded={(r) => handleResponded(id, startMs, r)}
     onedit={() => relay(onedit, occurrence, rect)}
     ondelete={() => relay(ondelete, occurrence, rect)}
+    onhide={() => relay(onhide, occurrence, rect)}
     oncopy={() => oncopy(occurrence)}
     onduplicate={onduplicate ? () => relay(onduplicate!, occurrence, rect) : null}
   />

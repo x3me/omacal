@@ -9,7 +9,7 @@
 // object therefore stubs commands and events together, with no module mocking
 // and no build-time aliasing — the app imports the real `@tauri-apps/api`.
 
-import type { WeekPayload, MonthPayload, YearPayload, BigYearPayload } from '../../src/lib/api';
+import type { WeekPayload, MonthPayload, YearPayload, BigYearPayload, UiEvent } from '../../src/lib/api';
 import type { Hit } from '../../src/lib/search';
 import type { AppStatus } from '../../src/lib/status';
 import type { Calendar } from '../../src/lib/calendars';
@@ -82,6 +82,10 @@ export type Harness = {
   release(weekStartMs: number): Promise<void>;
   /** Make the next `get_week` reject, whoever asks for it. */
   failNextWeek(message: string): void;
+  /** Makes the next `hide_event` reject with `message`. */
+  failNextHide(message: string): void;
+  /** Answers event `id`'s details as a repeating event's from here on. */
+  makeRepeating(id: number): void;
   /** Start with no task lists and no tasks: the Google-only install, which
    *  has nowhere to put a task until `create_local_task_list` makes one. */
   noTaskLists(): void;
@@ -259,6 +263,36 @@ type ResponseData = {year?: YearPayload; week?: WeekPayload; month?: MonthPayloa
    *  `sync-finished`, to stand in for collections made or deleted elsewhere. */
   calendars?: Calendar[]};
 let responseData: ResponseData = {};
+
+/** What `hide_event` has hidden (2026-12-22), by event id, as the store
+ *  would list it. The week reads leave these out, as the backend's window
+ *  query does, so an App spec sees the block go and come back. */
+type HiddenRow = {
+  calendar_id: number; gid: string; title: string | null; start_ms: number; is_all_day: boolean;
+  start_date: string | null; repeats: boolean; organizer_email: string | null; calendar: string;
+};
+const hiddenRows = new Map<number, HiddenRow>();
+let failHideOnce: string | null = null;
+
+/** `events` without the hidden ones, and `placed` (indices into `events`)
+ *  renumbered to match: dropping a block without its placement would point
+ *  the grid at its neighbour. */
+function keepShown<T extends { idx: number }>(events: UiEvent[], placed: T[]): [UiEvent[], T[]] {
+  const at = new Map<number, number>();
+  const kept: UiEvent[] = [];
+  events.forEach((e, i) => { if (!hiddenRows.has(e.id)) { at.set(i, kept.length); kept.push(e); } });
+  return [kept, placed.filter((p) => at.has(p.idx)).map((p) => ({ ...p, idx: at.get(p.idx)! }))];
+}
+function withoutHidden(w: WeekPayload): WeekPayload {
+  if (hiddenRows.size === 0) return w;
+  const [all_day_events, all_day] = keepShown(w.all_day_events, w.all_day);
+  return {
+    ...w,
+    all_day_events,
+    all_day,
+    days: w.days.map((d) => { const [events, placed] = keepShown(d.events, d.placed); return { ...d, events, placed }; }),
+  };
+}
 let parkedSettings: (() => void) | null = null;
 let holdMenubarOnce: string | null = null;
 const parkedMenubar = new Map<string, () => void>();
@@ -339,6 +373,10 @@ const harness: Harness = {
   failNextWeek(message) {
     failWeekOnce = message;
   },
+  failNextHide(message) {
+    failHideOnce = message;
+  },
+  makeRepeating(id) { POPOVER_DETAILS[id] = { ...POPOVER_DETAILS[id], is_recurring: true }; },
   noTaskLists() {
     taskLists = [];
     taskRows = [];
@@ -1232,9 +1270,9 @@ export function installTauriStub(scenario: string): Harness {
         }
         return 91;
       case 'get_week':
-        return getWeek(scenario, args.weekStartMs).then((w) => padded(w, args.pad, padBuilder(scenario)));
+        return getWeek(scenario, args.weekStartMs).then(withoutHidden).then((w) => padded(w, args.pad, padBuilder(scenario)));
       case 'get_range':
-        return getWeek(scenario, args.dayStartMs, args.dayCount)
+        return getWeek(scenario, args.dayStartMs, args.dayCount).then(withoutHidden)
           .then((w) => padded(w, args.pad, padBuilder(scenario)));
       case 'get_day':
         return padded(getDay(args.dayStartMs), args.pad, (start, n) => ({
@@ -1567,6 +1605,32 @@ export function installTauriStub(scenario: string): Harness {
         responseData.invites = (responseData.invites ?? []).filter((inv: { id: number }) => inv.id !== args.eventId);
         return null;
       }
+      case 'hide_event': {
+        if (failHideOnce !== null) {
+          const message = failHideOnce;
+          failHideOnce = null;
+          return Promise.reject(message);
+        }
+        const d = POPOVER_DETAILS[args.eventId];
+        hiddenRows.set(args.eventId, {
+          calendar_id: d?.calendar_id ?? 1, gid: `g${args.eventId}`, title: d?.title ?? null,
+          start_ms: d?.start_ms ?? 0, is_all_day: d?.is_all_day ?? false, start_date: d?.start_date ?? null,
+          repeats: d?.is_recurring ?? false, organizer_email: d?.organizer_email ?? null, calendar: 'Work',
+        });
+        responseData.invites = (responseData.invites ?? []).filter((inv: { id: number }) => inv.id !== args.eventId);
+        const { calendar_id, gid } = hiddenRows.get(args.eventId)!;
+        return { calendar_id, gid };
+      }
+      case 'unhide_event':
+        if (sessionStorage.getItem('omacal-stub-unhide-error')) {
+          return Promise.reject(sessionStorage.getItem('omacal-stub-unhide-error'));
+        }
+        for (const [id, row] of hiddenRows) {
+          if (row.calendar_id === args.calendarId && row.gid === args.gid) hiddenRows.delete(id);
+        }
+        return null;
+      case 'hidden_events':
+        return structuredClone([...hiddenRows.values()]);
       case 'declined_guests':
         return structuredClone(responseData.declines ?? []);
       // Recorded in `calls` like everything else; the row's disappearance is

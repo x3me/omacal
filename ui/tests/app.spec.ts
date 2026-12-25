@@ -10,7 +10,7 @@ import {
 } from '../src/lib/shortcuts';
 import {
   APP_MON, APP_NOW, KEYBOARD_FIRST_ID, weekLabel,
-  APP_SOLO_SERIES_ID,
+  APP_SOLO_SERIES_ID, APP_GUEST_OF_ID,
   APP_PRIMARY_CALENDAR_ID, APP_READER_CALENDAR_ID,
   APP_SERIES_DTSTART, APP_SERIES_OCCURRENCE,
   APP_ALLDAY_OCCURRENCE, APP_ALLDAY_SERIES_DTSTART,
@@ -4477,6 +4477,144 @@ test.describe('App', () => {
     await expect.poll(() => callsTo(page, 'delete_event_cmd')).toHaveLength(1);
   });
 
+  /** Hide (2026-12-22, from a spam invitation): the invitation leaves the
+   *  grid and nothing is sent, no delete and no reply. Settings → Appearance
+   *  lists it, on the user's clock, with its calendar and who sent it, and
+   *  Show again brings it back. */
+  test('Hide takes an invitation off the grid without replying, and Settings shows it again', async ({ page }) => {
+    await page.addInitScript(() =>
+      sessionStorage.setItem('omacal-stub-settings', JSON.stringify({ timeFormat: '12h' })));
+    await writable(page);
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    expect(await callsTo(page, 'hide_event')).toEqual([{ eventId: APP_GUEST_OF_ID }]);
+    expect(await callsTo(page, 'delete_event_cmd')).toHaveLength(0);
+    expect(await callsTo(page, 'respond_to_event')).toHaveLength(0);
+
+    await page.getByRole('button', { name: 'Menu', exact: true }).click();
+    await page.getByRole('button', { name: 'Settings…', exact: true }).click();
+    await page.getByRole('tab', { name: 'Appearance', exact: true }).click();
+    const hidden = page.getByTestId('hidden-events');
+    await expect(hidden.getByRole('listitem')).toHaveCount(1);
+    await expect(hidden.getByRole('listitem')).toContainText('Vendor review');
+    await expect(hidden.getByRole('listitem')).toContainText('ana@x.com');
+    await expect(hidden.getByRole('listitem')).toContainText(/\d{1,2}:\d{2} [AP]M · Work/);
+    await hidden.getByRole('button', { name: 'Show “Vendor review” again' }).click();
+
+    await expect(hidden.getByRole('listitem')).toHaveCount(0);
+    await expect(hidden).toContainText('None.');
+    expect(await callsTo(page, 'unhide_event'))
+      .toEqual([{ calendarId: APP_PRIMARY_CALENDAR_ID, gid: `g${APP_GUEST_OF_ID}` }]);
+    await page.keyboard.press('Escape');
+    await expect(block(page, 'Vendor review')).toHaveCount(1);
+  });
+
+  /** The toast a hide leaves behind: the event is off the screen, so the way
+   *  back is offered there for a while and not only in Settings. */
+  const hideVendorReview = async (page: Page) => {
+    await page.clock.install({ time: APP_NOW });
+    await writable(page);
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    return page.getByRole('status').filter({ hasText: '“Vendor review” hidden' });
+  };
+
+  test('Undo on the toast brings a hidden invitation back', async ({ page }) => {
+    const toast = await hideVendorReview(page);
+    await toast.getByRole('button', { name: 'Undo' }).click();
+
+    await expect(block(page, 'Vendor review')).toHaveCount(1);
+    await expect(toast).toHaveCount(0);
+    expect(await callsTo(page, 'unhide_event'))
+      .toEqual([{ calendarId: APP_PRIMARY_CALENDAR_ID, gid: `g${APP_GUEST_OF_ID}` }]);
+  });
+
+  test('an Undo that fails says so', async ({ page }) => {
+    const toast = await hideVendorReview(page);
+    await page.evaluate(() => sessionStorage.setItem('omacal-stub-unhide-error', 'database is locked'));
+    await toast.getByRole('button', { name: 'Undo' }).click();
+    await expect(page.locator('.err')).toContainText('Could not show the event again: database is locked');
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+  });
+
+  // One occurrence is clicked and the whole series goes, so the toast says it.
+  test('hiding a repeating invitation says every occurrence went', async ({ page }) => {
+    await writable(page);
+    await page.evaluate((id) => window.__harness.makeRepeating(id), APP_GUEST_OF_ID);
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: '“Vendor review” hidden, every occurrence' })).toBeVisible();
+  });
+
+  test('the Undo toast outlasts a plain one, then goes and leaves the event hidden', async ({ page }) => {
+    const toast = await hideVendorReview(page);
+    await page.clock.runFor(6_000);
+    await expect(toast).toBeVisible();
+    await page.clock.runFor(3_000);
+    await expect(toast).toHaveCount(0);
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    expect(await callsTo(page, 'unhide_event')).toHaveLength(0);
+  });
+
+  test('the Undo toast does not go while its button is under the pointer or focused', async ({ page }) => {
+    const toast = await hideVendorReview(page);
+    const undo = toast.getByRole('button', { name: 'Undo' });
+    await undo.hover();
+    await page.clock.runFor(20_000);
+    await expect(toast).toBeVisible();
+    await undo.focus();
+    await page.mouse.move(5, 5);
+    await page.clock.runFor(20_000);
+    await expect(toast).toBeVisible();
+    await undo.blur();
+    await page.clock.runFor(9_000);
+    await expect(toast).toHaveCount(0);
+  });
+
+  /** Month draws its own popover (App's, not the week grid's), and its
+   *  Hide asks for the invitation that was clicked. */
+  test('Hide in Month hides the invitation that was clicked', async ({ page }) => {
+    await writable(page);
+    await page.evaluate(({ m, id }) => {
+      const cell = m.rows[4].cells[0];
+      cell.timed = [{ ...cell.timed[0], id, title: 'Vendor review' }];
+      window.__harness.setResponseData({ month: m });
+    }, { m: appJanuaryMonth(), id: APP_GUEST_OF_ID });
+    await page.keyboard.press('3');
+    await page.locator('.timed').filter({ hasText: 'Vendor review' }).click();
+    await page.getByRole('dialog', { name: 'Vendor review' }).getByRole('button', { name: 'Hide', exact: true }).click();
+
+    await expect.poll(() => callsTo(page, 'hide_event')).toEqual([{ eventId: APP_GUEST_OF_ID }]);
+    await expect(page.getByRole('dialog', { name: 'Vendor review' })).toHaveCount(0);
+  });
+
+  /** The delete panel's way out for an invitation: Hide instead hides, and
+   *  the delete that would have declined it is never sent. */
+  test('"Hide instead" in the delete panel hides rather than declines', async ({ page }) => {
+    await writable(page);
+    await block(page, 'Vendor review').click();
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await confirmPanel(page).getByRole('button', { name: 'Hide instead' }).click();
+
+    await expect(confirmPanel(page)).toHaveCount(0);
+    await expect(block(page, 'Vendor review')).toHaveCount(0);
+    expect(await callsTo(page, 'hide_event')).toEqual([{ eventId: APP_GUEST_OF_ID }]);
+    expect(await callsTo(page, 'delete_event_cmd')).toHaveLength(0);
+  });
+
+  test('a hide that fails says so, and the invitation stays', async ({ page }) => {
+    await writable(page);
+    await page.evaluate(() => window.__harness.failNextHide('database is locked'));
+    await block(page, 'Vendor review').click();
+    await page.locator('.pop .own').getByRole('button', { name: 'Hide', exact: true }).click();
+
+    await expect(page.locator('.err')).toContainText('Could not hide the event: database is locked');
+    await expect(block(page, 'Vendor review')).toHaveCount(1);
+  });
+
   /** Declined meetings are hidden until asked for, since a guest's "Remove
    *  from my calendar" is a decline on Google (2026-11-23). The switch saves,
    *  reloads the calendar (the backend leaves them out of the payloads), and
@@ -8843,7 +8981,9 @@ test.describe('dropping a file on the calendar', () => {
     await importing(page, 'work.ics');
     await expect(toast(page)).toContainText('2 events imported into Team');
     await page.clock.runFor(5_000);
-    await expect(toast(page)).toHaveCount(0);
+    // Soon, and not the default five seconds: the installed clock keeps
+    // running, and a toast twice as long would go within them.
+    await expect(toast(page)).toHaveCount(0, { timeout: 1_000 });
   });
 
   test('what an import could not create stays on screen after the toast has gone', async ({ page }) => {
