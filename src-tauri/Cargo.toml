@@ -38,7 +38,7 @@ omacal-caldav = { version = "0.1.0", path = "../crates/omacal-caldav" }
 omacal-google = { version = "0.1.0", path = "../crates/omacal-google" }
 reqwest = { version = "0.12", features = ["json", "rustls-tls-webpki-roots", "rustls-tls-native-roots"], default-features = false }
 omacal-sync = { version = "0.1.0", path = "../crates/omacal-sync" }
-jiff = "0.2.35"
+jiff = "1.0.3"
 uuid = { version = "1", features = ["v4"] }
 keyring = "4.1.6"
 open = "5.4.0"

@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
-jiff = "0.2.35"
+jiff = "1.0.3"
 omacal-google = { version = "0.1.0", path = "../omacal-google" }
 omacal-caldav = { path = "../omacal-caldav" }
 omacal-core = { version = "0.1.0", path = "../omacal-core" }
