@@ -2874,16 +2874,22 @@
   .rule { position: absolute; left: 0; right: 0; border-top: 1px solid var(--hour-rule);
           pointer-events: none; }
 
-  /* The span being swept out, drawn as the event it is about to become: the
-     same 6px radius and the same left spine an `EventBlock` has, so what the
-     gesture promises and what appears afterwards read as the same object.
-     `--ghost` is the calendar the create would land on, declared inline by
-     `sweepStyle`; `--accent` stands in when there is no such calendar. */
-  .sweep { position: absolute; left: 3px; right: 3px;
-           border-radius: var(--event-card-radius, 6px);
-           background: color-mix(in srgb, var(--ghost, var(--accent)) 14%, var(--bg));
-           box-shadow: inset 2px 0 0 0 var(--ghost, var(--accent));
-           pointer-events: none; z-index: 50; }
+  /* An event that does not exist yet, while it is swept out and while the
+     form it opens is up: one rule for both, so letting go changes nothing
+     but the form appearing. The sweep used to be a 14% fill with a spine and
+     no edge, which over an event of the same calendar (7% of the same
+     colour) all but vanished (reported 2026-12-23).
+
+     Dashed where every real block is solid, and tinted rather than filled so
+     whatever it covers still reads through. `--ghost` is the calendar the
+     create would land on, declared inline by `sweepStyle` and
+     `formPreviewStyle`; `--accent` stands in when there is no such
+     calendar. */
+  .sweep, .formghost { position: absolute; left: 3px; right: 3px; box-sizing: border-box;
+                       border-radius: var(--event-card-radius, 6px);
+                       background: color-mix(in srgb, var(--ghost, var(--accent)) 18%, transparent);
+                       border: 1.5px dashed var(--ghost, var(--accent)); }
+  .sweep { pointer-events: none; z-index: 50; }
   .sweep-feedback { position: fixed; z-index: 70; pointer-events: none;
                     display: flex; flex-direction: column; gap: 3px;
                     padding: 7px 10px; border-radius: 6px;
@@ -2892,28 +2898,18 @@
                     max-width: calc(100vw - 16px); font-size: 12px; }
   .sweep-feedback strong { font-size: 13px; }
   /* A multi-day ribbon: square off the edges that continue, and drop the
-     spine on every segment but the first, so N columns read as one bar and
-     not as N separate events. A continuing edge sits at **0** — the column's
+     dashes there, so N columns read as one bar and not as N separate
+     events. A continuing edge sits at **0** — the column's
      own boundary, which its neighbour also starts at, so the two meet
      exactly. Negative values put the edge *outside* the column instead: the
      first attempt used -4px both sides, overlapping by 8px, and two
      translucent fills stacked there drew a bright seam at every join — the
      very thing joining them was meant to remove. Measured, not eyeballed. */
-  .sweep.cl { left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0;
-              box-shadow: none; }
-  .sweep.cr { right: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }
-  /* The dashed draft continues the same way, so releasing the button
-     changes the ribbon's dress and not its shape. */
-  .formghost.cl { left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0;
-                  border-left: 0; }
-  .formghost.cr { right: 0; border-top-right-radius: 0; border-bottom-right-radius: 0;
-                  border-right: 0; }
+  .sweep.cl, .formghost.cl { left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0;
+                             border-left: 0; }
+  .sweep.cr, .formghost.cr { right: 0; border-top-right-radius: 0; border-bottom-right-radius: 0;
+                             border-right: 0; }
 
-  /* The form's draft, dressed as not-yet-real: dashed where every real
-     block is solid, tinted rather than filled so whatever it covers still
-     reads through — and in the colour of the calendar it would be written
-     to, which the open form can change under it (`--ghost`, declared inline
-     by `formPreviewStyle`; `--accent` when the calendar lends no colour). */
   /* A <button> for the reason `.ev` is one: it is grabbed, and an element
      with a pointer handler owes the keyboard and the screen reader an
      answer. `appearance` cleared for `.ev`'s reason too — WKWebView keeps
@@ -2921,10 +2917,6 @@
      times is the form's own fields, which are two tabs away and can say
      "09:30" exactly. */
   .formghost { appearance: none; -webkit-appearance: none; padding: 0;
-               position: absolute; left: 3px; right: 3px;
-               border-radius: var(--event-card-radius, 6px);
-               background: color-mix(in srgb, var(--ghost, var(--accent)) 18%, transparent);
-               border: 1.5px dashed var(--ghost, var(--accent));
                pointer-events: none; z-index: 6; }
   /* Only a timed draft is grabbed, and it wears the same cursors a saved
      block does — `grab` over the body, `ns-resize` in the same
