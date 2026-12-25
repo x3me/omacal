@@ -272,6 +272,7 @@ if (name === 'App') {
           oncopy: (occurrence: unknown) => {
             (window as any).__lastCopy = { occurrence };
           },
+          ondone: (text: string) => { (window as any).__lastDone = text; },
           // A completed drag, for the same reason as the three above: the grid
           // hands the write up rather than making it, so a spec reads exactly
           // what it was handed.
@@ -421,6 +422,7 @@ if (name === 'App') {
           oncopy: () => {
             (window as any).__lastCopy = { copied: true };
           },
+          ondone: (text: string) => { (window as any).__lastDone = text; },
         },
       });
     } else if (name === 'EventForm') {

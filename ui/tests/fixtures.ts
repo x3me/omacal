@@ -525,6 +525,9 @@ const detail = (o: Partial<EventDetail> & { id: number }): EventDetail => ({
   // A Google event, which is what every fixture here was written against. A
   // CalDAV spec sets `mails_guests: false` on purpose.
   mails_guests: true,
+  // `false`, so a spec that finds "Copy link" found it because it asked for
+  // one, not because every fixture offers it.
+  has_web_link: false,
   // `false`, deliberately, and not because any fixture here wants it: nothing
   // reads this field yet, and Task 10 ships the Edit and Delete controls that
   // will.
@@ -1775,6 +1778,9 @@ POPOVER_DETAILS[APP_SERIES_ID] = detail({
   // is built around, set here so an App-level spec can prove the value that
   // reaches `update_event`/`delete_event_cmd` is the block's.
   start_ms: APP_SERIES_DTSTART, end_ms: APP_SERIES_DTSTART + 30 * 60_000,
+  // A Google event with a page to link to, so "Copy link" can be shown to ask
+  // for the block's occurrence too.
+  has_web_link: true,
   attendees: [
     attendee({ email: 'ana@x.com', display_name: 'Ana', response_status: 'accepted' }),
     attendee({ email: 'petya@x.com' }),
@@ -2196,6 +2202,9 @@ export const MANY_OVERDUE: Task[] = [
 /** The clicked block in the `export-occurrence` fixture: the fourth day of a
  *  daily series, deliberately not its DTSTART. */
 export const EXPORT_OCCURRENCE_START = MON + 3 * 24 * H + 9 * H;
+/** The clicked block in the `shareable` fixture: the third day of a daily
+ *  series, not its DTSTART, so a link asked for by `detail.start_ms` shows. */
+export const SHARE_OCCURRENCE_START = MON + 2 * 24 * H + 14 * H;
 
 export const IMPORT_PLANS: Record<string, any[]> = {
   mixed: [
@@ -3198,6 +3207,25 @@ export const FIXTURES: Record<string, Record<string, any>> = {
       anchor: ANCHOR,
       occurrenceStartMs: EXPORT_OCCURRENCE_START,
       occurrenceEndMs: EXPORT_OCCURRENCE_START + 30 * 60_000,
+      onclose: noop, onresponded: noop, onedit: noop, ondelete: noop,
+    },
+    /* A Google series with a web page to share, opened on a later occurrence:
+     * "Copy link" names the occurrence that was clicked. A guest's copy that
+     * cannot be edited, because copying a link is reading. */
+    shareable: {
+      detail: detail({
+        id: 91, title: 'Podcast recording', is_recurring: true, has_web_link: true,
+        repeat: 'daily', recurrence: 'RRULE:FREQ=DAILY', can_edit: false,
+        organizer_email: 'ana@x.com', is_organizer: false,
+        start_ms: MON + 14 * H, end_ms: MON + 15 * H,
+        attendees: [
+          attendee({ email: 'ana@x.com', display_name: 'Ana', response_status: 'accepted' }),
+          attendee({ email: 'me@x.com', is_self: true, response_status: 'accepted' }),
+        ],
+      }),
+      anchor: ANCHOR,
+      occurrenceStartMs: SHARE_OCCURRENCE_START,
+      occurrenceEndMs: SHARE_OCCURRENCE_START + H,
       onclose: noop, onresponded: noop, onedit: noop, ondelete: noop,
     },
     /* Every text field the panel has, each carrying one 200-character token

@@ -62,6 +62,12 @@ export const openLocation = (id: number) => invoke<void>('open_location', { id }
  *  answer, not a failure, and nothing should be said for it. */
 export const exportEvent = (id: number, startMs: number, endMs: number) =>
   invoke<string | null>('export_event', { id, startMs, endMs });
+
+/** Google Calendar's own link to one occurrence, for pasting into a chat.
+ *  The occurrence's start, like `exportEvent`: a series' link names the
+ *  occurrence clicked, not the series. Only for `has_web_link` events. */
+export const eventLink = (id: number, startMs: number) =>
+  invoke<string>('event_link', { id, startMs });
 export type Placed = { idx: number; column: number; columns: number; top: number; height: number };
 export type Lane = {
   idx: number; lane: number; start_col: number; end_col: number;

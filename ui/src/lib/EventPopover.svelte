@@ -5,12 +5,12 @@
   import { meetingUrl } from './location';
   import type { EventCopy } from './api';
   import { calendarInk, type Calendar } from './calendars';
-  import { exportEvent, openConference, openLink, openLocation } from './api';
+  import { eventLink, exportEvent, openConference, openLink, openLocation } from './api';
   import { locationClick } from './locationclick.svelte';
   import { clockFormat } from './clock.svelte';
   import { formatClock, secondClock } from './timefmt';
   import { secondZone } from './secondzone.svelte';
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { escapeCloses } from './dismiss.svelte';
   import { placePopover, type Rect } from './position';
   import { descriptionSegments } from './sanitize';
@@ -35,6 +35,7 @@
     ondelete,
     onhide,
     oncopy,
+    ondone,
     onduplicate,
     copies = [],
     calendars = [],
@@ -97,6 +98,14 @@
      *  in the shared component covers every view. Required, like `onedit`: a
      *  caller that omitted it would swallow the chord and copy nothing. */
     oncopy: () => void;
+    /** An action that finishes what the card was opened for has landed, in
+     *  words for a toast: the link or the event copied, the file saved. The
+     *  card closes itself first (`finish`), because the next thing done is
+     *  somewhere else, and a note inside it would close with it. Copying one
+     *  field stays a note: another field may be wanted. Nor is a failure
+     *  this; it keeps the card, and says why there. Required, like `oncopy`:
+     *  a caller that omitted it would close the card and say nothing. */
+    ondone: (text: string) => void;
     /** Opens an unsaved copy. Read-only sources are fine; null means there
      * is no writable destination calendar available. */
     onduplicate: (() => void) | null;
@@ -371,6 +380,19 @@
   let note = $state<{ text: string; kind: 'info' | 'error' } | null>(null);
   let exporting = $state(false);
 
+  /** False once this card is gone. A file chooser can outlive the card it was
+   *  opened from, and `onclose` closes whichever card is open *now*. */
+  let open = true;
+  onDestroy(() => { open = false; });
+
+  /** Closes the card, if it is still this one, and has the news said. `say`
+   *  is read before any wait: props are not to be relied on after the card
+   *  is destroyed. */
+  function finish(say: (text: string) => void, text: string) {
+    if (open) onclose();
+    say(text);
+  }
+
   /** Saves this occurrence as a file the user names.
    *
    *  The *occurrence*, which is what the card is showing — `occurrenceStartMs`
@@ -381,13 +403,14 @@
     if (exporting) return;
     exporting = true;
     note = null;
+    const say = ondone;
     try {
       const path = await exportEvent(detail.id, occurrenceStartMs, occurrenceEndMs);
       // A dismissed chooser is a decision, not a failure; saying "cancelled"
       // back to someone who just cancelled is noise.
       if (path) {
         const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-        note = { text: `Saved ${name}`, kind: 'info' };
+        finish(say, `Saved ${name}`);
       }
     } catch (err) {
       note = { text: String(err), kind: 'error' };
@@ -608,6 +631,43 @@
     };
   });
 
+  /** Google's link to this occurrence, asked for as the card opens rather
+   *  than on the click: WebKit, the engine under the Linux and macOS
+   *  webviews, lets a page write the clipboard only while the click is being
+   *  handled, and a write that waited on the backend first can be refused.
+   *  Asked again when the card moves to another occurrence, since a series'
+   *  link names the occurrence. */
+  let webLink = $state<string | null>(null);
+  let webLinkError = $state<string | null>(null);
+  $effect(() => {
+    const id = detail.id;
+    const start = occurrenceStartMs;
+    webLink = null;
+    webLinkError = null;
+    if (!detail.has_web_link) return;
+    let live = true;
+    eventLink(id, start).then(
+      (url) => { if (live) webLink = url; },
+      (err) => { if (live) webLinkError = String(err); },
+    );
+    return () => { live = false; };
+  });
+
+  async function copyWebLink() {
+    if (!webLink) {
+      if (webLinkError) note = { text: webLinkError, kind: 'error' };
+      return;
+    }
+    const say = ondone;
+    try {
+      await navigator.clipboard.writeText(webLink);
+    } catch {
+      note = { text: 'Could not copy event link. Try again.', kind: 'error' };
+      return;
+    }
+    finish(say, 'Event link copied');
+  }
+
   async function copyField(value: string, label: string) {
     try {
       await navigator.clipboard.writeText(value);
@@ -629,14 +689,16 @@
     e.preventDefault();
     const field = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-copy-value]');
     if (field) {
+      // The same act as pressing that button, so the same ending.
+      if (field.dataset.copyLabel === 'event link') { void copyWebLink(); return; }
       copyField(field.dataset.copyValue ?? '', field.dataset.copyLabel ?? 'field');
       return;
     }
     // Fire-and-forget: the buffer `oncopy` fills is what paste reads, and a
     // webview denying clipboard access must not turn the copy into an error.
     try { navigator.clipboard?.writeText(clipboardLine()).catch(() => {}); } catch { /* no clipboard here */ }
-    note = { text: 'Copied — Ctrl+V pastes it as a new event', kind: 'info' };
     oncopy();
+    finish(ondone, 'Event copied, Ctrl+V to paste');
   }
 
   function clickResponse(response: 'accepted' | 'tentative' | 'declined') {
@@ -672,6 +734,11 @@
     join: () => {
       if (!joinUrl) return false;
       void openConference(detail.id);
+      return true;
+    },
+    link: () => {
+      if (!webLink && !webLinkError) return false;
+      void copyWebLink();
       return true;
     },
   };
@@ -940,6 +1007,10 @@
     {#if detail.can_edit && !locked}<button onclick={onedit}>Edit</button>{/if}
     {#if onduplicate}<button onclick={onduplicate}>Duplicate</button>{/if}
     <button onclick={exportIcs} disabled={exporting}>{exporting ? 'Exporting…' : 'Export'}</button>
+    {#if detail.has_web_link}<button onclick={copyWebLink} disabled={!webLink && !webLinkError}
+        aria-label="Copy link to this event"
+        title="Copy Google Calendar's link to this event. It opens for the event's guests and anyone who can see this calendar."
+        data-copy-label="event link" data-copy-value={webLink ?? undefined}>Copy link</button>{/if}
     {#if detail.can_edit && !locked}<button onclick={ondelete}>Delete</button>{/if}
     <!-- Not gated on `can_edit`: hiding writes nothing to the calendar, so an
          invitation on a calendar OmaCal cannot write to hides as well. -->
@@ -1116,9 +1187,14 @@
   /* Quieter than the RSVP row above it, and separated from it by a hairline:
      answering an invitation is what this panel is mostly for, and these two
      are the pair that change the event for everybody. */
-  .own { display: flex; gap: 6px; margin-top: 8px; padding-top: 8px;
+  /* Equal widths while every action fits on one line, and whole buttons on to
+     a second line when they do not: the basis is 0 so the widths come out
+     equal, and `max-content` is what a line break is decided by, so no label
+     is broken inside. Five actions, with Copy link, do not fit a 320px panel
+     in a wide font such as the Omarchy one. */
+  .own { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding-top: 8px;
          border-top: 1px solid var(--hairline); }
-  .own button { flex: 1; padding: 5px 0; }
+  .own button { flex: 1 1 0; min-width: max-content; padding: 5px 6px; }
   .own button, .copy-conference { font: inherit; font-size: 11.5px; cursor: pointer;
                                 background: none; color: var(--muted);
                                 border: 1px solid var(--hairline); border-radius: 6px; }

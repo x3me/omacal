@@ -228,6 +228,7 @@ export const EVENT_SHORTCUTS = [
   // reaches for to do something else.
   { id: 'hide',   key: 'i',     label: 'i',     text: 'Hide invitation (no reply is sent)' },
   { id: 'join',   key: 'enter', label: 'Enter', text: 'Join meeting' },
+  { id: 'link',   key: 'l',     label: 'l',     text: 'Copy a link to the event (Google)' },
 ] as const satisfies readonly EventShortcut[];
 
 export type EventShortcutId = (typeof EVENT_SHORTCUTS)[number]['id'];

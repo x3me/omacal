@@ -212,6 +212,11 @@ export type Harness = {
 /** What the `export_event` stub answers. A spec sets it through
  *  `window.__harness.exportAnswers(...)` before pressing the button. */
 let exportAnswer: string | null = '/home/u/Documents/Board prep.ics';
+/** What every `event_link` rejects with, if anything. Read from
+ *  `sessionStorage` because the card asks as it mounts, before a spec could
+ *  reach `window.__harness`: set it with `page.addInitScript`. */
+const eventLinkError: string | null =
+  typeof sessionStorage === 'undefined' ? null : sessionStorage.getItem('omacal-stub-event-link-error');
 /** What the `pick_ics_file` stub answers; `pickAnswers(...)` sets it. */
 let pickAnswer: string | null = '/home/u/Downloads/webinars.ics';
 /** The stub's `fc-match monospace`; `setOmarchyFont(...)` changes it. A name
@@ -1242,6 +1247,14 @@ export function installTauriStub(scenario: string): Harness {
       // second, so the "says nothing for a cancel" rule has a way to fail.
       case 'export_event':
         return exportAnswer;
+      // Not Google's encoding, which `omacal_google::link` owns and tests: a
+      // link that spells out what it was asked for, so a spec can see the
+      // occurrence the card asked about.
+      case 'event_link': {
+        if (eventLinkError !== null) throw new Error(eventLinkError);
+        const { id, startMs } = args as { id: number; startMs: number };
+        return `https://www.google.com/calendar/event?eid=test-${id}-${startMs}`;
+      }
       case 'pick_ics_file':
         return pickAnswer;
       case 'get_status':
