@@ -30,6 +30,7 @@ mod import;
 mod invites;
 mod ipc;
 mod logging;
+mod maps;
 mod notify;
 #[cfg(target_os = "macos")]
 mod notify_mac;
@@ -1995,6 +1996,7 @@ pub fn run() {
             update::check_for_update,
             commands::open_conference,
             commands::open_link,
+            commands::open_location,
             weather::get_weather,
             weather::set_weather_location,
             tasks::update_task,

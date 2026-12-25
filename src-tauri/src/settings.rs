@@ -101,6 +101,7 @@ const AUTO_LIGHT_THEME_KEY: &str = "appearance_auto_light";
 const AUTO_DARK_THEME_KEY: &str = "appearance_auto_dark";
 const USE_OMARCHY_FONT_KEY: &str = "use_omarchy_font";
 const WINDOW_FRAME_KEY: &str = "window_frame";
+const LOCATION_CLICK_KEY: &str = "location_click";
 pub(crate) const TEMPERATURE_UNIT_KEY: &str = "temperature_unit";
 const DISPLAY_TZ_KEY: &str = "display_timezone";
 const SECOND_TZ_KEY: &str = "second_timezone";
@@ -372,6 +373,35 @@ impl WindowFrame {
             WindowFrame::Auto => "auto",
             WindowFrame::Shown => "shown",
             WindowFrame::Hidden => "hidden",
+        }
+    }
+}
+
+/// What clicking an event's location in its popover does (`crate::maps`).
+///
+/// It used to copy the location, and nothing else, so finding where a meeting
+/// was meant copying an address out of the calendar and pasting it into a
+/// map. Opening the map is the default now, the way the desktop does it best:
+/// a map window of its own on Omarchy, where OmaCal can float one over the
+/// calendar, and the desktop's default map everywhere else. Copying is still
+/// a choice here; Ctrl+C on the focused location still copies it whatever
+/// this says, and the location's right-click menu offers both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocationClick {
+    MapWindow,
+    MapApp,
+    Copy,
+}
+
+impl LocationClick {
+    /// The stored spelling — the wire's, for [`TemperatureUnit::as_str`]'s
+    /// reason.
+    fn as_str(self) -> &'static str {
+        match self {
+            LocationClick::MapWindow => "map-window",
+            LocationClick::MapApp => "map-app",
+            LocationClick::Copy => "copy",
         }
     }
 }
@@ -715,6 +745,9 @@ pub struct AppSettings {
     /// there is an answer, so the platform stays a fact of the backend
     /// rather than something the form has to know (issue #36).
     pub window_frame: Option<WindowFrame>,
+    /// What clicking an event's location does. Absent, it is a map window on
+    /// Omarchy and the default map elsewhere ([`parse_location_click`]).
+    pub location_click: LocationClick,
     /// Whether closing the window quits omacal instead of hiding it.
     ///
     /// **Off by default, and it stays a setting rather than becoming the
@@ -1222,6 +1255,7 @@ fn settings_from_map(
         } else {
             Some(parse_window_frame(get(WINDOW_FRAME_KEY)))
         },
+        location_click: parse_location_click(get(LOCATION_CLICK_KEY), crate::theme::omarchy_theme_dir().is_some()),
         // Same "only a spelling this version writes moves the setting" rule
         // as its three neighbours, and here it is load bearing twice over:
         // absent is every install that predates this setting, and those all
@@ -1481,6 +1515,28 @@ fn parse_window_frame(stored: Option<&str>) -> WindowFrame {
 
 pub(crate) async fn window_frame(pool: &SqlitePool) -> WindowFrame {
     parse_window_frame(read(pool, WINDOW_FRAME_KEY).await.as_deref())
+}
+
+/// The location-click choice. Absent, garbage, or a spelling only a future
+/// version writes: the map window on Omarchy, where it can be made, and the
+/// default map anywhere else. A stored map window off Omarchy is kept as
+/// stored; `crate::maps` opens the default map where the window cannot be
+/// made, so a database moved between machines still means what it said.
+fn parse_location_click(stored: Option<&str>, omarchy: bool) -> LocationClick {
+    match stored {
+        Some("map-window") => LocationClick::MapWindow,
+        Some("map-app") => LocationClick::MapApp,
+        Some("copy") => LocationClick::Copy,
+        _ if omarchy => LocationClick::MapWindow,
+        _ => LocationClick::MapApp,
+    }
+}
+
+pub(crate) async fn location_click(pool: &SqlitePool) -> LocationClick {
+    parse_location_click(
+        read(pool, LOCATION_CLICK_KEY).await.as_deref(),
+        crate::theme::omarchy_theme_dir().is_some(),
+    )
 }
 
 /// Whether closing the window should quit (issue #26), named for
@@ -1849,6 +1905,9 @@ pub enum Setting {
     UseOmarchyFont(bool),
     /// Applied live; the frame is the compositor's or GTK's to draw.
     WindowFrame(WindowFrame),
+    /// Nothing for [`apply`] to do: the popover reads it at the click, and the
+    /// backend reads the row again in `open_location`.
+    LocationClick(LocationClick),
     /// Also stored in [`AppState::quit_on_close`], a mirror of the row:
     /// `CloseRequested` is synchronous and cannot await a query. Seeded from
     /// the row at startup, so a crash between the two writes heals.
@@ -2073,6 +2132,7 @@ pub(crate) async fn store(pool: &SqlitePool, setting: &Setting) -> Result<(), Se
         }
         S::UseOmarchyFont(on) => write(pool, USE_OMARCHY_FONT_KEY, flag(*on)).await?,
         S::WindowFrame(frame) => write(pool, WINDOW_FRAME_KEY, frame.as_str()).await?,
+        S::LocationClick(choice) => write(pool, LOCATION_CLICK_KEY, choice.as_str()).await?,
         S::QuitOnClose(on) => write(pool, QUIT_ON_CLOSE_KEY, flag(*on)).await?,
         // The answer and the fact of having answered, in one write: whatever
         // the mode, the first-run card has been answered.
@@ -2695,6 +2755,32 @@ mod tests {
                 WindowFrame::Auto,
                 "{stored:?} is not a spelling this version writes",
             );
+        }
+    }
+
+    /// Every spelling this version writes comes back, from the wire's own
+    /// shape; anything else is the desktop's default, which is the map window
+    /// only on Omarchy.
+    #[tokio::test]
+    async fn the_location_click_round_trips_and_defaults_by_desktop() {
+        let p = pool().await;
+        for (wire, choice) in [
+            ("map-window", LocationClick::MapWindow),
+            ("map-app", LocationClick::MapApp),
+            ("copy", LocationClick::Copy),
+        ] {
+            let setting: Setting = serde_json::from_value(serde_json::json!({"key": "locationClick", "value": wire})).unwrap();
+            store(&p, &setting).await.unwrap();
+            assert_eq!(read(&p, LOCATION_CLICK_KEY).await.as_deref(), Some(wire));
+            assert_eq!(location_click(&p).await, choice);
+            for omarchy in [true, false] {
+                assert_eq!(parse_location_click(Some(wire), omarchy), choice, "a stored choice ignores the desktop");
+            }
+        }
+        assert!(serde_json::from_value::<Setting>(serde_json::json!({"key": "locationClick", "value": "browser"})).is_err());
+        for stored in [None, Some(""), Some("Copy"), Some("map"), Some("🗺")] {
+            assert_eq!(parse_location_click(stored, true), LocationClick::MapWindow, "{stored:?} on Omarchy");
+            assert_eq!(parse_location_click(stored, false), LocationClick::MapApp, "{stored:?} elsewhere");
         }
     }
 

@@ -18,7 +18,7 @@
   import {
     getSettings, setSetting, setDisplayTimezone, setWeatherLocation, listTimezones,
     minutesOf, msOfMinutes, DEFAULT_VIEW_OPTIONS, START_ON_LOGIN_OPTIONS, HISTORY_SPAN_OPTIONS,
-    APPEARANCE_OPTIONS, WINDOW_FRAME_OPTIONS, type DefaultViewChoice, type AppSettings,
+    APPEARANCE_OPTIONS, WINDOW_FRAME_OPTIONS, locationClickOptions, type LocationClick, type DefaultViewChoice, type AppSettings,
     type Appearance, type HistorySpan, type StartOnLogin, type WeekViewDays, type WindowFrame,
   } from './settings';
   import { formatClock, type TimeFormat } from './timefmt';
@@ -1045,6 +1045,24 @@
     }
   }
 
+  async function saveLocationClick(choice: LocationClick) {
+    note = null;
+    try {
+      settings = await setSetting('locationClick', choice);
+      onsettingschange?.(settings);
+    } catch (e) {
+      note = { text: String(e), kind: 'error' };
+      settings = settings ? { ...settings } : null;
+    }
+  }
+
+  /** The row's value: a map window stored where none is offered (a database
+   *  moved from Omarchy) opens the default map, so that is what it shows. */
+  const locationClickShown = $derived.by((): LocationClick => {
+    const c = settings?.locationClick ?? 'map-app';
+    return c === 'map-window' && settings?.desktop !== 'omarchy' ? 'map-app' : c;
+  });
+
   async function toggleQuitOnClose(on: boolean) {
     note = null;
     try {
@@ -1332,6 +1350,31 @@
       <p class="hint">
         Used when a new event has a start time but no end time selected yet.
         Dragging a range still uses the range you chose.
+      </p>
+
+      <div class="row">
+        <label class="lab" for="location-click">Clicking a location</label>
+        <div class="inline">
+          <select
+            id="location-click"
+            disabled={!settings}
+            value={locationClickShown}
+            onchange={(e) => saveLocationClick((e.currentTarget as HTMLSelectElement).value as LocationClick)}
+          >
+            {#each locationClickOptions(settings?.desktop ?? 'linux') as [id, label] (id)}
+              <option value={id}>{label}</option>
+            {/each}
+          </select>
+        </div>
+      </div>
+      <p class="hint">
+        In an event's details.
+        {#if settings?.desktop === 'omarchy'}A map window floats over the calendar, a quarter of the screen,
+          on the web map your desktop opens map links with.
+        {:else if settings?.desktop === 'macos'}Apple Maps opens at the place.
+        {:else}The default map is whatever opens map links on this desktop, or
+          OpenStreetMap in your browser when nothing does.{/if}
+        Right-click a location to open it on a map or copy it, whichever a click does.
       </p>
 
       <div class="row section-start">

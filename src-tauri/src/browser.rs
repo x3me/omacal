@@ -155,7 +155,7 @@ const LAUNCHER_POLL: Duration = Duration::from_millis(10);
 /// and is left to it — reaped on a detached thread rather than waited on, so
 /// a browser session that outlives the sign-in does not leave a zombie behind
 /// for the life of the app.
-fn launch(cmd: &mut Command) -> std::io::Result<()> {
+pub(crate) fn launch(cmd: &mut Command) -> std::io::Result<()> {
     let mut child = cmd.spawn()?;
     let started = Instant::now();
     loop {
@@ -320,9 +320,70 @@ fn open_macos_notification_settings_with(
     open(MACOS_NOTIFICATION_SETTINGS_URI)
 }
 
+/// A command for a program this process runs on the desktop's behalf, with
+/// this process's own environment taken back out of it: the AppImage's
+/// ([`sanitize`]) and the zone OmaCal set for itself ([`drop_own_tz`]). For
+/// `maps`, which asks `xdg-mime` and `hyprctl` and starts the browser itself.
+pub(crate) fn desktop_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    if let Some(dir) = std::env::var_os("APPDIR") {
+        sanitize(&mut cmd, &dir);
+    }
+    drop_own_tz(&mut cmd, std::env::var_os(crate::TZ_MARKER).is_some());
+    cmd
+}
+
+/// Opens a map link `maps` built for a place: `geo:` for the desktop's map,
+/// `maps:` for Apple Maps.
+///
+/// Kept apart from [`open_external`] for `open_macos_notification_settings`'s
+/// reason: its web-only guard is what stands between an event's own data and
+/// the system opener, and admitting `geo:` there would admit it for every
+/// link in a description. Here only the two prefixes `maps` writes pass, and
+/// what follows them is the place, percent-encoded by `maps` itself.
+pub(crate) fn open_map_link(link: &str) -> std::io::Result<()> {
+    open_map_link_with(link, &open_one)
+}
+
+fn open_map_link_with(link: &str, open: &dyn Fn(&str) -> std::io::Result<()>) -> std::io::Result<()> {
+    let ours = ["geo:0,0?q=", "maps://?q="].iter().any(|p| {
+        link.strip_prefix(p).is_some_and(|q| {
+            !q.is_empty() && q.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%,/".contains(&b))
+        })
+    });
+    if !ours {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a map link"));
+    }
+    open(link)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_map_link_maps_wrote_reaches_the_opener() {
+        let opened = std::cell::RefCell::new(Vec::<String>::new());
+        let record = |u: &str| {
+            opened.borrow_mut().push(u.to_string());
+            Ok(())
+        };
+        for link in ["geo:0,0?q=Harbour%20Hall,%2012%20Quay%20St", "maps://?q=Pier%204"] {
+            open_map_link_with(link, &record).unwrap();
+        }
+        for link in [
+            "file:///etc/passwd",
+            "geo:0,0?q=",
+            "geo:0,0?q=a b",
+            "geo:0,0?q=a&z=1",
+            "https://maps.example/?q=a",
+            "maps://?q=a\nb",
+            "xgeo:0,0?q=a",
+        ] {
+            assert!(open_map_link_with(link, &record).is_err(), "{link}");
+        }
+        assert_eq!(*opened.borrow(), vec!["geo:0,0?q=Harbour%20Hall,%2012%20Quay%20St", "maps://?q=Pier%204"]);
+    }
 
     #[test]
     fn notification_settings_uri_opens_only_on_macos() {
