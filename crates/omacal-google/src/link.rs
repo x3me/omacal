@@ -7,7 +7,7 @@
 //!
 //! The link is `https://www.google.com/calendar/event?eid=` followed by
 //! unpadded URL-safe base64 of `"{event id} {calendar id}"`, where the
-//! calendar id is shortened for Google's own calendar domains (see
+//! calendar id is shortened for Google's own domains (see
 //! [`calendar_part`]). Checked against `htmlLink` values the API returned
 //! for a user's primary calendar, a group calendar, a subscribed iCal
 //! calendar and Google's holiday calendar, and the occurrence ids
@@ -21,10 +21,15 @@ use base64::Engine;
 
 const EVENT_URL: &str = "https://www.google.com/calendar/event?eid=";
 
-/// Google's own calendar domains and the letter its links shorten each to.
-/// A calendar outside them (a person's address, a Workspace domain) is
-/// written out in full, as Google writes it.
+/// Google's own domains and the letter its links shorten each to. A calendar
+/// outside them (a person's address on a Workspace domain) is written out in
+/// full, as Google writes it.
+///
+/// `@gmail.com` is read off links people published: of the 18 found on GitHub
+/// for a Gmail calendar (2026-12-27), every one ends in `@m` and none spells
+/// the address out.
 const SHORT_DOMAINS: &[(&str, &str)] = &[
+    ("@gmail.com", "@m"),
     ("@group.calendar.google.com", "@g"),
     ("@group.v.calendar.google.com", "@v"),
     ("@import.calendar.google.com", "@i"),
@@ -95,6 +100,7 @@ mod tests {
         assert_eq!(calendar_part("team.example_abc123@group.calendar.google.com"), "team.example_abc123@g");
         assert_eq!(calendar_part("en.usa#holiday@group.v.calendar.google.com"), "en.usa#holiday@v");
         assert_eq!(calendar_part("abc123@import.calendar.google.com"), "abc123@i");
+        assert_eq!(calendar_part("ana@gmail.com"), "ana@m");
         assert_eq!(calendar_part("ana@example.com"), "ana@example.com");
         // Only a whole trailing domain: one that merely contains it is
         // somebody's address.
