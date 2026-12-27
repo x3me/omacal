@@ -26,6 +26,9 @@
 //!   plan says so per event.
 //! - An event whose **UID is already in the database** is skipped, so the
 //!   same file imported twice does not double anything.
+//! - A file that is a **message about a meeting** (its `METHOD`: a proposed
+//!   new time, a reply, a cancellation) holds no event to add. A proposed
+//!   time is [`crate::proposal`]'s, which moves the meeting instead.
 //!
 //! Everything the plan does import goes through `events::create_event_body`,
 //! the path the window and the CLI already write through. No second write
@@ -76,6 +79,10 @@ pub const SKIP_ALREADY_HERE: &str = "already in this calendar";
 pub const SKIP_UNEXPRESSIBLE_REPEAT: &str =
     "repeats in a way this version cannot store; import it from the app that wrote it";
 pub const SKIP_NO_START: &str = "no usable start time";
+/// A guest's proposed new time ([`crate::proposal`]).
+pub const SKIP_A_PROPOSAL: &str = "a proposed new time for a meeting, not an event to add";
+/// A guest's answer, a cancellation: a message about a meeting.
+pub const SKIP_A_MESSAGE: &str = "a reply or a cancellation, not an event to add";
 pub const SKIP_AN_OCCURRENCE: &str = "an exception to a series, which cannot be imported on its own";
 
 /// The form's recurrence controls for an event's recurrence lines, when the
@@ -192,11 +199,19 @@ fn repeat_words(c: &crate::write::RecurrenceControls) -> String {
 pub fn plan(src: &str, cal_tz: &str, existing_uids: &[String]) -> Option<Vec<Planned>> {
     let root = ics::parse(src)?;
     let events = ics::events_in(&root);
+    let message = match crate::proposal::method(&root).as_str() {
+        "COUNTER" => Some(SKIP_A_PROPOSAL),
+        "REPLY" | "CANCEL" | "DECLINECOUNTER" | "REFRESH" => Some(SKIP_A_MESSAGE),
+        _ => None,
+    };
     Some(
         events
             .into_iter()
             .map(|ev| {
                 let summary = ev.summary.clone().unwrap_or_else(|| "(no title)".into());
+                if let Some(reason) = message {
+                    return Planned::Skip { summary, reason: reason.into() };
+                }
                 if ev.recurrence_id.is_some() {
                     return Planned::Skip { summary, reason: SKIP_AN_OCCURRENCE.into() };
                 }
@@ -358,6 +373,27 @@ mod tests {
                 dropped_guests: 0,
             }
         );
+    }
+
+    /// **A message about a meeting is not a meeting to add.** The `.ics` on a
+    /// guest's "Proposed new time" email holds the meeting itself at the other
+    /// time, and imported it was a second copy beside the real one. A reply
+    /// and a cancellation are the same mistake. A file with no `METHOD`, a
+    /// published one and an invitation are what they always were.
+    #[test]
+    fn a_file_that_answers_or_changes_a_meeting_is_not_imported_as_one() {
+        let file = |method: &str| {
+            ONE.replace("VERSION:2.0\r\n", &format!("VERSION:2.0\r\n{method}"))
+        };
+        for method in ["COUNTER", "counter ", "REPLY", "CANCEL", "DECLINECOUNTER", "REFRESH"] {
+            let plan = plan(&file(&format!("METHOD:{method}\r\n")), "UTC", &[]).unwrap();
+            let reason = if method.trim().eq_ignore_ascii_case("COUNTER") { SKIP_A_PROPOSAL } else { SKIP_A_MESSAGE };
+            assert_eq!(plan, [Planned::Skip { summary: "Lunch".into(), reason: reason.into() }], "{method}");
+        }
+        for line in ["", "METHOD:PUBLISH\r\n", "METHOD:REQUEST\r\n"] {
+            let plan = plan(&file(line), "UTC", &[]).unwrap();
+            assert!(matches!(plan[..], [Planned::Import { .. }]), "{line:?}: {plan:?}");
+        }
     }
 
     /// The rule as an event in a file, and what the form will be told.
@@ -768,7 +804,7 @@ pub const NO_SUCH_CALENDAR: &str = "that calendar is not here any more";
 /// hundred megabytes of it is a mistake rather than a calendar.
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
-fn read_ics(path: &std::path::Path) -> Result<String, String> {
+pub(crate) fn read_ics(path: &std::path::Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|_| "that file could not be read".to_string())?;
     if meta.len() > MAX_BYTES {
         return Err("that file is too large to import".into());

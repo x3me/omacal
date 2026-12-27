@@ -39,6 +39,7 @@ mod notify_loop;
 #[cfg(target_os = "linux")]
 mod nvidia;
 mod pinch;
+mod proposal;
 mod restart;
 mod resume;
 mod search;
@@ -1967,6 +1968,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             export::export_event,
             event_link::event_link,
+            event_link::open_event_link,
             import::pick_ics_file,
             invites::pending_invites,
             invites::dismiss_invite,
@@ -2003,6 +2005,7 @@ pub fn run() {
             weather::set_weather_location,
             tasks::update_task,
             import::plan_ics_import,
+            proposal::read_ics_proposal,
             import::run_ics_import,
             calendars::get_calendars,
             calendars::set_calendar_selected,

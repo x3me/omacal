@@ -6,6 +6,7 @@ import type { AppStatus } from '../src/lib/status';
 import { dateKey, type DayWeather, type WeatherReport } from '../src/lib/weather';
 import type { Task } from '../src/lib/tasks';
 import type { Calendar } from '../src/lib/calendars';
+import type { Proposal } from '../src/lib/proposal';
 import type { Attendee, EventDetail } from '../src/lib/eventdetail';
 import type { Rect } from '../src/lib/position';
 import { blankValue, valueFromDetail, type EventFormValue } from '../src/lib/eventform';
@@ -2230,6 +2231,53 @@ export const IMPORT_PLANS: Record<string, any[]> = {
   ],
 };
 
+/** Proposed new times, by the name of the file each arrives in, for the
+ *  meetings of the `writable` week: a meeting with a guest, one date of a
+ *  series, and a meeting nobody is emailed about. */
+export const PROPOSALS: Record<string, Proposal> = {
+  invite: {
+    event_id: APP_GUESTS_ID, calendar_id: APP_PRIMARY_CALENDAR_ID, title: 'Client call',
+    start_ms: APP_GUESTS_START, end_ms: APP_GUESTS_START + 30 * 60_000,
+    proposed_start_ms: APP_MON + 2 * 24 * H + 15 * H, proposed_end_ms: APP_MON + 2 * 24 * H + 16 * H,
+    repeats: false, from_name: 'Ana', from_email: 'ana@x.com', from_is_guest: true, mails_guests: true,
+  },
+  // Into the week after, where only `goToDate` shows it.
+  series: {
+    event_id: APP_SERIES_ID, calendar_id: APP_PRIMARY_CALENDAR_ID, title: 'Standup',
+    start_ms: APP_SERIES_OCCURRENCE, end_ms: APP_SERIES_OCCURRENCE + 30 * 60_000,
+    proposed_start_ms: APP_MON + 8 * 24 * H + 11 * H, proposed_end_ms: APP_MON + 8 * 24 * H + 11.5 * H,
+    repeats: true, from_name: null, from_email: 'petya@x.com', from_is_guest: true, mails_guests: true,
+  },
+  caldav: {
+    event_id: APP_ONE_OFF_ID, calendar_id: APP_PRIMARY_CALENDAR_ID, title: 'Board prep',
+    start_ms: APP_ONE_OFF_START, end_ms: APP_ONE_OFF_START + H,
+    proposed_start_ms: APP_ONE_OFF_START + H, proposed_end_ms: APP_ONE_OFF_START + 2 * H,
+    repeats: false, from_name: 'Ana', from_email: 'ana@x.com', from_is_guest: true, mails_guests: false,
+  },
+};
+/** `proposal::NOT_HERE`, word for word. */
+export const PROPOSAL_REFUSED = 'This is a proposed new time for a meeting that is not on your calendars in OmaCal.';
+
+/** `ProposalPanel` alone, for what it says of each. What it hands on is kept
+ *  where a spec can read it, as the import panel's is. */
+const proposalPanel = (patch: Partial<Proposal> = {}) => ({
+  proposal: { ...PROPOSALS.invite, ...patch },
+  onmove: () => { (window as any).__proposalMoved = true; },
+  onclose: () => { (window as any).__proposalClosed = true; },
+});
+export const PROPOSAL_PANEL_FIXTURES = {
+  guest: proposalPanel(),
+  series: proposalPanel(PROPOSALS.series),
+  caldav: proposalPanel(PROPOSALS.caldav),
+  stranger: proposalPanel({ from_name: 'Ana', from_email: 'ana@elsewhere.example', from_is_guest: false }),
+  // Ends the day after it starts, so its end has to say its day.
+  overnight: proposalPanel({ proposed_start_ms: APP_MON + 3 * 24 * H - H, proposed_end_ms: APP_MON + 3 * 24 * H + H }),
+  done: proposalPanel({ start_ms: PROPOSALS.invite.proposed_start_ms, end_ms: PROPOSALS.invite.proposed_end_ms }),
+  long: proposalPanel({
+    from_name: 'Konstantina-Alexandra Papadopoulou-Featherstonehaugh', title: 'Quarterly planning for every region, with the numbers, the plan and the hiring list',
+  }),
+};
+
 /** A file name the way a browser saves an invitation: an id and then the
  *  event's own words, longer than the panel is wide. */
 export const LONG_ICS = 'invite-0b7e2c1a-5d3f-4e8b-9a6c-2f1d4e7b8c90-team-offsite-planning-session-and-dinner-downtown-with-everyone.ics';
@@ -2366,6 +2414,7 @@ export const showAsMonth = (): MonthPayload => {
 export const FIXTURES: Record<string, Record<string, any>> = {
   WeatherPopover: WEATHER_CARD_FIXTURES,
   ImportPanel: IMPORT_PANEL_FIXTURES,
+  ProposalPanel: PROPOSAL_PANEL_FIXTURES,
   WeekGrid: {
     empty: { week: emptyWeek() },
     /* A padded payload (2026-09-03): a week either side of the window, with

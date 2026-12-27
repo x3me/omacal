@@ -26,7 +26,7 @@ import type { TemperatureUnit } from '../../src/lib/temperature';
 import { sliceWeek } from '../../src/lib/weekwindow';
 import {
   labelledWeek, weekLabel, APP_FIVE_MIN_AGO, APP_NOW, APP_SERIES_ID, APP_SERIES_OCCURRENCE,
-  LOCAL_TASK_LIST, TASK_LISTS, TASKS, VISIBILITY_TASKS, TIMED_TASK, MANY_OVERDUE, DONE_HISTORY, IMPORT_PLANS, REPEATING_TASK,
+  LOCAL_TASK_LIST, TASK_LISTS, TASKS, VISIBILITY_TASKS, TIMED_TASK, MANY_OVERDUE, DONE_HISTORY, IMPORT_PLANS, PROPOSALS, PROPOSAL_REFUSED, REPEATING_TASK,
   APP_ONE_OFF_ID, APP_ONE_OFF_START, APP_GUESTS_ID, APP_SOLO_SERIES_ID,
   POPOVER_DETAILS, busyDayMonth,
   appWritableWeek, APP_WRITE_CALENDARS, APP_WEATHER, CREATED_DETAIL, crossZoneWeek,
@@ -1255,6 +1255,11 @@ export function installTauriStub(scenario: string): Harness {
         const { id, startMs } = args as { id: number; startMs: number };
         return `https://www.google.com/calendar/event?eid=test-${id}-${startMs}`;
       }
+      // A browser opened, like `open_link`: a spec asserts it was asked for,
+      // and for which occurrence.
+      case 'open_event_link':
+        if (eventLinkError !== null) throw new Error(eventLinkError);
+        return null;
       case 'pick_ics_file':
         return pickAnswer;
       case 'get_status':
@@ -1822,6 +1827,13 @@ export function installTauriStub(scenario: string): Harness {
       // The tasks panel reads and writes its own rows; the stub keeps them
       // in memory for the life of the page, so a create is visible to the
       // next `list_tasks` exactly as the backend's would be.
+      // Asked of every calendar file first. By name, like the plan below:
+      // one of `PROPOSALS`, a proposal that is refused, or not a proposal.
+      case 'read_ics_proposal': {
+        const name = (args.path as string).split('/').pop()!;
+        if (name === 'elsewhere.ics') throw PROPOSAL_REFUSED;
+        return PROPOSALS[name.replace(/\.ics$/, '')] ?? null;
+      }
       // The import panel's two calls. The plan is fixed per path, so a
       // spec picks a shape by the name it drops.
       case 'plan_ics_import': {

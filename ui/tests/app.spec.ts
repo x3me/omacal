@@ -16,7 +16,7 @@ import {
   APP_ALLDAY_OCCURRENCE, APP_ALLDAY_SERIES_DTSTART,
   XZONE_NOW, XZONE_STORED_START, XZONE_WEEK_START, XZONE_DAY,
   XZONE_DISPLAY_MISREADING,
-  APP_ALLDAY_ID, appWritableWeek, APP_ONE_OFF_ID, POPOVER_DETAILS, appJanuaryMonth, CREATED_DETAIL,
+  APP_ALLDAY_ID, appWritableWeek, APP_ONE_OFF_ID, APP_GUESTS_ID, PROPOSAL_REFUSED, POPOVER_DETAILS, appJanuaryMonth, CREATED_DETAIL,
 } from './fixtures';
 import { NO_CONFIG_ERROR } from './harness/tauri';
 import { APP_CHROME_PX } from './harness/viewbox';
@@ -4462,7 +4462,7 @@ test.describe('App', () => {
     await page.addStyleTag({ content: '.pop { font-family: monospace; }' });
     await block(page, 'Standup').click();
     const own = page.locator('.pop .own button');
-    await expect(own).toHaveText(['Edit', 'Duplicate', 'Export', 'Copy link', 'Delete']);
+    await expect(own).toHaveText(['Edit', 'Duplicate', 'Export', 'Copy link', 'Open in Google', 'Delete']);
     // One line box per label, nothing cut off inside a button, and every
     // button inside the row: the panel clips sideways, so a row that never
     // wraps hides its last buttons past the edge instead of breaking words.
@@ -9079,6 +9079,120 @@ test.describe('dropping a file on the calendar', () => {
     await page.clock.runFor(5_000);
     await expect(toast(page)).toHaveCount(0);
     await expect(lost).toBeVisible();
+  });
+});
+
+/**
+ * A guest's proposed new time. Google tells its own calendar and nobody
+ * else's, so it reaches this app as the file on the email, by whichever of
+ * the three ways a file does. It is shown as a question about the meeting it
+ * is for, and accepting it is the write a drop makes, told to the guests.
+ */
+test.describe('a file that proposes a new time', () => {
+  const H = 3_600_000;
+  const DAY = 24 * H;
+  const panel = (page: Page) => page.getByRole('dialog', { name: 'Proposed new time' });
+  const callsTo = (page: Page, cmd: string): Promise<any[]> => page.evaluate(
+    (c) => (window as any).__harness.calls.filter((call: any) => call.cmd === c).map((call: any) => call.args), cmd);
+  const start = async (page: Page) => {
+    await page.clock.setFixedTime(APP_NOW);
+    await page.goto(app('writable'));
+    await expect(page.locator('.vswitch button')).toHaveCount(5);
+    await expect(page.locator('.ev').first()).toBeVisible();
+  };
+  const drop = (page: Page, file: string) => page.evaluate(
+    (path) => (window as any).__harness.emit('tauri://drag-drop', { paths: [path] }), `/home/u/Downloads/${file}`);
+
+  for (const way of ['dropped', 'opened', 'picked']) {
+    test(`${way}, it asks about the meeting and imports nothing`, async ({ page }) => {
+      await start(page);
+      const path = '/home/u/Downloads/invite.ics';
+      if (way === 'dropped') await drop(page, 'invite.ics');
+      if (way === 'opened') await page.evaluate((p) => (window as any).__harness.emit('open-file', p), path);
+      if (way === 'picked') {
+        await page.evaluate((p) => (window as any).__harness.pickAnswers(p), path);
+        await page.keyboard.press('n');
+        await page.getByRole('dialog', { name: 'New event' }).getByRole('button', { name: 'Import .ics…' }).click();
+        await expect(page.getByRole('dialog', { name: 'New event' })).toHaveCount(0);
+      }
+      await expect(panel(page)).toContainText('Client call');
+      await expect(page.getByRole('dialog', { name: /^Import / })).toHaveCount(0);
+      expect(await callsTo(page, 'plan_ics_import')).toEqual([]);
+      expect(await callsTo(page, 'update_event')).toEqual([]);
+    });
+  }
+
+  test('accepting moves the meeting to the proposed time and tells the guests', async ({ page }) => {
+    await start(page);
+    await drop(page, 'invite.ics');
+    await panel(page).getByRole('button', { name: 'Move and notify guests' }).click();
+    await expect(panel(page)).toHaveCount(0);
+    await expect.poll(() => callsTo(page, 'update_event')).toHaveLength(1);
+    const [args] = await callsTo(page, 'update_event');
+    expect(args).toMatchObject({
+      id: APP_GUESTS_ID, scope: 'all', occurrenceStartMs: APP_MON + DAY + 10 * H, sendUpdates: 'all',
+      fields: { when: { kind: 'timed', startMs: APP_MON + 2 * DAY + 15 * H, endMs: APP_MON + 2 * DAY + 16 * H } },
+    });
+  });
+
+  test('accepting for a series moves that date alone, and shows the week it went to', async ({ page }) => {
+    await start(page);
+    await drop(page, 'series.ics');
+    await panel(page).getByRole('button', { name: 'Move and notify guests' }).click();
+    await expect.poll(() => callsTo(page, 'update_event')).toHaveLength(1);
+    expect((await callsTo(page, 'update_event'))[0]).toMatchObject({
+      id: APP_SERIES_ID, scope: 'this', occurrenceStartMs: APP_SERIES_OCCURRENCE, sendUpdates: 'all',
+      fields: { when: { startMs: APP_MON + 8 * DAY + 11 * H, endMs: APP_MON + 8 * DAY + 11.5 * H } },
+    });
+    await expect(page.locator('h1')).toHaveText('February 2024');
+  });
+
+  test('where nobody is emailed, the move asks for no email', async ({ page }) => {
+    await start(page);
+    await drop(page, 'caldav.ics');
+    await panel(page).getByRole('button', { name: 'Move meeting' }).click();
+    await expect.poll(() => callsTo(page, 'update_event')).toHaveLength(1);
+    expect((await callsTo(page, 'update_event'))[0]).toMatchObject({ id: APP_ONE_OFF_ID, sendUpdates: 'none' });
+  });
+
+  test('keeping the current time writes nothing', async ({ page }) => {
+    await start(page);
+    await drop(page, 'invite.ics');
+    await panel(page).getByRole('button', { name: 'Keep current time' }).click();
+    await expect(panel(page)).toHaveCount(0);
+    expect(await callsTo(page, 'update_event')).toEqual([]);
+  });
+
+  /** Refused by the backend in words for the user: said, and no panel of
+   *  either kind, since importing the file would add a second copy. */
+  test('one that cannot be shown says why, and offers no import', async ({ page }) => {
+    await start(page);
+    await drop(page, 'elsewhere.ics');
+    await expect(page.getByText(PROPOSAL_REFUSED)).toBeVisible();
+    await expect(panel(page)).toHaveCount(0);
+    await expect(page.getByRole('dialog', { name: /^Import / })).toHaveCount(0);
+  });
+
+  /** The calendar behind an open question stays where it is, for a key and
+   *  for a wheel. Month, whose wheel pages. */
+  test('the month does not turn behind the panel', async ({ page }) => {
+    await start(page);
+    await page.keyboard.press('3');
+    await expect(page.locator('h1')).toHaveText('January 2024');
+    await drop(page, 'invite.ics');
+    await expect(panel(page)).toBeVisible();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('n');
+    const wheel = () => page.locator('.view').dispatchEvent('wheel', { deltaY: 120, cancelable: true });
+    await wheel();
+    await expect(page.locator('h1')).toHaveText('January 2024');
+    await expect(page.getByRole('dialog', { name: 'New event' })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toHaveCount(0);
+    await expect(page.locator('h1')).toHaveText('January 2024');
+    // The question answered, the same wheel turns it.
+    await wheel();
+    await expect(page.locator('h1')).toHaveText('February 2024');
   });
 });
 

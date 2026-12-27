@@ -101,6 +101,15 @@ const SAFE_EXACT: &[&str] = &[
     // src-tauri/src/event_link.rs — a link asked for on a calendar that has
     // none (CalDAV, or the demo). Fixed literal, no interpolation.
     crate::event_link::NO_EVENT_LINK,
+    crate::event_link::NO_EVENT_PAGE,
+    // src-tauri/src/proposal.rs — why a guest's proposed time cannot be shown
+    // beside its meeting. Fixed literals, nothing of the file's in them.
+    crate::proposal::UNREADABLE,
+    crate::proposal::NOT_HERE,
+    crate::proposal::NOT_YOURS,
+    crate::proposal::DATE_GONE,
+    crate::proposal::WHOLE_SERIES,
+    crate::proposal::ALL_DAY,
     // src-tauri/src/events.rs — `CREATED_NOT_STORED`, raised only after
     // Google's insert succeeded. Fixed literal, no interpolation. This one
     // MUST reach the user verbatim: swallowed into the opaque fallback it
@@ -683,6 +692,15 @@ mod tests {
             // Checked against the same rule: a fixed literal `bail!`ed by
             // `event_link_impl` before anything is read from the calendar.
             crate::event_link::NO_EVENT_LINK,
+            crate::event_link::NO_EVENT_PAGE,
+            // Checked against the same rule: `proposal::read`'s refusals are
+            // fixed literals, and the file they are about is not in them.
+            crate::proposal::UNREADABLE,
+            crate::proposal::NOT_HERE,
+            crate::proposal::NOT_YOURS,
+            crate::proposal::DATE_GONE,
+            crate::proposal::WHOLE_SERIES,
+            crate::proposal::ALL_DAY,
             // A task move's outcomes short of a move: fixed literals, the
             // causes logged in `tasks::move_resource`, no context added.
             crate::tasks::TASK_NOT_MOVED,

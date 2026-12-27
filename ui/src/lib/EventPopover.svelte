@@ -5,7 +5,7 @@
   import { meetingUrl } from './location';
   import type { EventCopy } from './api';
   import { calendarInk, type Calendar } from './calendars';
-  import { eventLink, exportEvent, openConference, openLink, openLocation } from './api';
+  import { eventLink, exportEvent, openConference, openEventLink, openLink, openLocation } from './api';
   import { locationClick } from './locationclick.svelte';
   import { clockFormat } from './clock.svelte';
   import { formatClock, secondClock } from './timefmt';
@@ -653,6 +653,17 @@
     return () => { live = false; };
   });
 
+  /** The same occurrence's page, in the browser: for what Google shows there
+   *  and tells nobody else, a guest's proposed new time above all. */
+  async function openWebPage() {
+    note = null;
+    try {
+      await openEventLink(detail.id, occurrenceStartMs);
+    } catch (e) {
+      note = { text: String(e), kind: 'error' };
+    }
+  }
+
   async function copyWebLink() {
     if (!webLink) {
       if (webLinkError) note = { text: webLinkError, kind: 'error' };
@@ -1010,7 +1021,9 @@
     {#if detail.has_web_link}<button onclick={copyWebLink} disabled={!webLink && !webLinkError}
         aria-label="Copy link to this event"
         title="Copy Google Calendar's link to this event. It opens for the event's guests and anyone who can see this calendar."
-        data-copy-label="event link" data-copy-value={webLink ?? undefined}>Copy link</button>{/if}
+        data-copy-label="event link" data-copy-value={webLink ?? undefined}>Copy link</button>
+      <button onclick={openWebPage} aria-label="Open in Google Calendar"
+        title="Open this event in Google Calendar, which also shows new times its guests propose.">Open in Google</button>{/if}
     {#if detail.can_edit && !locked}<button onclick={ondelete}>Delete</button>{/if}
     <!-- Not gated on `can_edit`: hiding writes nothing to the calendar, so an
          invitation on a calendar OmaCal cannot write to hides as well. -->

@@ -6,6 +6,7 @@ import {
   MON, MONTH_2026_NOW, POPOVER_DETAILS, POPOVER_REFRESHED_DETAIL, SHARE_OCCURRENCE_START,
   TRIP_END_DATE, TRIP_FIRST_DAY, TRIP_LAST_DAY, popoverWeekWithResponse, UNBREAKABLE,
   WEEK_NOW, WEEK_NOW_INSIDE, YEAR_2026_NOW,
+  APP_NOW,
 } from './fixtures';
 import { CALENDAR_SYNC_REMOVED, STUB_PREVIEWS } from './harness/tauri';
 
@@ -2825,6 +2826,32 @@ test.describe('EventPopover', () => {
     await copy.click();
     await expect(page.locator('.pop .note.err')).toContainText('That event is no longer here.');
     expect(await page.evaluate(() => (window as any).__fieldCopy ?? null)).toBeNull();
+  });
+
+  /** What Google shows on its own page and tells nobody else, a guest's
+   *  proposed time above all, is one button away: the occurrence that was
+   *  clicked, with the card left as it was. */
+  test('Open in Google opens the clicked occurrence and keeps the card', async ({ page }) => {
+    await page.goto(show('shareable'));
+    await page.getByRole('button', { name: 'Open in Google Calendar' }).click();
+    const calls = await page.evaluate(() => (window as any).__harness.calls);
+    expect(calls.filter((c: any) => c.cmd === 'open_event_link').map((c: any) => c.args))
+      .toEqual([{ id: 91, startMs: SHARE_OCCURRENCE_START }]);
+    await expect(page.locator('.pop')).toBeVisible();
+    await expect(page.locator('.pop .note')).toHaveCount(0);
+  });
+
+  test('a page that would not open says why on the card', async ({ page }) => {
+    await page.addInitScript(() => sessionStorage.setItem('omacal-stub-event-link-error', 'The browser could not be opened.'));
+    await page.goto(show('shareable'));
+    await page.getByRole('button', { name: 'Open in Google Calendar' }).click();
+    await expect(page.locator('.pop .note.err')).toContainText('The browser could not be opened.');
+  });
+
+  test('an event Google has no page for offers no Open in Google', async ({ page }) => {
+    await page.goto(show('standup'));
+    await expect(page.locator('.pop')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Open in Google Calendar' })).toHaveCount(0);
   });
 
   test('copy meeting link is absent when there is no video call', async ({ page }) => {
@@ -7796,6 +7823,108 @@ test.describe('exporting an event', () => {
     await expect(card.getByRole('button', { name: 'Export', exact: true })).toBeVisible();
     await expect(card.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
     await expect(card.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
+  });
+});
+
+/** A guest's proposed new time (`proposal.rs`): both times, and one button for
+ *  each answer. */
+test.describe('the proposed new time panel', () => {
+  const panel = (page: import('@playwright/test').Page) =>
+    page.getByRole('dialog', { name: 'Proposed new time' });
+  const open = async (page: import('@playwright/test').Page, fixture: string) => {
+    await page.clock.setFixedTime(APP_NOW);
+    await page.goto(show('ProposalPanel', fixture));
+    await expect(panel(page)).toBeVisible();
+    return panel(page);
+  };
+  const said = (page: import('@playwright/test').Page) => page.evaluate(() =>
+    ({ moved: (window as any).__proposalMoved ?? false, closed: (window as any).__proposalClosed ?? false }));
+
+  test('shows who proposes, the meeting, and both times', async ({ page }) => {
+    const p = await open(page, 'guest');
+    await expect(p.getByRole('heading')).toHaveText('Ana proposes a new time');
+    await expect(p.locator('.title')).toHaveText('Client call');
+    await expect(p.locator('dd')).toHaveText([
+      'Tue, Jan 30 · 10:00 – 10:30', 'Wed, Jan 31 · 15:00 – 16:00',
+    ]);
+    // Nothing to warn about, and one date is not all there is to say of a
+    // meeting that has only one.
+    await expect(p.locator('.note')).toHaveCount(0);
+    await expect(p.getByText('Only this date moves.')).toHaveCount(0);
+    await expect(p.getByText('Keeping the current time sends nothing to anybody.')).toBeVisible();
+  });
+
+  test('Enter moves the meeting, and the button says the guests are told', async ({ page }) => {
+    const p = await open(page, 'guest');
+    await expect(p.getByRole('button', { name: 'Move and notify guests' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    expect(await said(page)).toEqual({ moved: true, closed: false });
+  });
+
+  for (const way of ['the button', 'Escape', 'a click outside']) {
+    test(`${way} keeps the current time`, async ({ page }) => {
+      const p = await open(page, 'guest');
+      if (way === 'Escape') await page.keyboard.press('Escape');
+      else if (way === 'the button') await p.getByRole('button', { name: 'Keep current time' }).click();
+      else await page.mouse.click(5, 5);
+      expect(await said(page)).toEqual({ moved: false, closed: true });
+    });
+  }
+
+  test('a date of a series says the others stay, and an unnamed guest goes by address', async ({ page }) => {
+    const p = await open(page, 'series');
+    await expect(p.getByRole('heading')).toHaveText('petya@x.com proposes a new time');
+    await expect(p.getByText('Only this date moves. The other dates stay as they are.')).toBeVisible();
+  });
+
+  test('where nobody is emailed, the button does not say anybody is', async ({ page }) => {
+    const p = await open(page, 'caldav');
+    await expect(p.getByRole('button', { name: 'Move meeting' })).toBeFocused();
+    await expect(p.getByText('notify')).toHaveCount(0);
+  });
+
+  test('somebody off the guest list is named by the address the file gives', async ({ page }) => {
+    const p = await open(page, 'stranger');
+    await expect(p.locator('.note')).toHaveText('ana@elsewhere.example is not on this meeting’s guest list.');
+  });
+
+  test('a time that has passed is said to have', async ({ page }) => {
+    const p = await open(page, 'guest');
+    await expect(p.getByText('The proposed time has already passed.')).toHaveCount(0);
+    await page.clock.setFixedTime(APP_NOW + 7 * 24 * 3_600_000);
+    await page.reload();
+    await expect(p.getByText('The proposed time has already passed.')).toBeVisible();
+  });
+
+  test('a meeting past midnight ends on a day of its own', async ({ page }) => {
+    const p = await open(page, 'overnight');
+    await expect(p.locator('dd.new')).toHaveText('Wed, Jan 31 · 23:00 – Thu, Feb 1 · 01:00');
+  });
+
+  test('a meeting already at that time has nothing to move', async ({ page }) => {
+    const p = await open(page, 'done');
+    await expect(p.getByText('The meeting is already at this time.')).toBeVisible();
+    await expect(p.getByRole('button')).toHaveText(['Close']);
+    await page.keyboard.press('Enter');
+    expect(await said(page)).toEqual({ moved: false, closed: true });
+  });
+
+  test('a long name and title stay inside a narrow window', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 500 });
+    const p = await open(page, 'long');
+    const box = (await p.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(360);
+    // Nothing cut off sideways, the buttons above all.
+    for (const part of ['header', '.body', 'footer', 'footer button']) {
+      const cut = await p.locator(part).evaluateAll((els) => els.map((e) => e.scrollWidth - e.clientWidth));
+      expect(cut.every((n) => n <= 0), `${part}: ${cut}`).toBe(true);
+    }
+    for (const b of await p.locator('footer button').all()) {
+      const at = (await b.boundingBox())!;
+      expect(at.x).toBeGreaterThanOrEqual(box.x);
+      expect(at.x + at.width).toBeLessThanOrEqual(box.x + box.width);
+    }
   });
 });
 

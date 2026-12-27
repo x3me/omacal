@@ -68,6 +68,11 @@ export const exportEvent = (id: number, startMs: number, endMs: number) =>
  *  occurrence clicked, not the series. Only for `has_web_link` events. */
 export const eventLink = (id: number, startMs: number) =>
   invoke<string>('event_link', { id, startMs });
+
+/** Opens the same occurrence's page in Google Calendar, in the browser, as
+ *  the account it is on. */
+export const openEventLink = (id: number, startMs: number) =>
+  invoke<null>('open_event_link', { id, startMs });
 export type Placed = { idx: number; column: number; columns: number; top: number; height: number };
 export type Lane = {
   idx: number; lane: number; start_col: number; end_col: number;
