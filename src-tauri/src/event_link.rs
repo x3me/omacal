@@ -8,6 +8,10 @@
 //! Who can open the link is Google's decision, not this app's: the event's
 //! guests, and whoever can see the calendar it is on. Anyone else gets
 //! Google's "could not find the requested event".
+//!
+//! "Open in Google" on the same card opens that page for the user: what
+//! Google Calendar does and its API does not offer (a guest's proposed new
+//! time, proposing one) is there.
 
 use crate::AppState;
 use omacal_store::StoredEvent;
@@ -74,6 +78,37 @@ pub(crate) async fn event_link_impl(state: &AppState, id: i64, start_ms: i64) ->
         anyhow::bail!(NO_EVENT_LINK);
     }
     Ok(link_for(&event, start_ms, &calendar_google_id))
+}
+
+/// The browser did not open. A fixed literal in `errors::SAFE_EXACT`.
+pub(crate) const NO_EVENT_PAGE: &str = "The browser could not be opened.";
+
+/// Opens the occurrence's page in Google Calendar, in the browser.
+#[tauri::command]
+pub(crate) async fn open_event_link(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    start_ms: i64,
+) -> Result<(), String> {
+    let page = event_page(&state, id, start_ms).await.map_err(|e| crate::errors::user_facing(&e))?;
+    crate::browser::open_external(&page).map_err(|e| {
+        tracing::warn!(%e, "open in Google: the browser did not open");
+        NO_EVENT_PAGE.to_string()
+    })
+}
+
+/// The user's own way in to the page: [`event_link_impl`]'s link, naming the
+/// account the calendar is on. A browser signed in to two Google accounts
+/// opens the first otherwise, which may not have the event. Never on the link
+/// "Copy link" hands out, which is for somebody else.
+pub(crate) async fn event_page(state: &AppState, id: i64, start_ms: i64) -> anyhow::Result<String> {
+    let link = event_link_impl(state, id, start_ms).await?;
+    let (_, _, _, account_email, _) = omacal_store::event_for_detail(&state.pool, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!(crate::export::EXPORT_GONE))?;
+    let mut page = tauri::Url::parse(&link)?;
+    page.query_pairs_mut().append_pair("authuser", &account_email);
+    Ok(page.into())
 }
 
 #[cfg(test)]
@@ -156,6 +191,22 @@ mod tests {
         let (pool, id) = seeded("google", "team@group.calendar.google.com").await;
         let link = event_link_impl(&state(pool, false), id, OCCURRENCE).await.unwrap();
         assert_eq!(link, google_link("abc", "team@group.calendar.google.com"));
+    }
+
+    /// The page opens as the account the calendar is on; the link to share
+    /// says nothing about whose it was.
+    #[tokio::test]
+    async fn the_page_names_the_account_and_the_link_to_share_does_not() {
+        let (pool, id) = seeded("google", "team@group.calendar.google.com").await;
+        sqlx::query("UPDATE accounts SET email = 'ana+cal@example.com'").execute(&pool).await.unwrap();
+        let state = state(pool, false);
+        let link = event_link_impl(&state, id, OCCURRENCE).await.unwrap();
+        assert!(!link.contains("ana"), "{link}");
+        assert_eq!(
+            event_page(&state, id, OCCURRENCE).await.unwrap(),
+            format!("{link}&authuser=ana%2Bcal%40example.com"),
+        );
+        assert!(event_page(&state, id + 1, OCCURRENCE).await.is_err());
     }
 
     #[tokio::test]

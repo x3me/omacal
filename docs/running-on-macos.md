@@ -251,11 +251,18 @@ copy* or *Save my copy*, rather than a notify choice that would reach nobody.
 The exception is an event whose organizer ticked "guests can modify" — then
 the change does reach everyone, the panel says that instead, and the notify
 choice is back. To change somebody else's meeting for everyone otherwise, ask
-them, or answer with a proposed time. Deleting is different again: only the
-organizer can delete an event for everyone, so *Remove from my calendar* is
-what a guest gets, and Google tells the organizer you declined. The CLI reads
-the same facts — `events show --json` reports `reach` — and its `update` no
-longer asks for `--notify` on your own copy of somebody else's event.
+them, or propose a new time in Google Calendar: *Open in Google* on the event
+takes you there. Deleting is different again: only the organizer can delete an
+event for everyone, so *Remove from my calendar* is what a guest gets, and
+Google tells the organizer you declined. The CLI reads the same facts —
+`events show --json` reports `reach` — and its `update` no longer asks for
+`--notify` on your own copy of somebody else's event.
+
+When a guest proposes a new time for a meeting of yours, Google shows it in its
+own calendar and in an email, and tells other apps nothing. The email carries a
+file, `invite.ics`: drop it on the omacal window, or open it with omacal. You
+see the time now beside the time proposed, and one button moves the meeting and
+notifies the guests. Keeping the current time sends nothing.
 
 Two rules the form enforces rather than letting Google refuse them: the
 organizer cannot be removed, and an address that is not an address is refused

@@ -12,6 +12,7 @@ import CalendarPopover from '../../src/lib/CalendarPopover.svelte';
 import EventPopover from '../../src/lib/EventPopover.svelte';
 import WeatherPopover from '../../src/lib/WeatherPopover.svelte';
 import ImportPanel from '../../src/lib/ImportPanel.svelte';
+import ProposalPanel from '../../src/lib/ProposalPanel.svelte';
 import EventForm from '../../src/lib/EventForm.svelte';
 import DeleteConfirm from '../../src/lib/DeleteConfirm.svelte';
 import * as responses from '../../src/lib/responses.svelte';
@@ -99,7 +100,7 @@ if (name === 'App') {
 
 const COMPONENTS: Record<string, any> = {
   WeekGrid, MonthGrid, YearGrid, BigYearRibbon, Filmstrip, EventBlock, AllDayBand, Header,
-  CalendarPopover, EventPopover, EventForm, DeleteConfirm, WeatherPopover, ImportPanel,
+  CalendarPopover, EventPopover, EventForm, DeleteConfirm, WeatherPopover, ImportPanel, ProposalPanel,
 };
 const target = document.getElementById('app')!;
 

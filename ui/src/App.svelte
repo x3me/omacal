@@ -27,6 +27,8 @@
   import { dateKey, freshness, getWeather, weatherByDate, type DayWeather, type WeatherReport } from './lib/weather';
   import WeatherPopover from './lib/WeatherPopover.svelte';
   import ImportPanel from './lib/ImportPanel.svelte';
+  import ProposalPanel from './lib/ProposalPanel.svelte';
+  import { readIcsProposal, type Proposal } from './lib/proposal';
   import Toast, { type ToastNews } from './lib/Toast.svelte';
   import { pickIcsFile } from './lib/importics';
   import TasksSidebar from './lib/TasksSidebar.svelte';
@@ -511,13 +513,26 @@
    *  drag events, which is why this listens for the runtime's own event and
    *  not for `ondrop`. */
   let importPath = $state<string | null>(null);
+  /** A guest's proposed new time, out of such a file; null for none. */
+  let proposal = $state<Proposal | null>(null);
+  /** Every calendar file the app is given, however it came: the one a guest's
+   *  "Proposed new time" email carries is a question about a meeting already
+   *  here, and any other is an import. */
+  async function openIcs(path: string) {
+    try {
+      proposal = await readIcsProposal(path);
+      importPath = proposal ? null : path;
+    } catch (e) {
+      writeError = String(e);
+    }
+  }
   // The desktop opened us with a calendar file — being its default calendar
   // app (#76). The same panel a drop opens, from the same state: a
   // double-click is a request to *look* at a file, and an import writes many
   // events at once, so the preview shows every time and nothing is written
   // until it is confirmed.
   $effect(() => {
-    const un = listen<string>('open-file', (e) => { importPath = e.payload; });
+    const un = listen<string>('open-file', (e) => { void openIcs(e.payload); });
     return () => { un.then((f) => f()); };
   });
   $effect(() => {
@@ -527,7 +542,7 @@
       // refused: a dialog nobody asked for is worse than nothing happening.
       const paths = e.payload?.paths ?? [];
       const ics = paths.filter(isIcs);
-      if (paths.length === 1 && ics.length === 1) importPath = ics[0];
+      if (paths.length === 1 && ics.length === 1) void openIcs(ics[0]);
     });
     return () => { un.then((f) => f()); };
   });
@@ -566,7 +581,7 @@
       const path = await pickIcsFile();
       if (path === null) return;
       form = null;
-      importPath = path;
+      await openIcs(path);
     } catch (e) {
       error = String(e);
     }
@@ -1696,7 +1711,7 @@
   function pagingBlocked(): boolean {
     return form !== null || pendingDelete !== null || searchOpen || quickAdd !== null
       || helpOpen || paletteOpen || settingsOpen || pickerOpen || gridDetail !== null
-      || pendingEventMove !== null || importPath !== null;
+      || pendingEventMove !== null || importPath !== null || proposal !== null;
   }
 
   /** The action for the view container: one set of listeners, live for Month
@@ -2629,8 +2644,33 @@
     pendingMove = { event, span, detail, anchor, hold };
   }
 
+  /** The guest's time, accepted: the write a drop makes, told to the guests,
+   *  and the calendar on the day it went to. */
+  function acceptProposal() {
+    if (!proposal) return;
+    const p = proposal;
+    proposal = null;
+    error = null; writeError = null;
+    const event = {
+      id: p.event_id, calendar_id: p.calendar_id, title: p.title ?? '(no title)',
+      start_ms: p.start_ms, end_ms: p.end_ms,
+    };
+    const span = { startMs: p.proposed_start_ms, endMs: p.proposed_end_ms };
+    const scope: Scope = p.repeats ? 'this' : 'all';
+    commitMove(event, span, { scope, sendUpdates: p.mails_guests ? 'all' : 'none' },
+      holdChange(moveChange(event, span, scope)));
+    goToDate(p.proposed_start_ms);
+  }
+
+  /** What a move needs to know of the event: a block on the grid has it, and
+   *  so does a proposal read from a file. */
+  type MovedEvent = {
+    id: UiEvent['id']; calendar_id?: UiEvent['calendar_id']; title: UiEvent['title'];
+    start_ms: UiEvent['start_ms']; end_ms: UiEvent['end_ms'];
+  };
+
   /** The change a drop makes, for the overlay to draw. */
-  function moveChange(event: UiEvent, span: { startMs: number; endMs: number }, scope: Scope): PendingChange {
+  function moveChange(event: MovedEvent, span: { startMs: number; endMs: number }, scope: Scope): PendingChange {
     return { kind: 'move', id: event.id, occurrenceStartMs: event.start_ms, scope, startMs: span.startMs, endMs: span.endMs };
   }
 
@@ -2638,15 +2678,16 @@
    * The write behind a drop, once there is an answer.
    *
    * `sendUpdates` arrives from the caller and is **never chosen here**: an
-   * unasked drop passes `'none'` above, and the only other caller is the
-   * dialog's own confirm. That is what makes `MoveConfirm`'s "Move and notify
-   * guests" button the one place in this path where `'all'` can come from.
+   * unasked drop passes `'none'` above, and the other callers are a dialog's
+   * own confirm. That is what makes a "Move and notify guests" button,
+   * `MoveConfirm`'s or `ProposalPanel`'s, the only place in this path where
+   * `'all'` can come from.
    *
    * Since 2026-10-09 it does not wait: the drop is already drawn where it
    * landed (`pending.svelte.ts`), and the write runs in the queue behind it.
    */
   function commitMove(
-    event: UiEvent,
+    event: MovedEvent,
     span: { startMs: number; endMs: number },
     choice: { scope: Scope; sendUpdates: SendUpdates },
     hold: symbol,
@@ -3231,6 +3272,10 @@
     onclose={() => (importPath = null)}
     onimported={importDone}
   />
+{/if}
+
+{#if proposal}
+  <ProposalPanel {proposal} onmove={acceptProposal} onclose={() => (proposal = null)} />
 {/if}
 
 <Toast news={toast} ondone={() => (toast = null)} />
