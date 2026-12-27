@@ -411,7 +411,7 @@ test.describe('quick event natural language', () => {
       'Glance at Ana’s draft', 'Have a stab at the crossword', 'Get better at chess',
       'Be the best at darts', 'Get amazed at magic', 'Act surprised at the cake', 'Poke at the prototype',
       'Chip away at the backlog', 'Staring at the ceiling',
-      'Bring at least 5 chairs', 'Review accounts at risk', 'Call mom at lunch',
+      'Bring at least 5 chairs', 'Review accounts at risk', 'Call mom at lunch', 'Dinner at Dawn',
       'Tidy up at the end of the day',
     ]) {
       const parsed = parseQuickEvent(`${line} 3pm`, context());
@@ -443,13 +443,122 @@ test.describe('quick event natural language', () => {
       ['Final look, at HQ', 'Final look', 'HQ'],
       ['Dinner with the stars at HQ', 'Dinner with the stars', 'HQ'],
       ['Review action points at HQ', 'Review action points', 'HQ'],
-      ['Dinner at Dawn', 'Dinner', 'Dawn'],
       ['Snack at lunch counter', 'Snack', 'lunch counter'],
       ['Picnic at the end of the pier', 'Picnic', 'the end of the pier'],
       ['Open house look at 100 Main St', 'Open house look', '100 Main St'],
       ['Final look located at HQ', 'Final look', 'HQ'],
     ]) {
       const parsed = parseQuickEvent(`${line} 3pm`, context());
+      expect(parsed.errors, line).toEqual([]);
+      expect(parsed.value.title, line).toBe(title);
+      expect(parsed.value.location, line).toBe(place);
+    }
+  });
+
+  // Whether “at 8 …” is a time or a house number is told by the number and by
+  // the words after it, and never by capitals: each line reads the same as
+  // typed, in lowercase and in capitals. [line, start or null, place]
+  const asTyped = [(l: string) => l, (l: string) => l.toLowerCase(), (l: string) => l.toUpperCase()];
+  const readsAs = (rows: [string, string | null, string][]) => {
+    for (const [typed, start, place] of rows) {
+      for (const recase of asTyped) {
+        const line = recase(typed);
+        const parsed = parseQuickEvent(line, context());
+        expect(parsed.errors, line).toEqual([]);
+        expect(parsed.explicitTime ? parsed.value.start : null, line).toBe(start);
+        expect(parsed.value.location, line).toBe(recase(place));
+      }
+    }
+  };
+
+  test('an hour with a street word somewhere after it is still the hour', () => {
+    readsAs([
+      ['Dinner at 8 road trip planning', '08:00', ''],
+      ['Call at 4 with Court clerk', '16:00', ''],
+      ['Meeting at 3 in court', '15:00', ''],
+      ['Pickup at 5 from the terrace', '17:00', ''],
+      ['Call Ana at 5 about the new road', '17:00', ''],
+      ['Training at 9 Drive safely', '09:00', ''],
+      ['Call at 5 Ana about Main Street', '17:00', ''],
+      ['Call at 4 West Coast sync', '16:00', ''],
+      ['Demo at 9 North Star launch', '09:00', ''],
+      ['Prep at 4 Supreme Court brief', '16:00', ''],
+      ['Call at 11 Market Place team', '11:00', ''],
+      ['Standup at 930 road map review', '09:30', ''],
+      ['Sync at 930 w Ana', '09:30', ''],
+      ['Podcast at 2 long road ahead', '14:00', ''],
+      ['Train at 1447 to Denver', '14:47', ''],
+      ['Meet at 5 and drive to Main Street', '17:00', ''],
+      ['Lunch at 8ish Main Street', '08:00', ''],
+    ]);
+  });
+
+  test('a house number is the place, however it is typed', () => {
+    readsAs([
+      ['Tour at 10 Downing Street', null, '10 Downing Street'],
+      ['Pickup at 100 Main St', null, '100 Main St'],
+      ['Dinner at 8 Court St', null, '8 Court St'],
+      ['Dinner at 8 Old Court St', null, '8 Old Court St'],
+      ['Meeting at 10 Main Street Boston, MA 02110', null, '10 Main Street Boston, MA 02110'],
+      ['Closing at 88 Pine Street Suite 200', null, '88 Pine Street Suite 200'],
+      ['Meeting at 12 Oak Ave Apt 4', null, '12 Oak Ave Apt 4'],
+      ['Meeting at 100 Main St Springfield', null, '100 Main St Springfield'],
+      ['Meeting at 9 Main Place, Springfield, IL 62701', null, '9 Main Place, Springfield, IL 62701'],
+      ['Visit at 1 Hacker Way, Menlo Park', null, '1 Hacker Way, Menlo Park'],
+      ['Meeting at 500 W Madison', null, '500 W Madison'],
+      ['Checkup at 450 Sutter Dr', null, '450 Sutter Dr'],
+      ['Open house at 742 Evergreen Terrace', null, '742 Evergreen Terrace'],
+      ['Dinner at 1234 Broadway', null, '1234 Broadway'],
+      ['Pickup at 10 Main St tomorrow 3pm', '15:00', '10 Main St'],
+      ['Tour 2pm at 1 Hacker Way', '14:00', '1 Hacker Way'],
+    ]);
+  });
+
+  test('with two bare numbers, the likelier clock is the start', () => {
+    readsAs([
+      ['Dinner at 8 at 100 Main St', '08:00', '100 Main St'],
+      ['Dinner at 100 Main Street at 8', '08:00', '100 Main Street'],
+      ['Dinner at 100 Main at 6', '18:00', '100 Main'],
+      ['Dentist at 742 Evergreen Terrace at 3', '15:00', '742 Evergreen Terrace'],
+    ]);
+  });
+
+  test('a street named with an ordinal or “ST” is not a date or a pair of days', () => {
+    readsAs([
+      ['Dinner at 230 5th Ave', null, '230 5th Ave'],
+      ['Appraisal at 915 N 5th Street', null, '915 N 5th Street'],
+    ]);
+    for (const line of ['Dinner at 230 5th Ave', 'DINNER AT 100 MAIN ST']) {
+      const parsed = parseQuickEvent(line, context());
+      expect(parsed.explicitDate, line).toBe(false);
+      expect(parsed.value.repeat, line).toBe('never');
+    }
+    // Which both still are anywhere else.
+    expect(parseQuickEvent('Dinner on the 5th 7pm', context()).explicitDate).toBe(true);
+    expect(parseQuickEvent('Yoga ST at 9am', context()).value.weeklyDays).toEqual(['SU', 'TU']);
+  });
+
+  test('a number that could have been either says how it was read', () => {
+    const notes = (line: string) => parseQuickEvent(line, context()).warnings;
+    // “Drive”, “Court” and “Way” are everyday words, so this is a time.
+    expect(notes('Party at 4 Privet Drive'))
+      .toEqual(['Read “at 4” as 16:00. If it is an address, say the time as well.']);
+    expect(notes('Tour at 10 Downing Street'))
+      .toEqual(['Read “10 Downing Street” as the place, so no start time is set.']);
+    // Nothing to say once the line has a time, or where only one reading fits.
+    expect(notes('Party 6pm at 4 Privet Drive')).toEqual([]);
+    expect(notes('Tour 3pm at 10 Downing Street')).toEqual([]);
+    expect(notes('Dinner at 2029 Rink')).toEqual([]);
+    expect(notes('Tour located at 10 Downing Street')).toEqual([]);
+  });
+
+  test('“with” ends a place, and who is coming stays in the title', () => {
+    for (const [line, title, place] of [
+      ['Lunch at Nopa with Sam Fri noon', 'Lunch with Sam', 'Nopa'],
+      ['Lunch at Nopa w/ Sam Fri noon', 'Lunch w/ Sam', 'Nopa'],
+      ['Party 6pm at 4 Privet Drive with Ana', 'Party with Ana', '4 Privet Drive'],
+    ]) {
+      const parsed = parseQuickEvent(line, context());
       expect(parsed.errors, line).toEqual([]);
       expect(parsed.value.title, line).toBe(title);
       expect(parsed.value.location, line).toBe(place);

@@ -68,14 +68,65 @@ const WEEKDAY_LIST_SEPARATOR = '(?:\\s*(?:,|/|&|\\+)\\s*|\\s+and\\s+|\\s+)';
 const MERIDIEM = `[ap](?:\\.?m\\.?)?`;
 const CLOCK_TOKEN = `(?:noon|midnight|(?:\\d{3,4})(?:\\s*(?:${MERIDIEM}))?|(?:[01]?\\d|2[0-3])(?:(?::|\\.)[0-5]\\d)?\\s*(?:${MERIDIEM})?)`;
 
-/** The words after a number that make it a house number rather than a
- * clock: a compass point and a name (“2029 E Example”), or a street word
- * within the next four (“100 Main St”, “5 Old Mill Road”). The compass
- * points are capitals only, so “at 9 w/ Ana” stays a time. Street words that
- * are also everyday words or titles (“Way”, “Dr”) are left out. */
-const COMPASS_AFTER_NUMBER = /^\s+(?:[NSEW]|NE|NW|SE|SW|North|South|East|West)\.?\s+[A-Za-z]/;
-const STREET_AFTER_NUMBER = /^(?:\s+[\w.'-]+){0,3}\s+(?:st|street|ave|avenue|rd|road|blvd|boulevard|drive|lane|ln|court|place|hwy|highway|pkwy|parkway|circle|terrace|trail)\.?(?=$|[\s,;|])/i;
-const beginsAddress = (after: string) => COMPASS_AFTER_NUMBER.test(after) || STREET_AFTER_NUMBER.test(after);
+/** Words that end a street name and are hardly anything else. */
+const STREET = 'st|street|ave|avenue|rd|road|blvd|boulevard|ln|hwy|highway|pkwy|parkway';
+const STREET_WORD = new RegExp(`^(?:${STREET})\\.?$`, 'i');
+/** Words that end a street name and are everyday words or titles as well. */
+const MAYBE_STREET_WORD = /^(?:drive|dr|lane|court|ct|place|pl|circle|terrace|trail|way|loop|plaza|square|sq|alley|row|crescent|close)\.?$/i;
+/** Words that no street name holds: “at 4 with Court clerk” is not one. */
+const JOINING_WORD = /^(?:with|w|in|on|from|about|then|to|for|and|or|of|by|re|until|till|via|before|after|the|a|an|at|if|but|is|over|near|around|my|our|your|his|her|their)$/i;
+const COMPASS_POINT = /^(?:[nesw]|ne|nw|se|sw)\.?$/i;
+
+/** How readily a bare number after “at” is a clock: 2, one people type (8,
+ * 930, 1400); 1, one they could (500, 450); 0, one nobody does (2029, 75). */
+function clockness(number: string): 0 | 1 | 2 {
+  if (!parseClock(number, null, true)) return 0;
+  if (number.length < 3 || number.startsWith('0')) return 2;
+  const minutes = Number(number.slice(-2));
+  if (minutes % 5 !== 0) return 0;
+  return minutes % 15 !== 0 || (number.length === 3 && minutes === 0) ? 1 : 2;
+}
+
+/** Whether a bare number after “at” is a house number, given the words after
+ * it: 'yes', 'no', or 'maybe', which is read as a time and said so, because
+ * a time that goes missing is the mistake that is easy to miss.
+ *
+ * Told by the number (`clockness`) and by a street name that the words end
+ * with, or that a town, a unit or a joining word follows: “10 downing
+ * street” is a place and “8 road trip planning” is not. Never by capitals.
+ * People type these lines in lowercase, and a capital starts a title as
+ * readily as a street. `;` in `after` stands for words already taken. */
+function houseNumber(number: string, after: string): 'yes' | 'no' | 'maybe' {
+  if (!/^\s/.test(after)) return 'no';
+  const stop = after.search(/[;|]|\sat\s/i);
+  const run = (stop < 0 ? after : after.slice(0, stop)).trim();
+  if (!run) return 'no';
+  if (/,\s*[a-z]{2}\s+\d{5}(?:-\d{4})?\b/i.test(run)) return 'yes'; // a state and a ZIP code
+  const clock = clockness(number);
+  const words = run.replace(/,/g, ' , ').split(/\s+/).filter(Boolean);
+  // “w” is “with” as well, so it is west only after a number that is not a
+  // usual clock (“500 w madison”, but “930 w ana”) or before a street word.
+  const west = /^w$/i.test(words[0]);
+  if (COMPASS_POINT.test(words[0]) && words.length > 1 && words[1] !== ','
+      && number.length >= 3 && (clock < 2 || !west)) return 'yes';
+  if (JOINING_WORD.test(words[0]) && !west) return 'no';
+  if (clock === 0) return 'yes';
+  for (let k = 1; k <= 4 && k < words.length; k += 1) {
+    if (words[k] === ',' || (k > 1 && JOINING_WORD.test(words[k - 1]))) return 'no';
+    const street = STREET_WORD.test(words[k]);
+    if (!street && !MAYBE_STREET_WORD.test(words[k])) continue;
+    const next = words[k + 1];
+    // “8 Court St”: the last street word in a row is the one that counts.
+    if (next !== undefined && (STREET_WORD.test(next) || MAYBE_STREET_WORD.test(next))) continue;
+    if (next === ',' && words[k + 2] && !JOINING_WORD.test(words[k + 2])) return 'yes';
+    if (next !== undefined && /^(?:apt|suite|ste|unit|floor|#.*)$/i.test(next)) return 'yes';
+    const ends = next === undefined || next === ',' || JOINING_WORD.test(next);
+    if (street) return ends || clock === 1 ? 'yes' : 'maybe';
+    if (!ends) return 'no';
+    return clock === 1 ? 'yes' : 'maybe';
+  }
+  return 'no';
+}
 
 /** The end of a line up to “at” whose last words take a thing after it and
  * not a place: “look at the budget”, “good at chess”, “a stab at the draft”.
@@ -91,13 +142,12 @@ const OBJECT_OF_AT = new RegExp(`\\b(?:${[
 ].join('|')})\\s+$`, 'i');
 
 /** What follows “at” in a phrase that names no place: “at risk”, “at lunch”
- * (the whole of it), “at least 5”, “at the end of the day” (its start).
- * Lowercase only, since a capital makes it a name: “at Dawn”, “at Large”. */
+ * (the whole of it), “at least 5”, “at the end of the day” (its start). */
 const NOT_A_PLACE = new RegExp(`^(?:(?:${[
   'all', 'once', 'last', 'risk', 'scale', 'stake', 'large', 'best', 'worst', 'length', 'random', 'odds', 'ease',
   'hand', 'fault', 'night', 'dawn', 'dusk', 'sunrise', 'sunset', 'breakfast', 'lunch', 'lunchtime', 'dinner',
   'dinnertime', 'bedtime', 'the (?:end|start|beginning|moment|latest|earliest|same time)',
-].join('|')})$|(?:least|most)\\b|the (?:end|start|beginning) of (?:the |this |next )?(?:day|week|month|quarter|year|sprint|call|meeting)\\b)`);
+].join('|')})$|(?:least|most)\\b|the (?:end|start|beginning) of (?:the |this |next )?(?:day|week|month|quarter|year|sprint|call|meeting)\\b)`, 'i');
 
 /** A character-preserving mask. Extractors all scan the original line, while
  * `available` prevents a clock inside `note:"call at 2pm"` from becoming the
@@ -126,6 +176,11 @@ class Claims {
     for (let i = start; i < end; i += 1) this.used[i] = true;
     this.islands.push({ kind, text: this.source.slice(start, end).trim() });
     return true;
+  }
+
+  /** The line with every character already taken replaced by `mark`. */
+  masked(mark: string): string {
+    return this.chars.map((c, i) => (this.used[i] ? mark : c)).join('');
   }
 
   /** The title as it would read with `start`..`end` claimed as well. */
@@ -559,6 +614,8 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
       || /^(?:Su|Mo|Tu|We|Th|Fr|Sa|[SMTWRFS]){2,}$/.test(m[0])
       || /^(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat){2,}$/.test(m[0]);
     if (!conventional) return;
+    // “AT 100 MAIN ST” is a street, not Sunday and Tuesday.
+    if (m[0] === 'ST' && /(?:\bat|@)\s*\d+(?:\s+[\w.'-]+){1,3}\s+$/i.test(source.slice(0, m.index))) return;
     const days = compactWeekdays(m[0]);
     if (days && days.length >= 2) chooseWeeklyPattern(days, m);
   });
@@ -708,7 +765,9 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
     const order = a > 12 ? 'dmy' : b > 12 ? 'mdy' : (context.dateOrder ?? inferredDateOrder());
     chooseDate(validDate(Number(m[3]), order === 'mdy' ? a : b, order === 'mdy' ? b : a), m);
   });
-  scan(/\b(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b/ig, source, (m) => {
+  // “5th Ave” is a street and not the fifth.
+  const ordinal = new RegExp(`\\b(?:on\\s+)?(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th)\\b(?!\\s+(?:${STREET})\\b)`, 'ig');
+  scan(ordinal, source, (m) => {
     const now = new Date(context.nowMs);
     let month = now.getMonth() + 1; let year = now.getFullYear();
     let candidate = validDate(year, month, Number(m[1]));
@@ -775,10 +834,11 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
   // “at” is a time only when what follows reads as one. A clock with am/pm,
   // with minutes, or by name (“at 2pm”, “at 14:00”, “at noon”) always does,
   // and is taken first. A bare number (“at 2”, “at 2029”) does only when the
-  // line names no other start and the number does not begin a street
-  // address: in “9am … located at 2029 E Example Ridge” the 2029 is a house,
-  // not 20:29. Whatever “at” leaves is the place, below. “located at” is a
-  // place whatever follows it. “at noon-ish” and “at 2ish” are that clock.
+  // line names no other start and the number is not a house number: in
+  // “9am … located at 2029 E Example Ridge” the 2029 is a house, not 20:29.
+  // Of two, the likelier clock is the start (“at 100 main at 6”). Whatever
+  // “at” leaves is the place, below. “located at” is a place whatever follows
+  // it. “at noon-ish” and “at 2ish” are that clock.
   const atTime = new RegExp(`(?<!\\blocated\\s+)(?:\\bat\\s*|@\\s*)(${CLOCK_TOKEN})(?:-?ish)?(?=$|[\\s,;|])`, 'ig');
   const bareNumber = (raw: string) => /^\d{1,4}$/.test(raw);
   scan(atTime, source, (m) => {
@@ -786,10 +846,25 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
   });
   const clearTime = new RegExp(`\\b(noon|midnight|(?:\\d{1,4}(?:(?::|\\.)[0-5]\\d)?)\\s*(?:${MERIDIEM})|(?:[01]?\\d|2[0-3])(?::|\\.)[0-5]\\d)(?=$|[\\s,;|])`, 'ig');
   scan(clearTime, source, (m) => chooseTime(parseClock(m[1]), null, m));
-  scan(atTime, source, (m) => {
-    if (!bareNumber(m[1]) || startClock || beginsAddress(source.slice(m.index + m[0].length))) return;
-    chooseTime(parseClock(m[1], null, true), null, m);
-  });
+  if (!startClock) {
+    const untaken = claims.masked(';');
+    const clocks: { m: RegExpExecArray; maybeHouse: boolean }[] = [];
+    scan(atTime, source, (m) => {
+      if (!bareNumber(m[1]) || !claims.available(m.index, m.index + m[0].length)) return;
+      const house = /ish$/i.test(m[0]) ? 'no' : houseNumber(m[1], untaken.slice(m.index + m[0].length));
+      if (house !== 'yes') clocks.push({ m, maybeHouse: house === 'maybe' });
+    });
+    // A stable sort, so the first of two equally likely ones.
+    const best = clocks.sort((a, b) => clockness(b.m[1]) - clockness(a.m[1]))[0];
+    if (best) {
+      const clock = parseClock(best.m[1], null, true);
+      if (clock && best.maybeHouse) {
+        warnings.push(`Read “${best.m[0].trim()}” as ${clockText(clock)}. If it is an address, say the time as well.`);
+        clock.inferred = false; // said already, and better
+      }
+      chooseTime(clock, null, best.m);
+    }
+  }
 
   // The place: what follows the last “at” that nothing above took and that
   // can have a place after it (`OBJECT_OF_AT`, `NOT_A_PLACE`), up to the next
@@ -798,7 +873,9 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
   // at noon at HQ” meets at HQ; read from the end, so an “at” that is only
   // words bounds the place before it: “Meet at HQ to look at the budget” is
   // at HQ, to look at the budget. Not when `loc:` already named one, and not
-  // when it would leave no title (“At the dentist 3pm”).
+  // when it would leave no title (“At the dentist 3pm”). “with” ends a place,
+  // so whoever is coming stays in the title.
+  let houseMaybeClock = '';
   if (!location) {
     const ats: { start: number; from: number; located: boolean }[] = [];
     scan(/\b(located\s+)?at\s+/ig, source, (m) => {
@@ -809,11 +886,15 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
     for (const at of ats.reverse()) {
       let end = at.from;
       while (end < words && claims.available(end, end + 1)) end += 1;
-      const text = source.slice(at.from, end)
+      const raw = source.slice(at.from, end);
+      const text = raw
+        .replace(/\s+(?:with|w\/)\s+\S.*$/i, '')
         .replace(/(?:\s+(?:and|with|on|for|from|to|by|invite|invites)|[\s,;|·–—-])+$/i, '')
         .trim();
       if (!text) continue;
-      if (!at.located && !beginsAddress(text.replace(/^\d+/, ''))) {
+      const number = text.match(/^\d+/)?.[0] ?? '';
+      const house = number !== '' && houseNumber(number, text.slice(number.length)) === 'yes';
+      if (!at.located && !house) {
         const object = source.slice(0, at.start).match(OBJECT_OF_AT);
         if (object || NOT_A_PLACE.test(text)) {
           words = object ? object.index! : at.start;
@@ -821,9 +902,10 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
         }
       }
       // Before words that stay in the title, so does the connector to them.
-      if (end === words && words < source.length) end = source.indexOf(text, at.from) + text.length;
+      if ((end === words && words < source.length) || /\s(?:with|w\/)\s+\S/i.test(raw)) end = source.indexOf(text, at.from) + text.length;
       if (claims.titleWithout(at.start, end) !== '' && claims.claim(at.start, end, 'location')) {
         location = text;
+        if (house && !at.located && clockness(number) > 0) houseMaybeClock = text;
       }
       break;
     }
@@ -845,6 +927,9 @@ export function parseQuickEvent(source: string, context: QuickEventContext): Qui
   if (tonight && !startClock) {
     startClock = { hour: 19, minute: 0, inferred: false };
     explicitTime = true;
+  }
+  if (houseMaybeClock && !explicitTime && !isAllDay) {
+    warnings.push(`Read “${houseMaybeClock}” as the place, so no start time is set.`);
   }
   const defaultStart = parseClock(baseline.start) ?? { hour: 9, minute: 0, inferred: false };
   const start = localInstant(
