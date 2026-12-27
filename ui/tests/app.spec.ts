@@ -2141,9 +2141,6 @@ test.describe('App', () => {
         await page.evaluate((m) => window.__harness.setResponseData({ month: m }), appJanuaryMonth());
         await page.keyboard.press('3');
         await expect(page.locator('.timed').filter({ hasText: 'Board prep' })).toBeVisible();
-        // Collected from here: the switch's own unmount trips the harness's
-        // missing event-plugin internals (`unregisterListener`), which is not
-        // what this spec is about.
         const errors: string[] = [];
         page.on('pageerror', (e) => errors.push(e.message));
         await page.locator('.timed').filter({ hasText: 'Board prep' }).click();

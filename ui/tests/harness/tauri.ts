@@ -1992,6 +1992,11 @@ export function installTauriStub(scenario: string): Harness {
       return id;
     },
   };
+  // The event plugin's own global, which `unlisten` calls before it asks for
+  // `plugin:event|unlisten`. Without it every unmount threw, late enough to
+  // land in whichever spec was collecting page errors by then, and the
+  // listener stayed.
+  (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
   (window as any).__harness = harness;
   return harness;
 }
