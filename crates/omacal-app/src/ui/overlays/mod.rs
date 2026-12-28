@@ -12,6 +12,7 @@ pub mod proposal_panel;
 pub mod quick_event;
 pub mod save_confirm;
 pub mod search_overlay;
+pub mod settings_modal;
 pub mod shortcut_sheet;
 pub mod toast;
 pub mod weather_popover;
@@ -20,14 +21,12 @@ pub use login_prompt::render_login_prompt;
 pub use toast::{render_toasts, schedule_toast_timers, ToastUiState};
 
 use gpui::{
-    deferred, div, px, AnyElement, App, AppContext, Entity, FocusHandle, Focusable, FontWeight,
-    Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled, Window,
+    deferred, div, AnyElement, App, AppContext, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Styled, Window,
 };
 
-use crate::ui::components::{Button, ButtonSize, ButtonVariant};
 use crate::ui::logic::drag::Rect;
 use crate::ui::state::{CalendarStore, OverlayLayer};
-use crate::ui::theme_gpui::with_alpha;
 
 use calendar_popover::CalendarPopoverView;
 use command_palette::{CommandPaletteView, PaletteDispatchFn};
@@ -41,6 +40,7 @@ use proposal_panel::render_proposal_panel;
 use quick_event::QuickEventModalView;
 use save_confirm::SaveConfirmView;
 use search_overlay::SearchOverlayView;
+use settings_modal::SettingsModalView;
 use shortcut_sheet::render_shortcut_sheet;
 use weather_popover::render_weather_popover;
 
@@ -77,6 +77,7 @@ pub struct OverlayHost {
     quick_event: Option<((i64, i64), Entity<QuickEventModalView>)>,
     search_overlay: Option<Entity<SearchOverlayView>>,
     command_palette: Option<Entity<CommandPaletteView>>,
+    settings_modal: Option<Entity<SettingsModalView>>,
     invite_tray: Option<Entity<InviteTrayView>>,
     calendar_popover: Option<Entity<CalendarPopoverView>>,
     group_switcher: Option<Entity<CalendarPopoverView>>,
@@ -92,10 +93,7 @@ impl OverlayHost {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let (overlays, t) = {
-            let snap = store.read(cx);
-            (snap.overlays.clone(), snap.tokens.clone())
-        };
+        let overlays = store.read(cx).overlays.clone();
 
         let mut has_save = false;
         let mut has_move = false;
@@ -105,6 +103,7 @@ impl OverlayHost {
         let mut qe_key = None;
         let mut has_search = false;
         let mut has_palette = false;
+        let mut settings_tab = None;
         let mut has_invite = false;
         let mut has_cal_pop = false;
         let mut has_grp_sw = false;
@@ -123,6 +122,7 @@ impl OverlayHost {
                 } => qe_key = Some((*now_ms, *anchor_day_ms)),
                 OverlayLayer::SearchOverlay => has_search = true,
                 OverlayLayer::CommandPalette => has_palette = true,
+                OverlayLayer::SettingsModal(tab) => settings_tab = Some(*tab),
                 OverlayLayer::InviteTray => has_invite = true,
                 OverlayLayer::CalendarPopover => has_cal_pop = true,
                 OverlayLayer::CalendarGroupSwitcher => has_grp_sw = true,
@@ -156,6 +156,9 @@ impl OverlayHost {
         if !has_palette && self.command_palette.take().is_some() {
             any_closed = true;
         }
+        if settings_tab.is_none() && self.settings_modal.take().is_some() {
+            any_closed = true;
+        }
         if !has_invite && self.invite_tray.take().is_some() {
             any_closed = true;
         }
@@ -179,6 +182,7 @@ impl OverlayHost {
                 .or_else(|| self.quick_event.as_ref().map(|(_, e)| e.read(cx).focus_handle(cx)))
                 .or_else(|| self.search_overlay.as_ref().map(|e| e.read(cx).focus_handle(cx)))
                 .or_else(|| self.command_palette.as_ref().map(|e| e.read(cx).focus_handle(cx)))
+                .or_else(|| self.settings_modal.as_ref().map(|e| e.read(cx).focus_handle(cx)))
                 .or_else(|| self.event_form.as_ref().map(|(_, e)| e.read(cx).focus_handle(cx)))
                 .or_else(|| self.event_popover.as_ref().map(|e| e.read(cx).focus_handle(cx)))
                 .or_else(|| self.calendar_popover.as_ref().map(|e| e.read(cx).focus_handle(cx)))
@@ -204,7 +208,7 @@ impl OverlayHost {
         }
 
         let mut rendered = Vec::with_capacity(non_menu.len());
-        for (idx, layer) in non_menu {
+        for (_idx, layer) in non_menu {
             let rank = layer.escape_rank() as usize;
             let el: AnyElement = match layer {
                 OverlayLayer::SaveConfirm(_) => {
@@ -325,77 +329,13 @@ impl OverlayHost {
                     ent.into_any_element()
                 }
                 OverlayLayer::SettingsModal(tab) => {
-                    let s_close = store.clone();
-                    let s_btn = store.clone();
-                    let modal = div()
-                        .id(("overlay-settings-slot", idx))
-                        .min_w(px(360.0))
-                        .max_w(px(520.0))
-                        .p(px(16.0))
-                        .rounded(px(10.0))
-                        .bg(Hsla::from(t.surface))
-                        .border_1()
-                        .border_color(Hsla::from(t.hairline))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(t.scale.px(14.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Hsla::from(t.text))
-                                        .child(SharedString::from(format!("Settings — {tab:?}"))),
-                                )
-                                .child(
-                                    Button::new("settings-slot-close", &t)
-                                        .label("×")
-                                        .variant(ButtonVariant::Ghost)
-                                        .size(ButtonSize::Xs)
-                                        .on_click(move |_, _, cx| {
-                                            s_btn.update(cx, |s, cx| {
-                                                s.pop_top_overlay();
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(Hsla::from(t.muted))
-                                .child("Settings modal slot (M6)."),
-                        );
-
-                    div()
-                        .id(("settings-slot-backdrop", idx))
-                        .absolute()
-                        .inset_0()
-                        .bg(Hsla::from(with_alpha(
-                            gpui::Rgba {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 1.0,
-                            },
-                            0.28,
-                        )))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            s_close.update(cx, |s, cx| {
-                                s.pop_top_overlay();
-                                cx.notify();
-                            });
+                    let ent = self
+                        .settings_modal
+                        .get_or_insert_with(|| {
+                            cx.new(|cx| SettingsModalView::new(store.clone(), tab, window, cx))
                         })
-                        .child(modal)
-                        .into_any_element()
+                        .clone();
+                    ent.into_any_element()
                 }
                 OverlayLayer::ShortcutSheet => {
                     render_shortcut_sheet(store, window, cx).into_any_element()

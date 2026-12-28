@@ -108,7 +108,7 @@ pub struct BackendHandle {
     pub events_tx: async_channel::Sender<BackendEvent>,
     pub app_version: String,
     notifier: Arc<std::sync::OnceLock<Arc<dyn notify::Notifier>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     inline_for_test: bool,
 }
 
@@ -127,7 +127,7 @@ impl BackendHandle {
             events_tx,
             app_version,
             notifier: Arc::new(std::sync::OnceLock::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             inline_for_test: false,
         }
     }
@@ -150,7 +150,7 @@ impl BackendHandle {
         F: FnOnce(Arc<AppState>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = T> + Send + 'static,
     {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.inline_for_test && tokio::runtime::Handle::try_current().is_err() {
             return self.rt.block_on(f(self.state.clone()));
         }
@@ -171,15 +171,24 @@ impl BackendHandle {
         self.notifier.get().cloned()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(
         pool: SqlitePool,
         rt: tokio::runtime::Handle,
     ) -> (Self, async_channel::Receiver<BackendEvent>) {
+        Self::for_test_with_demo(pool, rt, false)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test_with_demo(
+        pool: SqlitePool,
+        rt: tokio::runtime::Handle,
+        demo: bool,
+    ) -> (Self, async_channel::Receiver<BackendEvent>) {
         let (tx, rx) = async_channel::unbounded();
         let state = Arc::new(AppState {
             pool,
-            demo: false,
+            demo,
             tokens: Default::default(),
             reauth: Default::default(),
             update: Default::default(),
@@ -196,30 +205,34 @@ impl BackendHandle {
 }
 
 pub async fn get_status(backend: &BackendHandle) -> Result<status::AppStatus, String> {
-    let state = &backend.state;
-    let overlay = status::controls_overlay_content(MACOS_TITLEBAR_STYLE, cfg!(target_os = "macos"));
-    let needs_reauth: Vec<String> =
-        state.reauth.lock().expect("reauth mark poisoned").iter().cloned().collect();
-    let update = state.update.lock().expect("update notice poisoned").clone();
-    let tz_change = state.system_tz_change.lock().expect("tz change poisoned").clone();
     let version = backend.app_version.clone();
-    let self_update = update::may_self_update(
-        update::running_as_appimage(),
-        cfg!(target_os = "macos"),
-        state.demo,
-    );
-    status::read_status(
-        &state.pool,
-        state.demo,
-        overlay,
-        self_update,
-        needs_reauth,
-        update,
-        tz_change,
-        version,
-    )
-    .await
-    .map_err(|e| e.to_string())
+    backend
+        .run(move |state| async move {
+            let overlay =
+                status::controls_overlay_content(MACOS_TITLEBAR_STYLE, cfg!(target_os = "macos"));
+            let needs_reauth: Vec<String> =
+                state.reauth.lock().expect("reauth mark poisoned").iter().cloned().collect();
+            let update = state.update.lock().expect("update notice poisoned").clone();
+            let tz_change = state.system_tz_change.lock().expect("tz change poisoned").clone();
+            let self_update = update::may_self_update(
+                update::running_as_appimage(),
+                cfg!(target_os = "macos"),
+                state.demo,
+            );
+            status::read_status(
+                &state.pool,
+                state.demo,
+                overlay,
+                self_update,
+                needs_reauth,
+                update,
+                tz_change,
+                version,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+        .await
 }
 
 #[derive(serde::Serialize)]
@@ -1506,6 +1519,10 @@ pub fn run() {
         let main_window: Rc<RefCell<Option<WindowHandle<ui::app_window::OmacalApp>>>> =
             Rc::new(RefCell::new(None));
         let opening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let menubar_window: Rc<RefCell<Option<WindowHandle<ui::menubar_window::MenubarPopup>>>> =
+            Rc::new(RefCell::new(None));
+        let opening_menubar: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let popup_guard = Rc::new(RefCell::new(ui::menubar_window::PopupToggleGuard::default()));
         let bench_slot = Rc::new(std::cell::Cell::new(bench_epoch));
 
         if opens_window {
@@ -1523,6 +1540,9 @@ pub fn run() {
         let loop_tray = tray_ctrl.clone();
         let loop_window = main_window.clone();
         let loop_opening = opening_main.clone();
+        let loop_menubar = menubar_window.clone();
+        let loop_opening_mb = opening_menubar.clone();
+        let loop_popup_guard = popup_guard.clone();
         let loop_store = store.clone();
         let loop_bench = bench_slot;
         cx.spawn(async move |cx| {
@@ -1552,16 +1572,101 @@ pub fn run() {
                     }
                     BackendEvent::TrayLeftClick(rect) => {
                         let scale = loop_tray.borrow().status_item_scale_factor();
+                        let rect = *rect;
+                        let mb_slot = loop_menubar.clone();
+                        let mb_opening = loop_opening_mb.clone();
+                        let mb_guard = loop_popup_guard.clone();
+                        let mb_backend = loop_backend.clone();
+                        let mb_store = loop_store.clone();
                         cx.update(|cx| {
-                            if let Some(display) = cx.primary_display() {
-                                let _bounds = tray_rect_to_gpui_bounds(
-                                    *rect,
-                                    scale,
-                                    size(px(420.0), px(600.0)),
-                                    display.visible_bounds(),
-                                );
+                            let window_alive = mb_slot
+                                .borrow()
+                                .is_some_and(|h| h.update(cx, |_, _, _| {}).is_ok());
+                            match mb_guard
+                                .borrow_mut()
+                                .decide(std::time::Instant::now(), window_alive)
+                            {
+                                ui::menubar_window::PopupToggleAction::Close => {
+                                    if let Some(handle) = mb_slot.borrow_mut().take() {
+                                        let _ = handle.update(cx, |_, window, _| {
+                                            window.remove_window();
+                                        });
+                                    }
+                                }
+                                ui::menubar_window::PopupToggleAction::Suppress => {
+                                    *mb_slot.borrow_mut() = None;
+                                }
+                                ui::menubar_window::PopupToggleAction::Open => {
+                                    if *mb_opening.borrow() {
+                                        return;
+                                    }
+                                    *mb_opening.borrow_mut() = true;
+                                    let popup_size = size(
+                                        px(ui::menubar_window::MENUBAR_POPUP_WIDTH),
+                                        px(ui::menubar_window::MENUBAR_POPUP_HEIGHT),
+                                    );
+                                    let bounds = cx
+                                        .primary_display()
+                                        .map(|display| {
+                                            tray_rect_to_gpui_bounds(
+                                                rect,
+                                                scale,
+                                                popup_size,
+                                                display.visible_bounds(),
+                                            )
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Bounds::new(point(px(100.0), px(30.0)), popup_size)
+                                        });
+                                    let palette = mb_store.read(cx).palette.clone();
+                                    let guard_for_win = mb_guard.clone();
+                                    let opening = cx.open_window(
+                                        ui::menubar_window::menubar_window_options(bounds),
+                                        move |window, cx| {
+                                            cx.new(|cx| {
+                                                ui::menubar_window::MenubarPopup::new(
+                                                    Some(mb_backend),
+                                                    palette,
+                                                    Some(guard_for_win),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                        },
+                                    );
+                                    let slot_done = mb_slot.clone();
+                                    let flag_done = mb_opening.clone();
+                                    cx.spawn(async move |cx| {
+                                        let res = opening.await;
+                                        *flag_done.borrow_mut() = false;
+                                        if let Ok(handle) = res {
+                                            *slot_done.borrow_mut() = Some(handle);
+                                            cx.update(|cx| {
+                                                let _ = handle.update(cx, |_, window, _| {
+                                                    window.activate_window();
+                                                });
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
                             }
                         });
+                    }
+                    BackendEvent::MenubarChanged | BackendEvent::SyncFinished { .. } => {
+                        if let Some(handle) = *loop_menubar.borrow() {
+                            cx.update(|cx| {
+                                let _ = handle.update(cx, |popup, _, cx| popup.refresh(cx));
+                            });
+                        }
+                    }
+                    BackendEvent::ThemeChanged(palette) => {
+                        if let Some(handle) = *loop_menubar.borrow() {
+                            let pal = palette.clone();
+                            cx.update(|cx| {
+                                let _ = handle.update(cx, |popup, _, cx| popup.set_palette(pal, cx));
+                            });
+                        }
                     }
                     BackendEvent::AppOpened
                     | BackendEvent::OpenDate(_)
@@ -1604,6 +1709,58 @@ pub fn run() {
 
     // Keep Tokio runtime alive until GPUI exits, then drop cleanly.
     drop(rt);
+}
+
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    pub use crate::backend::fixtures::seed_demo;
+    pub use crate::backend::settings::{
+        read_settings, set_setting, AppSettings, DateFormat, EventCornerStyle, LocationClick,
+        MenubarEarlier, Setting, StartOnLogin, TemperatureUnit, TimeFormat, WeekStart,
+        WindowFrame, INTERVAL_TOO_SHORT,
+    };
+    pub use crate::backend::status::AppStatus;
+    pub use crate::backend::theme::{Appearance, Palette};
+    pub use crate::backend::upcoming::{
+        Feed, FeedAgendaDay, FeedEvent, FeedPanel, FeedTask, FeedToday,
+    };
+    pub fn tray_rect_to_gpui_bounds(
+        rect: tray_icon::Rect,
+        scale_factor: f32,
+        popup_size: gpui::Size<gpui::Pixels>,
+        visible_bounds: gpui::Bounds<gpui::Pixels>,
+    ) -> gpui::Bounds<gpui::Pixels> {
+        crate::desktop::tray_controller::tray_rect_to_gpui_bounds(
+            rect,
+            scale_factor,
+            popup_size,
+            visible_bounds,
+        )
+    }
+
+    pub async fn menubar_feed(state: &crate::AppState) -> Result<Feed, String> {
+        crate::backend::menubar::menubar_feed(state).await
+    }
+
+    pub async fn hide_event(state: &crate::AppState, event_id: i64) -> Result<(), String> {
+        crate::backend::hidden::hide_event(state, event_id)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn hidden_events_count(state: &crate::AppState) -> usize {
+        crate::backend::hidden::hidden_events(state)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0)
+    }
+
+    pub fn make_rect(x: f64, y: f64, w: u32, h: u32) -> tray_icon::Rect {
+        tray_icon::Rect {
+            position: tray_icon::dpi::PhysicalPosition::new(x, y),
+            size: tray_icon::dpi::PhysicalSize::new(w, h),
+        }
+    }
 }
 
 #[cfg(test)]
