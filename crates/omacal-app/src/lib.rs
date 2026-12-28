@@ -1252,7 +1252,6 @@ fn open_or_focus_main_window(
     main_window: &Rc<RefCell<Option<WindowHandle<ui::app_window::OmacalApp>>>>,
     opening_main: &Rc<RefCell<bool>>,
     store: &Entity<ui::state::CalendarStore>,
-    frame: settings::WindowFrame,
     bench_epoch: &Rc<Cell<Option<std::time::Instant>>>,
     cx: &mut App,
 ) {
@@ -1274,6 +1273,12 @@ fn open_or_focus_main_window(
     }
     *opening_main.borrow_mut() = true;
 
+    let frame = store
+        .read(cx)
+        .settings
+        .as_ref()
+        .and_then(|s| s.window_frame)
+        .unwrap_or(settings::WindowFrame::Auto);
     let mut opts = main_window_options(cfg!(target_os = "macos"), frame);
     opts.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
         None,
@@ -1372,7 +1377,6 @@ pub fn run() {
     let start_on_login = startup_settings.start_on_login;
     let quit_on_close = startup_settings.quit_on_close;
     let history_months = startup_settings.history_span;
-    let frame = startup_settings.window_frame.unwrap_or(settings::WindowFrame::Auto);
     let tray_visible = startup_settings.tray_icon;
 
     let open_date = match tray::instance_action(&argv) {
@@ -1533,7 +1537,6 @@ pub fn run() {
                 &main_window,
                 &opening_main,
                 &store,
-                frame,
                 &bench_slot,
                 cx,
             );
@@ -1608,14 +1611,26 @@ pub fn run() {
                                         px(ui::menubar_window::MENUBAR_POPUP_WIDTH),
                                         px(ui::menubar_window::MENUBAR_POPUP_HEIGHT),
                                     );
-                                    let bounds = cx
-                                        .primary_display()
-                                        .map(|display| {
+                                    let displays: Vec<_> = cx
+                                        .displays()
+                                        .into_iter()
+                                        .map(|d| (d.bounds(), d.visible_bounds()))
+                                        .collect();
+                                    let primary_visible =
+                                        cx.primary_display().map(|d| d.visible_bounds());
+                                    let bounds =
+                                        desktop::tray_controller::select_display_visible_bounds(
+                                            rect,
+                                            scale,
+                                            displays,
+                                            primary_visible,
+                                        )
+                                        .map(|visible| {
                                             tray_rect_to_gpui_bounds(
                                                 rect,
                                                 scale,
                                                 popup_size,
-                                                display.visible_bounds(),
+                                                visible,
                                             )
                                         })
                                         .unwrap_or_else(|| {
@@ -1691,15 +1706,26 @@ pub fn run() {
                     event.clone()
                 };
                 cx.update(|cx| {
-                    loop_store.update(cx, |s, cx| {
-                        s.apply_backend_event(&ev_for_store, cx);
-                    });
+                    let mut handled_by_window = false;
+                    if matches!(ev_for_store, BackendEvent::AppOpened) {
+                        if let Some(handle) = *loop_window.borrow() {
+                            handled_by_window = handle
+                                .update(cx, |app_view, _window, cx| {
+                                    app_view.apply_event(&ev_for_store, cx);
+                                })
+                                .is_ok();
+                        }
+                    }
+                    if !handled_by_window {
+                        loop_store.update(cx, |s, cx| {
+                            s.apply_backend_event(&ev_for_store, cx);
+                        });
+                    }
                     if open_main {
                         open_or_focus_main_window(
                             &loop_window,
                             &loop_opening,
                             &loop_store,
-                            frame,
                             &loop_bench,
                             cx,
                         );

@@ -298,6 +298,27 @@ impl TrayController {
     }
 }
 
+/// Picks the usable `visible_bounds` of the display containing the physical
+/// tray icon `rect` (accounting for `scale_factor`), falling back to
+/// `primary_visible` when no display matches.
+pub(crate) fn select_display_visible_bounds(
+    rect: tray_icon::Rect,
+    scale_factor: f32,
+    displays: impl IntoIterator<Item = (Bounds<Pixels>, Bounds<Pixels>)>,
+    primary_visible: Option<Bounds<Pixels>>,
+) -> Option<Bounds<Pixels>> {
+    let scale = if scale_factor > 0.0 { scale_factor } else { 1.0 };
+    let center = point(
+        px((rect.position.x as f32 + rect.size.width as f32 * 0.5) / scale),
+        px((rect.position.y as f32 + rect.size.height as f32 * 0.5) / scale),
+    );
+    displays
+        .into_iter()
+        .find(|(bounds, _visible)| bounds.contains(&center))
+        .map(|(_, visible)| visible)
+        .or(primary_visible)
+}
+
 /// Converts a physical `tray_icon::Rect` into logical GPUI `Bounds<Pixels>`
 /// right-aligned below the tray icon and clamped within `visible_bounds`.
 pub(crate) fn tray_rect_to_gpui_bounds(
@@ -364,5 +385,48 @@ mod tests {
         assert_eq!(bounds.origin.y, px(122.));
         // Available height = 425 - 122 = 303
         assert_eq!(bounds.size.height, px(303.));
+    }
+
+    #[test]
+    fn select_display_visible_bounds_matches_secondary_monitor_and_falls_back() {
+        let primary_bounds = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)));
+        let primary_visible = Bounds::new(point(px(0.), px(25.)), size(px(1440.), px(875.)));
+        let secondary_bounds = Bounds::new(point(px(1440.), px(0.)), size(px(1920.), px(1080.)));
+        let secondary_visible =
+            Bounds::new(point(px(1440.), px(25.)), size(px(1920.), px(1055.)));
+        let displays = [
+            (primary_bounds, primary_visible),
+            (secondary_bounds, secondary_visible),
+        ];
+
+        // Menu bar tray click on secondary 2x monitor at logical (1650, 11) -> physical (3300, 22).
+        let secondary_rect = tray_icon::Rect {
+            position: PhysicalPosition::new(3280.0, 0.0),
+            size: PhysicalSize::new(40, 44),
+        };
+        assert_eq!(
+            select_display_visible_bounds(
+                secondary_rect,
+                2.0,
+                displays,
+                Some(primary_visible),
+            ),
+            Some(secondary_visible)
+        );
+
+        // Off-screen coordinates fall back to primary display visible bounds.
+        let offscreen_rect = tray_icon::Rect {
+            position: PhysicalPosition::new(-500.0, -500.0),
+            size: PhysicalSize::new(20, 20),
+        };
+        assert_eq!(
+            select_display_visible_bounds(
+                offscreen_rect,
+                1.0,
+                displays,
+                Some(primary_visible),
+            ),
+            Some(primary_visible)
+        );
     }
 }
