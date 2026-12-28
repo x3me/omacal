@@ -344,6 +344,19 @@ impl WeekGrid {
         cx.notify();
     }
 
+    pub fn set_fitted_hour_px(&mut self, next: Option<f64>, cx: &mut Context<Self>) {
+        self.fit_hour_px = next;
+        cx.notify();
+    }
+
+    pub fn current_fitted_hour_px(&self) -> Option<f64> {
+        self.fit_hour_px
+    }
+
+    pub fn current_drawn_px(&self, visible_hours: VisibleHours, store_hour_px: f64) -> f64 {
+        self.effective_drawn_px(visible_hours, store_hour_px)
+    }
+
     pub fn set_zoom_anchor_y(&mut self, y: Option<f64>) {
         self.zoom_anchor_y = y;
     }

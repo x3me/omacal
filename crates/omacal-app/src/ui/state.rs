@@ -417,6 +417,7 @@ pub struct CalendarStore {
     pub palette: Palette,
     pub tokens: ThemeTokens,
     pub appearance_config: ThemeAppearanceConfig,
+    pub use_omarchy_font: bool,
     pub omarchy_font: Option<String>,
     pub(crate) known_guests: Vec<KnownGuestRow>,
 
@@ -526,6 +527,7 @@ impl CalendarStore {
             palette,
             tokens,
             appearance_config: cfg,
+            use_omarchy_font: false,
             omarchy_font: None,
             known_guests: Vec::new(),
             pending_queue: PendingQueueState::default(),
@@ -729,8 +731,13 @@ impl CalendarStore {
             window_active: self.window_active,
             transparent_window: s.transparent_window,
         };
+        self.use_omarchy_font = s.use_omarchy_font;
         self.settings = Some(s);
         self.rebuild_tokens();
+    }
+
+    pub fn active_omarchy_font(&self) -> Option<&str> {
+        self.omarchy_font.as_deref().filter(|_| self.use_omarchy_font)
     }
 
     fn rebuild_tokens(&mut self) {
@@ -853,6 +860,8 @@ impl CalendarStore {
             }
             BackendEvent::QuickAddRequested => {
                 let now_ms = crate::now_ms();
+                self.overlays
+                    .retain(|o| !matches!(o, OverlayLayer::QuickEventModal { .. }));
                 self.push_overlay(OverlayLayer::QuickEventModal {
                     now_ms,
                     anchor_day_ms: self.anchor_ms,
@@ -860,6 +869,8 @@ impl CalendarStore {
                 cx.notify();
             }
             BackendEvent::PreferencesRequested => {
+                self.overlays
+                    .retain(|o| !matches!(o, OverlayLayer::SettingsModal(_)));
                 self.push_overlay(OverlayLayer::SettingsModal(SettingsTab::General));
                 cx.notify();
             }
@@ -1100,6 +1111,39 @@ impl CalendarStore {
         .detach();
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn set_test_weather_8day(
+        &mut self,
+        base_date: jiff::civil::Date,
+        fetched_at: i64,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::backend::weather::{DayWeather, LocationSource, WeatherReport};
+        let days: Vec<DayWeather> = (0..8)
+            .map(|i| DayWeather {
+                date: base_date
+                    .checked_add(jiff::Span::new().days(i))
+                    .unwrap()
+                    .to_string(),
+                bucket: if i % 2 == 0 { "clear" } else { "rain" }.into(),
+                tmax: 24.0 + f64::from(i),
+                tmin: 14.0 + f64::from(i),
+                rain_chance: Some(10),
+                wind_max_kmh: Some(12.0),
+                sunrise: Some("06:15".into()),
+                sunset: Some("20:30".into()),
+            })
+            .collect();
+        self.weather = Some(WeatherReport {
+            days,
+            place: Some("Sofia".into()),
+            current: None,
+            source: Some(LocationSource::Settings),
+            fetched_at: Some(fetched_at),
+        });
+        cx.notify();
+    }
+
     pub fn refresh_settings(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else { return };
         cx.spawn(async move |this, cx| {
@@ -1108,7 +1152,18 @@ impl CalendarStore {
                 .await;
             let _ = this.update(cx, |store, cx| {
                 if let Ok(s) = res {
+                    let prev_tz = store.effective_timezone.clone();
+                    let prev_ws = store.week_start;
+                    let prev_wst = store.week_starts_today;
+                    let prev_days = store.week_view_days;
                     store.apply_settings_snapshot(s);
+                    if store.effective_timezone != prev_tz
+                        || store.week_start != prev_ws
+                        || store.week_starts_today != prev_wst
+                        || store.week_view_days != prev_days
+                    {
+                        store.load_active_view(cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1894,6 +1949,7 @@ impl CalendarStore {
 
     pub fn set_setting(&mut self, setting: Setting, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else { return };
+        let is_font = matches!(setting, Setting::UseOmarchyFont(_));
         cx.spawn(async move |this, cx| {
             let b = backend.clone();
             let res = backend
@@ -1903,6 +1959,9 @@ impl CalendarStore {
                 match res {
                     Ok(s) => {
                         store.apply_settings_snapshot(s);
+                        if is_font {
+                            store.refresh_font(cx);
+                        }
                         store.load_active_view(cx);
                     }
                     Err(e) => store.error = Some(e),

@@ -1,15 +1,15 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, App, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, Styled, Window,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::backend::settings::TemperatureUnit;
 use crate::ui::components::{clamped_popover_origin, Button, ButtonSize, ButtonVariant, WeatherGlyph};
 use crate::ui::logic::drag::Size;
 use crate::ui::logic::format::{
-    format_temp, format_wind, long_month, long_weekday, weather_date_key_in, weather_freshness,
-    weather_source_line, zoned_at,
+    format_temp, format_wind, long_month, long_weekday, short_weekday, weather_date_key_in,
+    weather_freshness, weather_source_line, zoned_at,
 };
 use crate::ui::state::{CalendarStore, OverlayLayer, WeatherPopoverState};
 use crate::ui::theme_gpui::with_alpha;
@@ -79,12 +79,13 @@ pub fn render_weather_popover(
         wp.anchor,
         Size {
             width: 270.0,
-            height: 240.0,
+            height: 400.0,
         },
         window,
         8.0,
     );
 
+    let forecast_days: Vec<_> = report.days.iter().take(8).cloned().collect();
     let s_close = store.clone();
     let s_refresh = store.clone();
 
@@ -233,6 +234,105 @@ pub fn render_weather_popover(
                         day.sunrise.as_deref().unwrap_or(""),
                         day.sunset.as_deref().unwrap_or("")
                     ))),
+            )
+        })
+        .when(!forecast_days.is_empty(), |el| {
+            let s_pick = store.clone();
+            let tz_pick = tz.clone();
+            el.child(
+                div()
+                    .id("weather-forecast-list")
+                    .debug_selector(|| "weather-forecast-list".into())
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(Hsla::from(t.hairline))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(forecast_days.into_iter().enumerate().map(|(i, fday)| {
+                        let selected = fday.date == day_key;
+                        let parsed = fday.date.parse::<jiff::civil::Date>().ok();
+                        let label = if fday.date == today_key {
+                            "Today".to_string()
+                        } else if let Some(dt) = parsed {
+                            format!("{} {}", short_weekday(dt.weekday()), dt.day())
+                        } else {
+                            fday.date.clone()
+                        };
+                        let target_ms = parsed.and_then(|dt| {
+                            dt.at(0, 0, 0, 0)
+                                .to_zoned(tz_pick.clone())
+                                .ok()
+                                .map(|z| z.timestamp().as_millisecond())
+                        });
+                        let s_row = s_pick.clone();
+
+                        div()
+                            .id(("weather-forecast-day", i))
+                            .debug_selector(move || format!("weather-forecast-day-{i}"))
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .when(selected, |el| el.bg(Hsla::from(with_alpha(t.accent, 0.14))))
+                            .when(!selected, |el| {
+                                el.hover(|s| s.bg(Hsla::from(with_alpha(t.text, 0.06))))
+                            })
+                            .when(target_ms.is_some(), |el| el.cursor_pointer())
+                            .on_click(move |_, _, cx| {
+                                if let Some(ms) = target_ms {
+                                    s_row.update(cx, |s, cx| {
+                                        for layer in &mut s.overlays {
+                                            if let OverlayLayer::WeatherPopover(ref mut wp) = layer {
+                                                wp.day_start_ms = ms;
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(11.0))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(Hsla::from(if selected { t.text } else { t.muted }))
+                                    .child(SharedString::from(label)),
+                            )
+                            .child(WeatherGlyph::new(&fday.bucket, t.muted).size_px(13.0))
+                            .child(
+                                div()
+                                    .w(px(62.0))
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(4.0))
+                                    .text_size(px(11.0))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Hsla::from(t.text))
+                                            .child(SharedString::from(format!(
+                                                "{}°",
+                                                format_temp(fday.tmax, unit)
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(Hsla::from(t.muted))
+                                            .child(SharedString::from(format!(
+                                                "{}°",
+                                                format_temp(fday.tmin, unit)
+                                            ))),
+                                    ),
+                            )
+                    })),
             )
         })
         .child(

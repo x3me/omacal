@@ -545,9 +545,10 @@ impl EventFormView {
         });
 
         let w_loc = weak.clone();
+        let w_loc_submit = weak.clone();
         self.location_input = cx.new(|cx| {
-            TextInput::new(self.value.location.clone(), "Add a location", &t, cx).on_change(
-                move |txt, _, cx| {
+            TextInput::new(self.value.location.clone(), "Add a location", &t, cx)
+                .on_change(move |txt, _, cx| {
                     let s = txt.to_string();
                     let _ = w_loc.update(cx, |this, cx| {
                         this.value.location = s;
@@ -556,8 +557,14 @@ impl EventFormView {
                         this.schedule_place_search(cx);
                         this.clear_error_and_sync(cx);
                     });
-                },
-            )
+                })
+                .on_submit(move |_, cx| {
+                    let _ = w_loc_submit.update(cx, |this, cx| {
+                        if let Some(hit) = this.place_hi.and_then(|i| this.place_hits.get(i).cloned()) {
+                            this.pick_place(&hit, cx);
+                        }
+                    });
+                })
         });
 
         let w_vid = weak.clone();
@@ -1549,7 +1556,7 @@ impl Render for EventFormView {
             .flex_col()
             .gap(px(8.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.modifiers.secondary(cx)
                     && !ev.keystroke.modifiers.alt
                     && !ev.keystroke.modifiers.shift
@@ -1557,6 +1564,44 @@ impl Render for EventFormView {
                 {
                     this.submit(cx);
                     cx.stop_propagation();
+                    return;
+                }
+
+                let key = ev.keystroke.key.as_str();
+                if matches!(key, "down" | "up")
+                    && !ev.keystroke.modifiers.secondary(cx)
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.control
+                {
+                    let down = key == "down";
+                    let step = |cur: Option<usize>, len: usize| -> Option<usize> {
+                        if len == 0 {
+                            None
+                        } else if down {
+                            Some(cur.map_or(0, |i| (i + 1).min(len - 1)))
+                        } else {
+                            match cur {
+                                None | Some(0) => None,
+                                Some(i) => Some(i.min(len - 1) - 1),
+                            }
+                        }
+                    };
+                    if this.location_input.read(cx).focus_handle(cx).is_focused(window)
+                        && !this.place_hits.is_empty()
+                    {
+                        this.place_hi = step(this.place_hi, this.place_hits.len());
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.guest_input.read(cx).focus_handle(cx).is_focused(window) {
+                        let matches = this.guest_matches(cx);
+                        if !matches.is_empty() {
+                            this.guest_hi = step(this.guest_hi, matches.len());
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }
                 }
             }))
             // Title + Calendar selector

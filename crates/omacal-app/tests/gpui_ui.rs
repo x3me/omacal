@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     point, px, size, AppContext, Bounds, Focusable, Keystroke, Modifiers, QuitMode,
+    VisualTestContext,
 };
 use omacal_lib::test_support::{
     hidden_events_count, hide_event, make_rect, menubar_feed, read_settings, seed_demo,
@@ -60,6 +61,19 @@ fn setup_rt_and_pool() -> (tokio::runtime::Runtime, sqlx::SqlitePool) {
         .unwrap();
     let pool = rt.block_on(omacal_store::connect_memory()).unwrap();
     (rt, pool)
+}
+
+fn teardown_rt(vcx: &mut VisualTestContext, rt: &tokio::runtime::Runtime) {
+    vcx.run_until_parked();
+    for win in vcx.windows() {
+        let _ = vcx.update_window(win, |_, w, _| w.remove_window());
+    }
+    for _ in 0..8 {
+        vcx.run_until_parked();
+        rt.block_on(tokio::task::yield_now());
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    vcx.run_until_parked();
 }
 
 #[gpui::test]
@@ -265,6 +279,7 @@ fn settings_modal_all_7_tabs_and_live_mutations(cx: &mut gpui::TestAppContext) {
     modal.update(vcx, |m, cx| m.set_tab(SettingsTab::About, cx));
     vcx.run_until_parked();
     vcx.read(|cx| assert_eq!(modal.read(cx).active_tab(), SettingsTab::About));
+    teardown_rt(vcx, &rt);
 }
 
 #[gpui::test]
@@ -467,6 +482,7 @@ fn menubar_popup_agenda_day_toggle_earlier_fold_truncation_and_keys(
     vcx.dispatch_keystroke(win, key("j"));
     vcx.run_until_parked();
     assert_eq!(closed_count.get(), 2);
+    teardown_rt(vcx, &rt);
 
     // Verify backend-connected MenubarPopup persists menubar_day_view in SQLite
     let (_rt2, pool2) = setup_rt_and_pool();
@@ -478,6 +494,7 @@ fn menubar_popup_agenda_day_toggle_earlier_fold_truncation_and_keys(
     db_popup.update(db_vcx, |p, cx| p.change_view(true, cx));
     db_vcx.run_until_parked();
     assert!(rt.block_on(read_settings(&pool2)).menubar_day_view);
+    teardown_rt(db_vcx, &rt);
 
     // Verify PopupToggleGuard prevents NonactivatingPanel blur/reopen race
     let mut guard = PopupToggleGuard::new(Duration::from_millis(250));
@@ -548,6 +565,7 @@ fn quit_mode_explicit_window_close_and_reopen(cx: &mut gpui::TestAppContext) {
     backend.state.quit_on_close.store(true, Ordering::SeqCst);
     assert!(vcx2.simulate_close());
     vcx2.run_until_parked();
+    teardown_rt(vcx2, &rt);
 }
 
 #[gpui::test]
@@ -680,4 +698,186 @@ fn end_to_end_keyboard_overlays_and_views(cx: &mut gpui::TestAppContext) {
         assert_eq!(store.read(cx).palette, light);
         assert!(!store.read(cx).tokens.is_dark);
     });
+    teardown_rt(vcx, &rt);
+}
+
+#[gpui::test]
+fn gate2_omarchy_font_weather_8day_and_hamburger_parity(cx: &mut gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let (rt, pool) = setup_rt_and_pool();
+    let _tok = rt.enter();
+    let now_ms = 1_785_715_200_000_i64 + 3 * 86_400_000 + 10 * 3_600_000; // 2026-08-06 10:00Z
+    rt.block_on(seed_demo(&pool, now_ms)).unwrap();
+
+    let (backend, _rx) = BackendHandle::for_test_with_demo(pool, rt.handle().clone(), true);
+    let dark = Palette::named(Appearance::DaylightDark).unwrap();
+
+    let store = cx.new(|cx| {
+        let mut s = CalendarStore::new(dark.clone(), "UTC".into(), Some(backend), now_ms);
+        s.status = Some(AppStatus {
+            accounts: vec![],
+            needs_reauth: vec![],
+            caldav_reauth: vec![],
+            update: None,
+            version: "6.22.0".into(),
+            system_tz_change: None,
+            last_sync_ms: None,
+            demo: true,
+            overlay_titlebar: false,
+            self_update: false,
+        });
+        s.bootstrap(cx);
+        s
+    });
+
+    let (app, vcx) = cx.add_window_view(|w, cx| OmacalApp::new(store.clone(), None, w, cx));
+    for _ in 0..400 {
+        vcx.run_until_parked();
+        if vcx.read(|cx| {
+            let s = store.read(cx);
+            s.settings.is_some()
+                && s.status.is_some()
+                && s.week.is_some()
+                && s.weather.is_some()
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 1. omarchy_font wiring on CalendarStore + OmacalApp root
+    store.update(vcx, |s, cx| {
+        s.use_omarchy_font = true;
+        s.omarchy_font = Some("JetBrains Mono".into());
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        assert_eq!(store.read(cx).active_omarchy_font(), Some("JetBrains Mono"));
+    });
+    assert!(vcx.debug_bounds("omacal-app-root").is_some());
+
+    // Disable use_omarchy_font clears active font
+    store.update(vcx, |s, cx| {
+        s.use_omarchy_font = false;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.read(|cx| assert_eq!(store.read(cx).active_omarchy_font(), None));
+
+    // 2. WeatherPopover 8-day forecast rendering & day selection
+    let tz = vcx.read(|cx| store.read(cx).tz());
+    let anchor_local = vcx.read(|cx| store.read(cx).panned_week_start_ms());
+    let base_date = jiff::Timestamp::from_millisecond(anchor_local)
+        .unwrap()
+        .to_zoned(tz.clone())
+        .date();
+    store.update(vcx, |s, cx| {
+        s.week = None;
+        s.load_active_view(cx);
+    });
+    for _ in 0..400 {
+        vcx.run_until_parked();
+        if vcx.read(|cx| {
+            store
+                .read(cx)
+                .week
+                .as_ref()
+                .is_some_and(|w| w.days.iter().any(|d| d.start_ms == anchor_local))
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    store.update(vcx, |s, cx| {
+        s.set_test_weather_8day(base_date, now_ms, cx);
+    });
+    vcx.run_until_parked();
+
+    let wx_btn = (0..7)
+        .find_map(|di| vcx.debug_bounds(Box::leak(format!("wx-btn-{di}").into_boxed_str())))
+        .expect("weather badge rendered in WeekGrid header");
+    vcx.simulate_click(wx_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("weather-popover-card").is_some());
+    assert!(vcx.debug_bounds("weather-forecast-list").is_some());
+    for i in 0..8 {
+        assert!(
+            vcx.debug_bounds(Box::leak(format!("weather-forecast-day-{i}").into_boxed_str()))
+                .is_some(),
+            "missing 8-day forecast row {i}"
+        );
+    }
+    let win = vcx.windows()[0];
+    vcx.dispatch_keystroke(win, key("escape"));
+    vcx.run_until_parked();
+
+    // 3. Hamburger menu parity: "Keyboard shortcuts" and "Sign in" / "Connect calendar"
+    let menu_btn = vcx
+        .debug_bounds("header-menu-btn")
+        .expect("hamburger menu button rendered");
+    vcx.simulate_click(menu_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("hamburger-menu-panel").is_some());
+    assert!(vcx.debug_bounds("menu-connect").is_some());
+    let shortcuts_btn = vcx
+        .debug_bounds("menu-shortcuts")
+        .expect("menu-shortcuts rendered inside hamburger menu");
+    vcx.simulate_click(shortcuts_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("shortcut-sheet-dialog").is_some());
+    vcx.dispatch_keystroke(win, key("escape"));
+    vcx.run_until_parked();
+    vcx.read(|cx| assert!(!store.read(cx).has_overlays()));
+
+    // Verify disconnected (!connected && !demo) also renders menu-connect in hamburger menu
+    store.update(vcx, |s, cx| {
+        if let Some(ref mut st) = s.status {
+            st.demo = false;
+            st.accounts.clear();
+        }
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.simulate_click(menu_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("menu-connect").is_some());
+    vcx.dispatch_keystroke(win, key("escape"));
+    vcx.run_until_parked();
+
+    // 4. Singleton overlay deduplication: triggering twice yields 1 overlay closed by 1 Escape
+    store.update(vcx, |s, cx| {
+        s.apply_backend_event(&BackendEvent::QuickAddRequested, cx);
+        s.apply_backend_event(&BackendEvent::QuickAddRequested, cx);
+    });
+    vcx.run_until_parked();
+    vcx.dispatch_keystroke(win, key("escape"));
+    vcx.run_until_parked();
+    vcx.read(|cx| assert!(!store.read(cx).has_overlays()));
+
+    app.update(vcx, |a, cx| {
+        a.open_search(cx);
+        a.open_search(cx);
+    });
+    vcx.run_until_parked();
+    vcx.dispatch_keystroke(win, key("escape"));
+    vcx.run_until_parked();
+    vcx.read(|cx| assert!(!store.read(cx).has_overlays()));
+
+    teardown_rt(vcx, &rt);
+}
+
+#[gpui::test]
+fn gate2_menubar_omarchy_font_root_rendering(cx: &mut gpui::TestAppContext) {
+    let dark = Palette::named(Appearance::DaylightDark).unwrap();
+    let (popup, popup_vcx) =
+        cx.add_window_view(|w, cx| MenubarPopup::new(None, dark, None, w, cx));
+    popup.update(popup_vcx, |p, cx| {
+        p.set_omarchy_font(true, Some("Fira Code".into()), cx);
+    });
+    popup_vcx.run_until_parked();
+    popup_vcx.read(|cx| {
+        assert_eq!(popup.read(cx).active_omarchy_font(), Some("Fira Code"));
+    });
+    assert!(popup_vcx.debug_bounds("menubar-popup-root").is_some());
 }

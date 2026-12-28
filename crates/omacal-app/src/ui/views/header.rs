@@ -549,6 +549,7 @@ pub fn render_header(
                         .child(
                             div()
                                 .relative()
+                                .debug_selector(|| "header-menu-btn".into())
                                 .child(
                                     Button::new("header-menu-btn", &t)
                                         .label("☰")
@@ -570,9 +571,13 @@ pub fn render_header(
                                     let s_cal = store.clone();
                                     let s_sync = store_sync.clone();
                                     let s_add_g = store.clone();
+                                    let s_sign_in = store.clone();
+                                    let s_shortcuts = store.clone();
                                     let s_close = store.clone();
+                                    let cb_settings_connect_menu = cb_settings_menu.clone();
                                     let menu = div()
                                         .id("hamburger-menu-panel")
+                                        .debug_selector(|| "hamburger-menu-panel".into())
                                         .min_w(px(164.0))
                                         .flex()
                                         .flex_col()
@@ -593,6 +598,13 @@ pub fn render_header(
                                                     .full_width(true)
                                                     .on_click(move |_, _window, cx| {
                                                         s_cal.update(cx, |s, cx| {
+                                                            s.overlays.retain(|o| {
+                                                                !matches!(
+                                                                    o,
+                                                                    OverlayLayer::HamburgerMenu
+                                                                        | OverlayLayer::CalendarPopover
+                                                                )
+                                                            });
                                                             s.push_overlay(
                                                                 OverlayLayer::CalendarPopover,
                                                             );
@@ -639,6 +651,53 @@ pub fn render_header(
                                                     }),
                                             )
                                         })
+                                        .when(!(connected && !demo), |el| {
+                                            let lbl = if demo {
+                                                "Sign in"
+                                            } else {
+                                                "Connect calendar"
+                                            };
+                                            el.child(
+                                                div()
+                                                    .w_full()
+                                                    .debug_selector(|| "menu-connect".into())
+                                                    .child(
+                                                        Button::new("menu-connect", &t)
+                                                            .label(lbl)
+                                                            .variant(ButtonVariant::Ghost)
+                                                            .full_width(true)
+                                                            .disabled(busy)
+                                                            .on_click(move |_, window, cx| {
+                                                                if demo {
+                                                                    s_sign_in.update(cx, |s, cx| {
+                                                                        s.overlays.retain(|o| {
+                                                                            !matches!(
+                                                                                o,
+                                                                                OverlayLayer::HamburgerMenu
+                                                                            )
+                                                                        });
+                                                                        s.sign_in(cx);
+                                                                    });
+                                                                } else {
+                                                                    s_sign_in.update(cx, |s, cx| {
+                                                                        s.overlays.retain(|o| {
+                                                                            !matches!(
+                                                                                o,
+                                                                                OverlayLayer::HamburgerMenu
+                                                                            )
+                                                                        });
+                                                                        cx.notify();
+                                                                    });
+                                                                    cb_settings_connect_menu(
+                                                                        SettingsTab::Accounts,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            }),
+                                                    ),
+                                            )
+                                        })
                                         .child(
                                             Button::new("menu-tasks", &t)
                                                 .label("Tasks…")
@@ -647,6 +706,32 @@ pub fn render_header(
                                                 .on_click(move |_, window, cx| {
                                                     cb_tasks(window, cx);
                                                 }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .debug_selector(|| "menu-shortcuts".into())
+                                                .child(
+                                                    Button::new("menu-shortcuts", &t)
+                                                        .label("Keyboard shortcuts")
+                                                        .variant(ButtonVariant::Ghost)
+                                                        .full_width(true)
+                                                        .on_click(move |_, _window, cx| {
+                                                            s_shortcuts.update(cx, |s, cx| {
+                                                                s.overlays.retain(|o| {
+                                                                    !matches!(
+                                                                        o,
+                                                                        OverlayLayer::HamburgerMenu
+                                                                            | OverlayLayer::ShortcutSheet
+                                                                    )
+                                                                });
+                                                                s.push_overlay(
+                                                                    OverlayLayer::ShortcutSheet,
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                ),
                                         )
                                         .child(
                                             Button::new("menu-settings", &t)

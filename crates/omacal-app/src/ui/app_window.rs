@@ -96,6 +96,7 @@ pub struct OmacalApp {
     bench_paint_slot: Option<Rc<Cell<(u64, View, Instant)>>>,
     bench_interaction: Option<Rc<RefCell<InteractionBenchState>>>,
     pinch_start_hour_px: Option<f64>,
+    pinch_start_fit_px: Option<Option<f64>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -344,6 +345,7 @@ impl OmacalApp {
             bench_paint_slot,
             bench_interaction,
             pinch_start_hour_px: None,
+            pinch_start_fit_px: None,
             _subscriptions: vec![store_sub, activation_sub, appearance_sub],
         }
     }
@@ -452,6 +454,8 @@ impl OmacalApp {
     pub fn open_quick_add(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
             let now_ms = crate::now_ms();
+            s.overlays
+                .retain(|o| !matches!(o, OverlayLayer::QuickEventModal { .. }));
             s.push_overlay(OverlayLayer::QuickEventModal {
                 now_ms,
                 anchor_day_ms: s.anchor_ms,
@@ -462,6 +466,8 @@ impl OmacalApp {
 
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
+            s.overlays
+                .retain(|o| !matches!(o, OverlayLayer::SearchOverlay));
             s.push_overlay(OverlayLayer::SearchOverlay);
             cx.notify();
         });
@@ -469,8 +475,12 @@ impl OmacalApp {
 
     pub fn open_settings(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
-            s.overlays
-                .retain(|o| !matches!(o, OverlayLayer::HamburgerMenu));
+            s.overlays.retain(|o| {
+                !matches!(
+                    o,
+                    OverlayLayer::HamburgerMenu | OverlayLayer::SettingsModal(_)
+                )
+            });
             s.push_overlay(OverlayLayer::SettingsModal(tab));
             cx.notify();
         });
@@ -488,6 +498,8 @@ impl OmacalApp {
                 &tz,
             );
             let initial = val.clone();
+            s.overlays
+                .retain(|o| !matches!(o, OverlayLayer::EventForm(_)));
             s.push_overlay(OverlayLayer::EventForm(FormRequest {
                 value: val,
                 initial,
@@ -541,21 +553,22 @@ impl OmacalApp {
     }
 
     fn apply_zoom_step(&mut self, dir: Option<i8>, cx: &mut Context<Self>) {
-        let (is_grid, fit, cur_px) = {
+        let (is_grid, visible_hours, cur_px) = {
             let s = self.store.read(cx);
             (
                 matches!(s.view, View::Day | View::Week) && !s.filmstrip_mode,
-                s.visible_hours.fit,
+                s.visible_hours,
                 s.hour_px,
             )
         };
         if !is_grid {
             return;
         }
-        if fit {
+        if visible_hours.fit {
+            let drawn_px = self.week_grid.read(cx).current_drawn_px(visible_hours, cur_px);
             match dir {
                 None => self.week_grid.update(cx, |g, cx| g.fit_again(cx)),
-                Some(d) => self.week_grid.update(cx, |g, cx| g.zoom_fitted(d, cur_px, cx)),
+                Some(d) => self.week_grid.update(cx, |g, cx| g.zoom_fitted(d, drawn_px, cx)),
             }
             return;
         }
@@ -866,6 +879,8 @@ impl OmacalApp {
             ShortcutId::About => self.open_settings(SettingsTab::About, cx),
             ShortcutId::Help => {
                 self.store.update(cx, |s, cx| {
+                    s.overlays
+                        .retain(|o| !matches!(o, OverlayLayer::ShortcutSheet));
                     s.push_overlay(OverlayLayer::ShortcutSheet);
                     cx.notify();
                 });
@@ -1360,8 +1375,18 @@ impl Render for OmacalApp {
         });
         let bounds_sink = self.active_view_bounds.clone();
 
+        let active_font = self
+            .store
+            .read(cx)
+            .active_omarchy_font()
+            .map(str::to_string);
+
         div()
             .id("omacal-app-root")
+            .debug_selector(|| "omacal-app-root".into())
+            .when_some(active_font, |el, font| {
+                el.font_family(SharedString::from(font))
+            })
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -1405,31 +1430,81 @@ impl Render for OmacalApp {
                         ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
                         ScrollDelta::Lines(l) => f64::from(l.y) * 24.0,
                     };
-                    this.store.update(cx, |s, cx| {
-                        if matches!(s.view, View::Day | View::Week) && !s.filmstrip_mode {
+                    let (is_grid, visible_hours, hour_px) = {
+                        let s = this.store.read(cx);
+                        (
+                            matches!(s.view, View::Day | View::Week) && !s.filmstrip_mode,
+                            s.visible_hours,
+                            s.hour_px,
+                        )
+                    };
+                    if !is_grid {
+                        return;
+                    }
+                    if visible_hours.fit {
+                        let base = this.week_grid.read(cx).current_drawn_px(visible_hours, hour_px);
+                        let next = hour_px_after_wheel(base, -dy);
+                        this.week_grid
+                            .update(cx, |g, cx| g.set_fitted_hour_px(Some(next), cx));
+                    } else {
+                        this.store.update(cx, |s, cx| {
                             s.hour_px = hour_px_after_wheel(s.hour_px, -dy);
                             s.set_setting(Setting::HourHeight(s.hour_px.round() as i64), cx);
                             cx.notify();
-                        }
-                    });
+                        });
+                    }
                 }
             }))
             .on_pinch(cx.listener(|this, ev: &PinchEvent, _window, cx| {
-                let is_grid = {
+                let (is_grid, visible_hours, hour_px) = {
                     let s = this.store.read(cx);
-                    matches!(s.view, View::Day | View::Week) && !s.filmstrip_mode
+                    (
+                        matches!(s.view, View::Day | View::Week) && !s.filmstrip_mode,
+                        s.visible_hours,
+                        s.hour_px,
+                    )
                 };
                 if !is_grid {
                     return;
                 }
+                if visible_hours.fit {
+                    match ev.phase {
+                        gpui::TouchPhase::Started => {
+                            let grid = this.week_grid.read(cx);
+                            this.pinch_start_fit_px = Some(grid.current_fitted_hour_px());
+                            this.pinch_start_hour_px =
+                                Some(grid.current_drawn_px(visible_hours, hour_px));
+                        }
+                        gpui::TouchPhase::Moved => {
+                            let base = this.pinch_start_hour_px.unwrap_or_else(|| {
+                                this.week_grid
+                                    .read(cx)
+                                    .current_drawn_px(visible_hours, hour_px)
+                            });
+                            let next = hour_px_after_pinch(base, 1.0 + f64::from(ev.delta));
+                            this.week_grid
+                                .update(cx, |g, cx| g.set_fitted_hour_px(Some(next), cx));
+                        }
+                        gpui::TouchPhase::Ended => {
+                            this.pinch_start_hour_px = None;
+                            this.pinch_start_fit_px = None;
+                        }
+                        gpui::TouchPhase::Cancelled => {
+                            this.pinch_start_hour_px = None;
+                            if let Some(orig) = this.pinch_start_fit_px.take() {
+                                this.week_grid
+                                    .update(cx, |g, cx| g.set_fitted_hour_px(orig, cx));
+                            }
+                        }
+                    }
+                    return;
+                }
                 match ev.phase {
                     gpui::TouchPhase::Started => {
-                        this.pinch_start_hour_px = Some(this.store.read(cx).hour_px);
+                        this.pinch_start_hour_px = Some(hour_px);
                     }
                     gpui::TouchPhase::Moved => {
-                        let base = this
-                            .pinch_start_hour_px
-                            .unwrap_or_else(|| this.store.read(cx).hour_px);
+                        let base = this.pinch_start_hour_px.unwrap_or(hour_px);
                         let next = hour_px_after_pinch(base, 1.0 + f64::from(ev.delta));
                         this.store.update(cx, |s, cx| {
                             s.hour_px = next;
@@ -2171,10 +2246,26 @@ mod gpui_view_tests {
             cx.add_window_view(|window, cx| OmacalApp::new(store.clone(), None, window, cx));
         pump_until(vcx, "bootstrap", |cx| {
             let s = store.read(cx);
-            s.week.is_some() && !s.calendars.is_empty()
+            s.settings.is_some()
+                && s.status.is_some()
+                && s.week.is_some()
+                && !s.calendars.is_empty()
         });
         vcx.run_until_parked();
         (store, app, vcx)
+    }
+
+    fn teardown_seeded_app(vcx: &mut VisualTestContext, rt: &tokio::runtime::Runtime) {
+        vcx.run_until_parked();
+        for win in vcx.windows() {
+            let _ = vcx.update_window(win, |_, w, _| w.remove_window());
+        }
+        for _ in 0..8 {
+            vcx.run_until_parked();
+            rt.block_on(tokio::task::yield_now());
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        vcx.run_until_parked();
     }
 
     fn pump_until(
@@ -2329,6 +2420,7 @@ mod gpui_view_tests {
                 .is_some_and(|w| w.days.iter().all(|d| d.events.is_empty()) && w.all_day.is_empty())
         });
         assert!(vcx.debug_bounds("filmstrip-empty").is_some());
+        teardown_seeded_app(vcx, &rt);
     }
 
     #[gpui::test]
@@ -2474,6 +2566,7 @@ mod gpui_view_tests {
         right_click(vcx, film_pos);
         pump_until(vcx, "film-right-edit", |cx| has_form(&store, cx));
         send_key(vcx, "escape");
+        teardown_seeded_app(vcx, &rt);
     }
 
     #[gpui::test]
@@ -2625,6 +2718,7 @@ mod gpui_view_tests {
         send_key(vcx, "o");
         pump_until(vcx, "kbd-open-popover", |cx| has_popover(&store, cx));
         send_key(vcx, "escape");
+        teardown_seeded_app(vcx, &rt);
     }
 
     fn send_key_with(vcx: &mut VisualTestContext, key: &str, key_char: Option<&str>, modifiers: Modifiers) {
@@ -2727,6 +2821,7 @@ mod gpui_view_tests {
         // Toggle TasksSidebar closed with X
         send_key_with(vcx, "x", Some("X"), Modifiers::shift());
         assert!(!vcx.read(|cx| store.read(cx).tasks_open));
+        teardown_seeded_app(vcx, &rt);
     }
 
     #[gpui::test]
@@ -2785,6 +2880,7 @@ mod gpui_view_tests {
         });
         assert_eq!(prefilled.as_deref(), Some("Lunch"));
         send_key(vcx, "escape");
+        teardown_seeded_app(vcx, &rt);
     }
 
     #[gpui::test]
@@ -2827,6 +2923,7 @@ mod gpui_view_tests {
                     .any(|o| matches!(o, OverlayLayer::EventPopover(_)))
         });
         send_key(vcx, "escape");
+        teardown_seeded_app(vcx, &rt);
     }
 
     #[gpui::test]
@@ -2885,6 +2982,7 @@ mod gpui_view_tests {
             "selecting calendar sub-list keeps CommandPalette open"
         );
         send_key(vcx, "escape");
+        teardown_seeded_app(vcx, &rt);
     }
 
     #[gpui::test]
@@ -2982,6 +3080,7 @@ mod gpui_view_tests {
             let s = store.read(cx);
             !s.has_overlays() && s.write_error.is_some()
         });
+        teardown_seeded_app(vcx, &rt);
     }
 
     #[gpui::test]
@@ -3087,5 +3186,6 @@ mod gpui_view_tests {
         });
         assert!(vcx.debug_bounds("shortcut-sheet-dialog").is_some());
         send_key(vcx, "escape");
+        teardown_seeded_app(vcx, &rt);
     }
 }

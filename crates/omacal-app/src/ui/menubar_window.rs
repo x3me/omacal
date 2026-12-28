@@ -103,6 +103,8 @@ pub struct MenubarPopup {
     now_ms: i64,
     earlier_open: bool,
     tokens: ThemeTokens,
+    use_omarchy_font: bool,
+    omarchy_font: Option<String>,
     error: Option<String>,
     visible: bool,
     focus_handle: FocusHandle,
@@ -174,19 +176,23 @@ impl MenubarPopup {
         });
 
         let tokens = ThemeTokens::from_palette(&palette, ThemeAppearanceConfig::default());
-        Self {
+        let mut popup = Self {
             backend,
             feed,
             now_ms,
             earlier_open: false,
             tokens,
+            use_omarchy_font: false,
+            omarchy_font: None,
             error: None,
             visible: true,
             focus_handle,
             guard,
             on_close_override: None,
             _subscriptions: vec![activation_sub],
-        }
+        };
+        popup.refresh_font(cx);
+        popup
     }
 
     pub fn on_close(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -272,7 +278,50 @@ impl MenubarPopup {
         joinable(&feed.events, self.now_ms, mins).cloned()
     }
 
+    pub fn set_omarchy_font(
+        &mut self,
+        use_font: bool,
+        font: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.use_omarchy_font = use_font;
+        self.omarchy_font = font;
+        cx.notify();
+    }
+
+    pub fn active_omarchy_font(&self) -> Option<&str> {
+        self.omarchy_font.as_deref().filter(|_| self.use_omarchy_font)
+    }
+
+    pub fn refresh_font(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = backend
+                .run(|state| async move {
+                    let on = crate::settings::use_omarchy_font(&state.pool).await;
+                    let font = if on {
+                        crate::font::get_omarchy_font(&state).await.ok().flatten()
+                    } else {
+                        None
+                    };
+                    Ok::<_, String>((on, font))
+                })
+                .await;
+            let _ = this.update(cx, |popup, cx| {
+                if let Ok((on, font)) = res {
+                    popup.use_omarchy_font = on;
+                    popup.omarchy_font = font;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_font(cx);
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -514,9 +563,14 @@ impl Render for MenubarPopup {
                 )
         };
 
+        let active_font = self.active_omarchy_font().map(str::to_string);
+
         div()
             .id("menubar-popup-root")
             .debug_selector(|| "menubar-popup-root".into())
+            .when_some(active_font, |el, font| {
+                el.font_family(SharedString::from(font))
+            })
             .track_focus(&self.focus_handle)
             .size_full()
             .p(px(16.0))
