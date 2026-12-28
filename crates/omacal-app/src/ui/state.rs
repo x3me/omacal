@@ -448,9 +448,17 @@ pub struct CalendarStore {
     pub write_error: Option<String>,
     pub healing: Option<String>,
 
-    // Race-free search sequence guard
+    // Race-free search and view-load sequence guards
     search_seq: u64,
+    view_load_seq: u64,
     pub last_search_results: Option<SearchResults>,
+}
+
+pub(crate) enum ViewLoadPayload {
+    Week(WeekPayload),
+    Month(MonthPayload),
+    Year(YearPayload),
+    BigYear(BigYearPayload),
 }
 
 pub const YEAR_MIN: i32 = 1970;
@@ -541,6 +549,7 @@ impl CalendarStore {
             write_error: None,
             healing: None,
             search_seq: 0,
+            view_load_seq: 0,
             last_search_results: None,
         }
     }
@@ -617,6 +626,7 @@ impl CalendarStore {
                 .clamp(YEAR_MIN, YEAR_MAX);
         }
         self.view = next;
+        self.view_load_seq = self.view_load_seq.wrapping_add(1);
     }
 
     pub fn go_today(&mut self, now_ms: i64) {
@@ -630,10 +640,12 @@ impl CalendarStore {
             .clamp(YEAR_MIN, YEAR_MAX);
         self.big_year_num = self.year_num;
         self.reveal_now_request += 1;
+        self.view_load_seq = self.view_load_seq.wrapping_add(1);
     }
 
     pub fn pan_view(&mut self, days: i64) {
         let tz = self.tz();
+        self.view_load_seq = self.view_load_seq.wrapping_add(1);
         if self.view == View::Day {
             self.anchor_ms = step_days_in(self.anchor_ms, days, self.hide_weekends, &tz);
             return;
@@ -885,6 +897,8 @@ impl CalendarStore {
     }
 
     pub fn load_active_view(&mut self, cx: &mut Context<Self>) {
+        self.view_load_seq = self.view_load_seq.wrapping_add(1);
+        let seq = self.view_load_seq;
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -900,82 +914,91 @@ impl CalendarStore {
         let tz = self.tz();
 
         cx.spawn(async move |this, cx| {
-            enum Payload {
-                Week(WeekPayload),
-                Month(MonthPayload),
-                Year(YearPayload),
-                BigYear(BigYearPayload),
-            }
-            let res: Result<Payload, String> = backend
+            let res: Result<ViewLoadPayload, String> = backend
                 .run(move |state| async move {
                     match view {
                         View::Day => {
                             let pad = Some(pad_for(1) as u8);
                             crate::get_day(&state, anchor_ms, pad)
                                 .await
-                                .map(Payload::Week)
+                                .map(ViewLoadPayload::Week)
                         }
                         View::Week => {
                             if week_starts_today {
                                 let pad = Some(pad_for(week_view_days as usize) as u8);
                                 crate::get_range(&state, panned_week_start_ms, week_view_days, pad)
                                     .await
-                                    .map(Payload::Week)
+                                    .map(ViewLoadPayload::Week)
                             } else {
                                 let pad = Some(pad_for(7) as u8);
                                 crate::get_week(&state, panned_week_start_ms, pad)
                                     .await
-                                    .map(Payload::Week)
+                                    .map(ViewLoadPayload::Week)
                             }
                         }
                         View::Month => {
                             let z = super::logic::format::zoned_at(anchor_ms, &tz);
                             crate::get_month(&state, z.year() as i32, z.month() as u32)
                                 .await
-                                .map(Payload::Month)
+                                .map(ViewLoadPayload::Month)
                         }
                         View::Year => crate::get_year(&state, year_num)
                             .await
-                            .map(Payload::Year),
+                            .map(ViewLoadPayload::Year),
                         View::BigYear => crate::get_big_year(&state, big_year_num)
                             .await
-                            .map(Payload::BigYear),
+                            .map(ViewLoadPayload::BigYear),
                     }
                 })
                 .await;
 
             let _ = this.update(cx, |store, cx| {
-                match res {
-                    Ok(Payload::Week(w)) => {
-                        store.week = Some(w);
-                        store.error = None;
-                        store.pending_queue.reconcile(cp_pending);
-                        store.pending_responses.reconcile(cp_resp);
-                    }
-                    Ok(Payload::Month(m)) => {
-                        store.month = Some(m);
-                        store.error = None;
-                        store.pending_queue.reconcile(cp_pending);
-                        store.pending_responses.reconcile(cp_resp);
-                    }
-                    Ok(Payload::Year(y)) => {
-                        store.year = Some(y);
-                        store.error = None;
-                    }
-                    Ok(Payload::BigYear(by)) => {
-                        store.big_year = Some(by);
-                        store.error = None;
-                        store.pending_queue.reconcile(cp_pending);
-                        store.pending_responses.reconcile(cp_resp);
-                    }
-                    Err(e) => {
-                        store.error = Some(e);
-                    }
+                if store.apply_view_load_result(seq, cp_pending, cp_resp, res) {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(crate) fn apply_view_load_result(
+        &mut self,
+        seq: u64,
+        cp_pending: u64,
+        cp_resp: u64,
+        res: Result<ViewLoadPayload, String>,
+    ) -> bool {
+        if self.view_load_seq != seq {
+            return false;
+        }
+        match res {
+            Ok(ViewLoadPayload::Week(w)) => {
+                self.week = Some(w);
+                self.error = None;
+                self.pending_queue.reconcile(cp_pending);
+                self.pending_responses.reconcile(cp_resp);
+            }
+            Ok(ViewLoadPayload::Month(m)) => {
+                self.month = Some(m);
+                self.error = None;
+                self.pending_queue.reconcile(cp_pending);
+                self.pending_responses.reconcile(cp_resp);
+            }
+            Ok(ViewLoadPayload::Year(y)) => {
+                self.year = Some(y);
+                self.error = None;
+            }
+            Ok(ViewLoadPayload::BigYear(by)) => {
+                self.big_year = Some(by);
+                self.error = None;
+                self.pending_queue.reconcile(cp_pending);
+                self.pending_responses.reconcile(cp_resp);
+            }
+            Err(e) => {
+                self.error = Some(e);
+            }
+        }
+        true
     }
 
     pub fn refresh_status(&mut self, cx: &mut Context<Self>) {
@@ -2385,6 +2408,49 @@ mod tests {
         let cp = q.checkpoint();
         q.reconcile(cp);
         assert_eq!(q.pending_count(), 0);
+    }
+
+    #[test]
+    fn stale_view_load_responses_are_discarded() {
+        let mut s = test_store();
+        let day_seq = s.view_load_seq;
+
+        // Superseded by switch_view / go_today / pan_view
+        s.switch_view(View::Month);
+        assert!(s.view_load_seq > day_seq);
+        let month_seq = s.view_load_seq;
+        s.go_today(1_700_000_000_000);
+        assert!(s.view_load_seq > month_seq);
+        let today_seq = s.view_load_seq;
+        s.pan_view(7);
+        assert!(s.view_load_seq > today_seq);
+        s.switch_view(View::Week);
+        let week_seq = s.view_load_seq;
+
+        let stale_day_payload = WeekPayload {
+            days: Vec::new(),
+            all_day: Vec::new(),
+            all_day_events: Vec::new(),
+            overflow: Vec::new(),
+        };
+        assert!(!s.apply_view_load_result(
+            day_seq,
+            0,
+            0,
+            Ok(ViewLoadPayload::Week(stale_day_payload.clone())),
+        ));
+        assert!(s.week.is_none());
+
+        assert!(!s.apply_view_load_result(today_seq, 0, 0, Err("stale failure".into())));
+        assert!(s.error.is_none());
+
+        assert!(s.apply_view_load_result(
+            week_seq,
+            0,
+            0,
+            Ok(ViewLoadPayload::Week(stale_day_payload)),
+        ));
+        assert!(s.week.is_some());
     }
 }
 
