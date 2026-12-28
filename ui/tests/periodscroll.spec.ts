@@ -4,12 +4,27 @@ import {
   newAccumulator, resetAccumulator, swipePage, wheelPage,
 } from '../src/lib/periodscroll';
 import type { PanSample } from '../src/lib/weekwindow';
+import { MACOS_GESTURES, type Wheel } from './macos-trackpad';
 
 // The samples a swipe handler gathers: incremental vertical travel, px, stamped
 // on `performance.now()`'s clock. `velocityOf` sums the field called `days`,
 // which for this gesture carries pixels — see `swipePage`'s comment.
 const samples = (...px: number[]): PanSample[] =>
   px.map((d, i) => ({ t: i * 16, days: d }));
+
+// Replay the recorded horizontal travel on the vertical axis at its original cadence.
+function wheelPages(events: Wheel[]): number[] {
+  let a = newAccumulator();
+  let now = 0;
+  const pages: number[] = [];
+  for (const [dt, dy] of events) {
+    now += dt;
+    const r = wheelPage(a, dy, now);
+    a = r.acc;
+    if (r.page) pages.push(r.page);
+  }
+  return pages;
+}
 
 test.describe('the wheel page accumulator', () => {
   test('one mouse notch earns exactly one page', () => {
@@ -88,15 +103,26 @@ test.describe('the wheel page accumulator', () => {
     expect(pages).toEqual([-1]);
   });
 
-  test('a fresh push can interrupt fading momentum in the same direction', () => {
-    let a = wheelPage(newAccumulator(), 60, 0).acc;
-    const pages = [];
-    for (const [i, dy] of [30, 15, 7, 3, 12, 25, 30].entries()) {
-      const r = wheelPage(a, dy, 12 + i * 12);
-      a = r.acc;
-      if (r.page) pages.push(r.page);
+  test('each recorded MacBook flick pages exactly once in its direction', () => {
+    for (const { gesture, swipes } of MACOS_GESTURES) {
+      for (const [i, { kind, events }] of swipes.entries()) {
+        if (kind !== 'flick') continue;
+        const direction = Math.sign(events[0][1]);
+        expect.soft(wheelPages(events), `gesture ${gesture}, swipe ${i}`).toEqual([direction]);
+      }
     }
-    expect(pages).toEqual([1]);
+  });
+
+  test('a fresh push can interrupt a fading tail only after momentum has begun', () => {
+    const pages = (...deltas: number[]) => wheelPages(deltas.map((dy) => [12, dy]));
+    const decay = [60, 54, 49, 44, 40, 36];
+    const dipAndPush = [30, 15, 7, 3, 12, 25, 30];
+    // At finger lift the jump can be the start of macOS momentum.
+    expect(pages(60, ...dipAndPush)).toEqual([1]);
+    // A bump while momentum is still strong belongs to the same flick.
+    expect(pages(...decay, 60)).toEqual([1]);
+    // Once momentum has faded, the same dip and push earns a new page without a pause.
+    expect(pages(...decay, ...dipAndPush)).toEqual([1, 1]);
   });
 
   test('a long momentum tail pages exactly once', () => {

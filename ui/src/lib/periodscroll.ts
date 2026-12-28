@@ -9,8 +9,8 @@
 // momentum is not a second gesture, and a slow drag is not one at all.
 
 import {
-  MOMENTUM_GAP_MS, momentumTail, STRONG_SWIPE_MIN_PX, STRONG_SWIPE_PX_PER_MS,
-  velocityOf, type PanSample,
+  MOMENTUM_GAP_MS, NO_DECAY, STRONG_SWIPE_MIN_PX, STRONG_SWIPE_PX_PER_MS,
+  decayStep, momentumBegun, momentumTail, velocityOf, type DecayRun, type PanSample,
 } from './weekwindow';
 
 /** Vertical wheel travel, in px, gathered before a page is earned. One mouse
@@ -29,7 +29,7 @@ export const PAGE_EASE = 'cubic-bezier(.22,.61,.36,1)';
  *  is down/forward. */
 export type PageAccumulator = {
   acc: number;
-  tail: { at: number; sign: number; abs: number; peak: number } | null;
+  tail: { at: number; sign: number; abs: number; peak: number; decay: DecayRun } | null;
 };
 
 export function newAccumulator(): PageAccumulator {
@@ -53,9 +53,15 @@ export function wheelPage(
     travel = 0;
   }
   if (tail && sign === tail.sign) {
-    const faded = tail.abs <= tail.peak / 3;
+    // At finger lift the deltas can dip before macOS starts momentum faster.
+    // Only a jump after Week's detector has seen momentum can be a new push.
+    const inMomentum = momentumBegun(tail.decay);
+    const faded = inMomentum && tail.abs <= tail.peak / 3;
     if (!faded || momentumTail(tail, dy, now)) {
-      return { acc: { acc: 0, tail: { at: now, sign, abs, peak: Math.max(tail.peak, abs) } }, page: 0 };
+      // Remember the onset even when the last few pixels no longer decay steadily.
+      const decay = inMomentum ? tail.decay : decayStep(tail.decay, dy);
+      const next = { at: now, sign, abs, peak: Math.max(tail.peak, abs), decay };
+      return { acc: { acc: 0, tail: next }, page: 0 };
     }
     tail = null;
     travel = 0;
@@ -65,7 +71,8 @@ export function wheelPage(
     // Keep the clock moving while a reversal gathers enough travel to page.
     return { acc: { acc: travel, tail: tail && { ...tail, at: now } }, page: 0 };
   }
-  return { acc: { acc: 0, tail: { at: now, sign, abs, peak: abs } }, page: travel > 0 ? 1 : -1 };
+  const next = { at: now, sign, abs, peak: abs, decay: decayStep(NO_DECAY, dy) };
+  return { acc: { acc: 0, tail: next }, page: travel > 0 ? 1 : -1 };
 }
 
 /** End the gesture: drop sub-threshold travel so it cannot be resumed by the
