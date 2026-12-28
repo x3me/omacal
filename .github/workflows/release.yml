@@ -43,8 +43,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libxkbcommon-dev libfontconfig1-dev libfreetype-dev \
-            libwayland-dev libxcb1-dev libssl-dev pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+            libfreetype-dev libwayland-dev libxcb1-dev libssl-dev pkg-config \
             build-essential curl wget file jq rpm zsync
           command -v gh >/dev/null 2>&1 || sudo apt-get install -y gh
           for tool in gh jq file curl; do

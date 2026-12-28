@@ -21,9 +21,11 @@ The GPUI replacement beats the Tauri/Svelte baseline across all primary R3 targe
 | Hardware | Apple M5 Max, 18 cores, 36 GiB RAM | Apple M5 Max, 18 cores, 36 GiB RAM |
 | System Load (pre-run) | `1.89 1.64 1.62` | `1.89 2.33 2.46` |
 | Rust / Cargo | `rustc 1.100.1` / `cargo 1.100.1` | `rustc 1.100.1` / `cargo 1.100.1` |
-| Cargo Release Profile | `strip = "symbols"`, `lto = "thin"`, `codegen-units = 1`, `opt-level = 3` | Identical (`Cargo.toml`) |
+| Cargo Release Profile | `strip = "symbols"`, `lto = "thin"`, `codegen-units = 1`, `opt-level = 3`, `panic = "unwind"` (`Cargo.toml` at `9620654`) | `opt-level = "s"`, `lto = true`, `strip = "symbols"`, `codegen-units = 1`, `panic = "unwind"` (`Cargo.toml`) |
 | Build Command | `./ui/node_modules/.bin/tauri build --bundles app --ci` | `./scripts/package-macos.sh` |
 | Runtime Process Model | 4 processes (`omacal` + 3 `com.apple.WebKit.*` XPC helpers) | 1 process (`omacal`, `0` WebKit helpers) |
+
+Profile note: The GPUI release profile uses `opt-level = "s"` with full `lto = true` (while preserving `panic = "unwind"`) because GPUI statically links its Metal/platform/text/SVG rendering stack directly into `omacal` instead of delegating UI rendering to the OS `WKWebView` framework; size-tuned optimization and full LTO trim code size and cross-crate monomorphizations, while `panic = "unwind"` keeps Tokio background sync and reminder tasks isolated from the resident process.
 
 ## 3. Methodology
 

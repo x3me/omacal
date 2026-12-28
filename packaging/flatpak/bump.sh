@@ -45,6 +45,15 @@ sed -i \
   -e "\|^ *url: https://github.com/$repo/archive/refs/tags/.*\.tar\.gz\$|{n;s|^\( *sha256: \)[0-9a-f]\{64\}\$|\1$sha|}" \
   "$manifest"
 
+if command -v flatpak-cargo-generator >/dev/null 2>&1; then
+  tar -xzf "$tmp/omacal.tar.gz" -C "$tmp" --wildcards "*/Cargo.lock"
+  lockfile=$(find "$tmp" -name Cargo.lock | head -1)
+  [ -n "$lockfile" ] || { echo "Cargo.lock missing from release tarball" >&2; exit 1; }
+  flatpak-cargo-generator "$lockfile" -o cargo-sources.json
+else
+  echo "warning: flatpak-cargo-generator not found; regenerate cargo-sources.json from Cargo.lock before submitting" >&2
+fi
+
 entry="<release version=\"$version\" date=\"${date:-$(date -u +%F)}\"/>"
 if grep -q "<release version=\"$version\"" "$metainfo"; then
   echo "metainfo already lists $version"

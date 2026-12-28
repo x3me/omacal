@@ -17,6 +17,7 @@ DO_MANIFEST=0
 ASSETS_DIR=""
 MANIFEST_OUT=""
 MANIFEST_VERSION=""
+ALLOW_UNSIGNED=0
 GITHUB_REPO="${GITHUB_REPOSITORY:-x3me/omacal}"
 APPLE_SIGNED="${APPLE_SIGNED:-false}"
 
@@ -39,6 +40,7 @@ Options:
   --manifest-out <path>  Output path for latest.json (default: <assets-dir>/latest.json)
   --version <ver>        Override version string (without leading 'v')
   --repo <owner/name>    GitHub repository slug (default: x3me/omacal)
+  --allow-unsigned       Omit AppImages lacking a .sig instead of failing
   -h, --help             Show this help message
 EOF
 }
@@ -100,6 +102,10 @@ while [[ $# -gt 0 ]]; do
             GITHUB_REPO="$2"
             shift 2
             ;;
+        --allow-unsigned)
+            ALLOW_UNSIGNED=1
+            shift
+            ;;
         *)
             echo "error: unknown option '$1'" >&2
             usage >&2
@@ -142,7 +148,15 @@ assemble_manifest() {
         suffix="${pair%%:*}"
         key="${pair#*:}"
         image="$(find "${assets_dir}" -maxdepth 2 -type f -name "omacal_*_${suffix}.AppImage" | head -1 || true)"
-        if [[ -n "${image}" && -s "${image}.sig" ]]; then
+        if [[ -n "${image}" ]]; then
+            if [[ ! -s "${image}.sig" ]]; then
+                if [[ "${ALLOW_UNSIGNED}" -eq 1 ]]; then
+                    echo "warning: skipping unsigned AppImage ${image} (--allow-unsigned)" >&2
+                    continue
+                fi
+                echo "error: missing or empty signature file ${image}.sig (pass --allow-unsigned to omit unsigned AppImages)" >&2
+                exit 1
+            fi
             local base
             base="$(basename "${image}")"
             sig="$(cat "${image}.sig")"

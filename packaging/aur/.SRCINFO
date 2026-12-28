@@ -9,6 +9,7 @@ pkgbase = omacal
 	makedepends = cargo
 	makedepends = pkgconf
 	depends = libxkbcommon
+	depends = libxkbcommon-x11
 	depends = fontconfig
 	depends = freetype2
 	depends = openssl

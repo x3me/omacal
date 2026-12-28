@@ -2,9 +2,10 @@
 
 > **Just want to use it?** The [releases
 > page](https://github.com/x3me/omacal/releases) carries a `.dmg` (Apple
-> Silicon, unsigned for now: right-click → Open to get past Gatekeeper) with
-> credentials included — no Google Cloud project, no config file. Everything
-> below is for building and running from source.
+> Silicon, Developer ID signed and notarized since v0.5.0; for unsigned local
+> builds or releases before v0.5.0, right-click → Open to get past Gatekeeper)
+> with credentials included — no Google Cloud project, no config file.
+> Everything below is for building and running from source.
 
 ## What the macOS build does and doesn't do (as of v0.4.4)
 
@@ -114,7 +115,8 @@ and whenever the window regains focus.
 
 ## Settings
 
-Behind the **hamburger** in the header, in five tabs.
+Behind the **hamburger** in the header, in seven tabs (`General`, `Appearance`,
+`Menu bar`, `Calendars`, `Accounts`, `Notifications`, and `About`).
 
 **General** — the sync interval. Default 5 minutes, and it will not go below one
 minute: Google's quota is finite and a desktop app has no business polling

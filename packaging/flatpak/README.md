@@ -15,13 +15,14 @@ D-Bus, and single-instance forwarding uses a Unix domain socket
 (`crates/omacal-app/src/desktop/single_instance.rs`), so no GTK3, WebKitGTK,
 Node, or `libayatana-appindicator` stack is needed.
 
-Four files ride along with the manifest:
+Five files ride along with the manifest:
 
 | File | Why it exists |
 | --- | --- |
+| `cargo-sources.json` | Offline Cargo crate sources generated from `Cargo.lock` via `flatpak-cargo-generator` |
 | `io.extremelabs.omacal.desktop` | Flatpak desktop entries must carry the Flatpak app id |
 | `io.extremelabs.omacal.metainfo.xml` | AppStream metadata required by Flathub |
-| `bump.sh` | Points the manifest at a release tag: URL, checksum, `<release>` entry |
+| `bump.sh` | Points the manifest at a release tag: URL, checksum, `cargo-sources.json`, `<release>` entry |
 | `flathub.json` | Restricts initial Flathub architecture builds if needed |
 
 The Flatpak app id is `io.extremelabs.omacal` (verified under `extremelabs.io`).
@@ -36,9 +37,14 @@ Install `flatpak`, `flatpak-builder`, and the GNOME + Rust SDK extensions:
     flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
     flatpak install -y flathub org.gnome.Platform//50 org.gnome.Sdk//50 org.freedesktop.Sdk.Extension.rust-stable//25.08
 
-For offline Flathub builds, generate `cargo-sources.json` from the workspace
-`Cargo.lock` with `flatpak-cargo-generator` and add it to the `omacal` module
-`sources` list in `io.extremelabs.omacal.yml`.
+Offline Flathub builds vendor every crate listed in `cargo-sources.json` into
+`/run/build/omacal/cargo`. Whenever `Cargo.lock` changes, regenerate
+`cargo-sources.json` with `flatpak-cargo-generator`:
+
+    flatpak-cargo-generator Cargo.lock -o packaging/flatpak/cargo-sources.json
+
+`packaging/flatpak/bump.sh` runs that step automatically when
+`flatpak-cargo-generator` is on `PATH`.
 
 Then, from the repo root:
 

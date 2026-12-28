@@ -12,7 +12,7 @@ StatusNotifierItem tray integration, and the `omacal.upcoming` bar widget.
 ## Prerequisites
 
     sudo pacman -S --needed base-devel curl wget file openssl pkgconf \
-      libxkbcommon fontconfig freetype2 hicolor-icon-theme xdg-utils
+      libxkbcommon libxkbcommon-x11 fontconfig freetype2 hicolor-icon-theme xdg-utils
 
 Plus **Rust** (stable, via [rustup](https://rustup.rs)).
 

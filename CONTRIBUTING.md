@@ -23,8 +23,8 @@ If you do need real Google data, see `docs/running-on-macos.md` or
 Rust stable (via [rustup](https://rustup.rs)) and the GPUI system libraries on
 Linux:
 
-- Arch: `libxkbcommon fontconfig freetype2 openssl pkgconf`
-- Debian/Ubuntu: `libxkbcommon-dev libfontconfig1-dev libfreetype-dev libwayland-dev libxcb1-dev libssl-dev pkg-config build-essential`
+- Arch: `libxkbcommon libxkbcommon-x11 fontconfig freetype2 openssl pkgconf`
+- Debian/Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libwayland-dev libxcb1-dev libssl-dev pkg-config build-essential`
 - macOS: Xcode Command Line Tools (`xcode-select --install`)
 
 ## The suites

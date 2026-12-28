@@ -74,6 +74,7 @@ modules:
           url: https://api.github.com/repos/x3me/omacal/releases/latest
           version-query: .tag_name | sub("^v"; "")
           url-query: '"https://github.com/x3me/omacal/archive/refs/tags/v" + $version + ".tar.gz"'
+      - cargo-sources.json
       - type: file
         path: io.extremelabs.omacal.desktop
       - type: file
