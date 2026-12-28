@@ -1,4 +1,5 @@
-//! Keeping WebKit's DMA-BUF renderer off the Nvidia driver — and only there.
+//! Keeping WebKit's DMA-BUF renderer off the Nvidia driver — only there, and
+//! only for a WebKit that needs it.
 //!
 //! Under the proprietary Nvidia driver, WebKitGTK's DMA-BUF renderer can fail
 //! to allocate its GBM buffers, and the window comes up blank — on the machine
@@ -10,6 +11,12 @@
 //! scroll sluggish. renCal shipped the blanket version and had to walk it
 //! back (their #45 then #102); this is the scoped version, so we skip the
 //! first half of that experiment.
+//!
+//! It stopped being a fix, too (#246). On a current WebKitGTK the path that is
+//! left with the renderer off loses the page as soon as anything is drawn over
+//! it: a click on the calendar emptied the whole window. WebKit repaired the
+//! renderer's own Nvidia fault meanwhile, so from [`RENDERER_FIXED_IN`] on a
+//! Wayland session keeps it.
 //!
 //! WebKit renders on the session's EGL display — the compositor's GPU. So
 //! the variable is set only when *that* GPU is the Nvidia one, not merely
@@ -24,6 +31,14 @@ use std::path::Path;
 /// holding the boot GPU on a hybrid machine means the compositor renders
 /// there and the workaround must not fire.
 const MESA_GPU_DRIVERS: [&str; 4] = ["i915", "xe", "amdgpu", "radeon"];
+
+/// The first WebKitGTK whose DMA-BUF renderer is trusted on Nvidia.
+///
+/// WebKit's fix is bug 324551: the renderer broke the compositor's explicit
+/// sync rule, and the compositor closed the connection. It is in the sources
+/// of 2.54.2 already; 2.54.3 is the version the reporter of #246 ran with the
+/// renderer on, and nobody has shown an older one to work.
+const RENDERER_FIXED_IN: (u32, u32, u32) = (2, 54, 3);
 
 /// A render device as [`nvidia_backs_session`] sees it: which kernel driver
 /// bound it, and whether the firmware booted on it.
@@ -48,14 +63,47 @@ pub(crate) fn apply_if_needed() {
         return;
     }
 
-    if nvidia_backs_session(compositor_primary_driver(), &gpus()) {
-        tracing::info!("Nvidia GPU backs the session; disabling WebKit's DMA-BUF renderer");
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-    } else {
+    if !nvidia_backs_session(compositor_primary_driver(), &gpus()) {
         tracing::info!(
             "Nvidia driver present but another GPU backs the session; \
              keeping WebKit's DMA-BUF renderer"
         );
+        return;
+    }
+
+    // The library this process runs on, not the one it was built against: the
+    // AppImage carries an older WebKit than the desktop around it.
+    let webkit = tauri::webview_version().ok();
+    let var = |name| std::env::var(name).ok();
+    let wayland = on_wayland(var("GDK_BACKEND").as_deref(), var("WAYLAND_DISPLAY").as_deref());
+    if renderer_works_on_nvidia(webkit.as_deref(), wayland) {
+        tracing::info!(webkit, "Nvidia GPU backs the session; keeping WebKit's DMA-BUF renderer");
+    } else {
+        tracing::info!(webkit, wayland, "Nvidia GPU backs the session; disabling WebKit's DMA-BUF renderer");
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+}
+
+/// Whether this WebKitGTK's DMA-BUF renderer can be left on over Nvidia.
+///
+/// Wayland only: the fault that was fixed is a Wayland one, and X11 has
+/// nobody's word that the renderer works there. A version that cannot be read
+/// is an old one.
+fn renderer_works_on_nvidia(webkit: Option<&str>, wayland: bool) -> bool {
+    let version = webkit.and_then(|v| {
+        let mut parts = v.split('.').map(|n| n.parse::<u32>().ok());
+        Some((parts.next()??, parts.next()??, parts.next()??))
+    });
+    wayland && version.is_some_and(|v| v >= RENDERER_FIXED_IN)
+}
+
+/// Whether GTK will open its window on Wayland: the first backend
+/// `GDK_BACKEND` names, and without one, Wayland wherever there is a
+/// compositor to ask.
+fn on_wayland(gdk_backend: Option<&str>, wayland_display: Option<&str>) -> bool {
+    match gdk_backend.and_then(|b| b.split(',').map(str::trim).find(|b| ["wayland", "x11"].contains(b))) {
+        Some(backend) => backend == "wayland",
+        None => wayland_display.is_some_and(|d| !d.is_empty()),
     }
 }
 
@@ -214,6 +262,41 @@ mod tests {
     #[test]
     fn an_unresolvable_explicit_device_keeps_the_renderer() {
         assert!(!nvidia_backs_session(Some(None), &[gpu("nvidia", true)]));
+    }
+
+    /// #246: WebKitGTK 2.54.3 under Hyprland, where the calendar vanished at a
+    /// click with the renderer off and stayed with it on.
+    #[test]
+    fn a_webkit_with_the_nvidia_fix_keeps_the_renderer_on_wayland() {
+        for fixed in ["2.54.3", "2.54.6", "2.56.0", "3.0.0"] {
+            assert!(renderer_works_on_nvidia(Some(fixed), true), "{fixed}");
+        }
+    }
+
+    /// 2.9.9 is here for its digits: as text it sorts after 2.54.3.
+    #[test]
+    fn an_older_webkit_or_an_unreadable_version_loses_the_renderer() {
+        for old in ["2.54.2", "2.52.5", "2.9.9", "1.99.9", "2.54", "", "unknown"] {
+            assert!(!renderer_works_on_nvidia(Some(old), true), "{old:?}");
+        }
+        assert!(!renderer_works_on_nvidia(None, true));
+    }
+
+    #[test]
+    fn x11_loses_the_renderer_whatever_the_webkit() {
+        assert!(!renderer_works_on_nvidia(Some("2.54.3"), false));
+    }
+
+    #[test]
+    fn the_backend_gtk_is_told_to_use_outranks_the_session() {
+        assert!(on_wayland(None, Some("wayland-1")));
+        assert!(!on_wayland(None, None), "an X11 session");
+        assert!(!on_wayland(None, Some("")));
+        assert!(!on_wayland(Some("x11"), Some("wayland-1")), "XWayland, asked for");
+        assert!(!on_wayland(Some("x11,wayland"), Some("wayland-1")), "the first one named");
+        assert!(on_wayland(Some("wayland,x11,*"), Some("wayland-1")));
+        assert!(on_wayland(Some("*"), Some("wayland-1")), "any backend is GTK's own choice");
+        assert!(on_wayland(Some(""), Some("wayland-1")));
     }
 
     /// Sysfs yielded nothing at all, but `/proc/driver/nvidia/version` got us

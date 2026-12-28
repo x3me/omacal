@@ -272,6 +272,14 @@ step was skipped. The message names the exact path it looked for.
 
 **Blank window** — check `npm --prefix ui run build` succeeds, then rerun.
 
+**The window is blank, or empties on a click, with an Nvidia card**: omacal
+turns WebKit's DMA-BUF renderer off on Nvidia, and leaves it on under Wayland
+from WebKitGTK 2.54.3, where it works and turning it off is what empties the
+window. `omacal.log` says which it chose. If it chose wrong for your machine,
+quit omacal from the tray and start it with the other choice, `0` for on or
+`1` for off, and tell us which one worked:
+`WEBKIT_DISABLE_DMABUF_RENDERER=0 omacal`.
+
 **Dropdown menus and checkboxes are light on a dark theme** (AppImage,
 before v0.20.0) — the AppImage's launch hook exported `GTK_THEME=Adwaita:light`,
 which makes GTK ignore the dark hint omacal sets. omacal now drops that
