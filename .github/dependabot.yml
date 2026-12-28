@@ -13,15 +13,6 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
 
-  - package-ecosystem: npm
-    directory: /ui
-    schedule:
-      interval: monthly
-    groups:
-      npm-compatible:
-        patterns: ["*"]
-        update-types: [minor, patch]
-
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -29,9 +20,3 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-    ignore:
-      # Held at v0 on purpose: action-v1 renames the macOS bundle with the
-      # version and rewrites latest.json's URLs, which the release workflow's
-      # rename step and manifest job both build on. See release.yml.
-      - dependency-name: tauri-apps/tauri-action
-        update-types: ["version-update:semver-major"]

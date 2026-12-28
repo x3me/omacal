@@ -30,9 +30,6 @@ provider there.
 ## Prerequisites
 
 - **Rust** (stable), via [rustup](https://rustup.rs).
-- **Node.js and npm** (any current LTS).
-- **The Tauri CLI**: `cargo install tauri-cli --version "^2"` (gives you the
-  `cargo tauri` subcommand used throughout this guide).
 - **Xcode Command Line Tools**: `xcode-select --install`.
 
 `sqlite3` is not needed at all. It used to be, for the sync interval; that is a
@@ -40,8 +37,7 @@ control in Settings now.
 
 ## Look at it first, without any credentials
 
-    npm --prefix ui install
-    OMACAL_SEED_DEMO=1 cargo tauri dev
+    OMACAL_SEED_DEMO=1 cargo run -p omacal
 
 Demo mode writes to a **separate database** (`omacal-demo.db`) and never calls
 Google, so it cannot touch or invent real calendar data. The header shows a
@@ -99,7 +95,7 @@ macOS Keychain, under the service name `omacal`, keyed by your account email.
 
 ### 5. Run and sign in
 
-    cargo tauri dev
+    cargo run -p omacal
 
 Click **Connect Google Calendar**. A browser opens; grant access; the tab
 confirms and closes. The first sync runs automatically, then every 5 minutes
@@ -109,12 +105,12 @@ and whenever the window regains focus.
 
 | Command | What it does |
 | --- | --- |
-| `cargo tauri dev` | Run the app against your real calendar |
-| `OMACAL_SEED_DEMO=1 cargo tauri dev` | Run against synthetic demo data |
-| `cargo test --workspace` | Rust suite |
-| `npm --prefix ui run test:ui` | UI component + visual-regression suite (WebKit + Chromium) |
-| `npm --prefix ui run check` | TypeScript and Svelte type checking |
-| `cargo tauri build` | Build a release `.app` |
+| `cargo run -p omacal` | Run the app against your real calendar |
+| `OMACAL_SEED_DEMO=1 cargo run -p omacal` | Run against synthetic demo data |
+| `cargo test --workspace --no-fail-fast` | Rust unit and backend suites |
+| `cargo test -p omacal --features test-support --no-fail-fast` | GPUI UI interaction suite |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Lint workspace with warnings denied |
+| `./scripts/package-macos.sh --dmg` | Build a release `.app` bundle, `.app.tar.gz`, and `.dmg` |
 
 ## Settings
 
@@ -284,7 +280,8 @@ ends with `Create it with client_id and client_secret.`
 **"state mismatch — possible CSRF, sign-in aborted"** — a stale browser tab hit
 the loopback listener. Close it and retry.
 
-**Blank window** — check `npm --prefix ui run build` succeeds, then rerun.
+**Blank or unstyled build** — run `cargo check -p omacal` to confirm GPUI and
+Metal shaders compile cleanly, then rerun.
 
 ## What is not built yet
 
@@ -300,11 +297,10 @@ real buttons, and a click that lands the calendar on the occurrence — the
 Omarchy feature set, minus only the sticky invitation toast, whose
 banner-versus-alert persistence macOS reserves for the user's own System
 Settings. What stays unreliable is the **unbundled** run this document is
-about: `cargo tauri dev` has no bundle identity, the centre refuses on
-principle, and the old best-effort plugin path fails quietly by design — no
-error banner, no retry loop, and the reminder is still recorded as fired so a
-refusing transport cannot turn into an unbounded retry. To see a real macOS
-notification, test against a bundled build.
+about: `cargo run -p omacal` has no bundle identity, so `UNUserNotificationCenter`
+refuses on principle and unbundled runs use a quiet no-op notifier rather than
+crashing or retrying. To test real macOS notifications, build the bundle with
+`./scripts/package-macos.sh` and launch `target/release/bundle/macos/OmaCal.app`.
 
 All three residuals in §7 of
 `docs/superpowers/specs/2026-08-08-omacal-form-time-boundary-design.md` are now

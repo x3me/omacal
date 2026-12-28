@@ -3,8 +3,8 @@
 **Site, downloads and the CLI guide: [omacal.app](https://omacal.app)**
 
 A native desktop calendar for **Google Calendar, iCloud and any CalDAV
-server**. Born on Omarchy Linux; runs on any Linux and on macOS. Tauri v2,
-Rust, Svelte 5. **No servers**: your events live in a local database, your
+server**. Born on Omarchy Linux; runs on any Linux and on macOS. Written in
+Rust with GPUI. **No servers**: your events live in a local database, your
 tokens in your keyring, and nothing of yours passes through us.
 
 ![OmaCal's Week view](docs/images/omacal-week.webp)

@@ -1,15 +1,13 @@
-# Release builds with the official client pair baked in (distribution §1, §5).
+# Release builds with the official client pair baked in (docs/distribution.md).
 #
-# Two ways in, deliberately:
-#   - pushing a tag `v*` builds every artifact and attaches it to a *draft*
-#     GitHub Release — draft so the notes get written by a person before
-#     anything is announced;
-#   - workflow_dispatch builds the same artifacts and attaches nothing, so the
+# Two ways in:
+#   - pushing a tag `v*` builds every artifact and attaches it to a draft
+#     GitHub Release so release notes can be reviewed before publishing;
+#   - workflow_dispatch builds the same artifacts without publishing, so the
 #     pipeline can be smoke-tested without cutting a release.
 #
-# The credentials arrive as repository secrets and are read at *compile* time
-# by `load_config_from`'s embedded fallback (src-tauri/src/lib.rs). A fork PR
-# cannot see the secrets and this workflow does not run on PRs at all.
+# Credentials arrive as repository secrets and are read at compile time by
+# `load_config_from`'s embedded fallback (`crates/omacal-app/src/lib.rs`).
 
 name: release
 
@@ -27,24 +25,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 22.04 rather than latest: webkit2gtk-4.1 is what the app links
-          # against, and older glibc keeps the AppImage runnable on more
-          # distros than the runner it was built on.
           - platform: ubuntu-22.04
-          # The same build on ARM, for Omarchy on Apple Silicon (Asahi) and
-          # any other aarch64 Linux. GitHub's arm64 runners are free for
-          # public repositories. Every Linux step below reads the machine's
-          # architecture rather than naming one, so this line is the whole
-          # difference between the two jobs.
           - platform: ubuntu-22.04-arm
           - platform: macos-latest
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -52,50 +38,53 @@ jobs:
         with:
           workspaces: ". -> target"
 
-      - name: Linux system dependencies
+      - name: Linux system and packaging dependencies
         if: startsWith(matrix.platform, 'ubuntu')
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev build-essential curl wget file jq \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
-            xdg-utils
-          # xdg-utils: the AppImage bundler copies the host's /usr/bin/xdg-open
-          # into the image and fails without one (the repair step below then
-          # removes it again). The x64 image ships it; the arm64 one does not.
-          # The arm64 runner is a partner image with a smaller toolset than
-          # the x64 one. `gh` is needed by the attach step, which only a tag
-          # push runs — the v0.5.0 lesson is that a tool missing there is
-          # found on release day. Checked here, on every run, smoke included.
+            libxkbcommon-dev libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxcb1-dev libssl-dev pkg-config \
+            build-essential curl wget file jq rpm zsync
           command -v gh >/dev/null 2>&1 || sudo apt-get install -y gh
           for tool in gh jq file curl; do
             command -v "$tool" >/dev/null 2>&1 || { echo "$tool is missing" >&2; exit 1; }
           done
 
-      - name: UI dependencies
-        run: npm --prefix ui install
+          cargo install cargo-deb --locked
+          cargo install cargo-generate-rpm --locked
 
-      # Build only — attaching happens after the AppImage is repaired below.
-      # (tauri-action's own release upload would publish the artifact before
-      # the strip step could touch it.)
-      # macOS signing + notarization ride entirely on these env vars: absent
-      # secrets mean the bundler builds unsigned, exactly as before, so this
-      # plumbing is a no-op until the Apple Developer credentials land. The
-      # names are the tauri bundler's own contract:
-      #   APPLE_CERTIFICATE            base64 of the Developer ID Application .p12
-      #   APPLE_CERTIFICATE_PASSWORD   the .p12's export password
-      #   APPLE_SIGNING_IDENTITY       "Developer ID Application: <name> (<team id>)"
-      #   APPLE_API_ISSUER/KEY(+file)  App Store Connect API key, for notarytool
-      # The updater signing key is here too, so the macOS .app.tar.gz updater
-      # artifact is minisign-signed at build; on Linux the post-repack step
-      # below re-signs the AppImage and overwrites the bundler's own .sig.
-      # Exported through GITHUB_ENV, and only when non-empty: an absent
-      # repository secret arrives as an EMPTY string, and the bundler treats
-      # the mere presence of APPLE_CERTIFICATE as "certificate provided" —
-      # the first smoke run failed importing a zero-byte keychain cert. A
-      # variable that is not set at all is the only honest way to say "build
-      # unsigned, as before".
-      - name: Stage the Apple signing environment
+          arch=$(uname -m)
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${arch}.AppImage"
+          chmod +x "$HOME/.local/bin/appimagetool"
+          if curl -fsSL -o "$HOME/.local/bin/linuxdeploy" \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${arch}.AppImage"; then
+            chmod +x "$HOME/.local/bin/linuxdeploy"
+          else
+            rm -f "$HOME/.local/bin/linuxdeploy"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install minisign
+        if: env.HAS_MINISIGN_KEY == 'true'
+        env:
+          HAS_MINISIGN_KEY: ${{ secrets.MINISIGN_KEY != '' || secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install minisign
+          else
+            sudo apt-get install -y minisign || {
+              arch=$(uname -m)
+              curl -fsSL -o /tmp/minisign.tar.gz \
+                "https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-linux.tar.gz"
+              tar -xzf /tmp/minisign.tar.gz -C /tmp
+              install -Dm755 "/tmp/minisign-linux/${arch}/minisign" "$HOME/.local/bin/minisign"
+            }
+          fi
+
+      - name: Stage Apple signing environment
         if: startsWith(matrix.platform, 'macos')
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -119,202 +108,30 @@ jobs:
             echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/apple-api-key.p8" >> "$GITHUB_ENV"
           fi
 
-      # Held at v0 on purpose (2026-09-06). action-v1 names the macOS
-      # `.app.tar.gz` and its `.sig` with the version, and writes GitHub API
-      # URLs into latest.json in place of browser download URLs; the rename
-      # step and the manifest job below both build on v0's names. Moving to
-      # v1 is a change to those two, not a version edit, and Dependabot is
-      # told the same in .github/dependabot.yml.
-      #
-      # The CLI is the one ui/package-lock.json pins, not tauri-action's
-      # default: with no package.json at the root the action runs `npm
-      # install -g @tauri-apps/cli@v2`, the newest 2.x on the day. 2.12.1
-      # (2026-09-30) bundled a different AppImage — no xdg-open, a pinned
-      # linuxdeploy — and the repair below, written against the old layout,
-      # failed the v5.2.1 cut. A new bundler is a change made on purpose,
-      # through the lockfile, not one a tag picks up — and one that is not
-      # proven until this repair step has run against its image: CI never
-      # bundles, and the 2.12.4 bump failed the first v6.2.0 cut the same way.
-      - name: Build the bundles
-        uses: tauri-apps/tauri-action@v0
-        with:
-          tauriScript: ${{ github.workspace }}/ui/node_modules/.bin/tauri
+      - name: Package Linux bundles
+        if: startsWith(matrix.platform, 'ubuntu')
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OMACAL_CLIENT_ID: ${{ secrets.OMACAL_CLIENT_ID }}
           OMACAL_CLIENT_SECRET: ${{ secrets.OMACAL_CLIENT_SECRET }}
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          MINISIGN_KEY_PASSWORD: ${{ secrets.MINISIGN_KEY_PASSWORD }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-
-      # The bundler ships Ubuntu's whole Wayland client stack inside the
-      # AppImage. On hosts with a newer Mesa (Arch, so Omarchy itself) the
-      # system EGL refuses those older libs — `EGL_BAD_PARAMETER` — and the
-      # webview renders a blank window (proven on Omarchy, 2026-08-14).
-      # Every desktop the AppImage can run on ships its own libwayland, so
-      # remove the bundled copies and let the host's be found.
-      - name: Strip bundled Wayland libraries from the AppImage
-        if: startsWith(matrix.platform, 'ubuntu')
         run: |
-          cd target/release/bundle/appimage
-          image=$(ls *.AppImage)
-          ./"$image" --appimage-extract >/dev/null
-          # The extraction writes every directory 0700, whatever the image
-          # holds, and appimagetool's continuous build of 2026-10-31 refuses
-          # to pack a root it cannot show other users (earlier builds packed
-          # it as it was). 0755 directories and readable files are what the
-          # bundler itself writes.
-          chmod -R a+rX squashfs-root
-          rm -v squashfs-root/usr/lib/libwayland-*
-          # The bundled Debian xdg-open shadows the host's own launcher (the
-          # AppImage prepends its usr/bin to PATH) and execs the browser
-          # handler directly, re-sanitising nothing — half of issue #1. The
-          # host's xdg-open is the one that knows how the host opens things;
-          # `browser::open_external` also filters the child's PATH, for every
-          # image shipped before this line existed. The 2.12 bundler ships no
-          # xdg-open at all, so this removes one only if a bundler brings it
-          # back; the check after the repack holds either way.
-          rm -fv squashfs-root/usr/bin/xdg-open
-          # The image's own icon — what `.DirIcon` resolves to, and what any
-          # tool extracting one gets — was the **32px** file: the bundler
-          # links the root `omacal.png` at `hicolor/32x32`, even though the
-          # image also carries a 512 and the scalable SVG. AppManager showed
-          # a 32×32 icon for the app and @xmha97 reported it on issue #39.
-          # Replace the link with the real 512, keeping `.DirIcon` pointed at
-          # the same name.
-          rm -f squashfs-root/omacal.png
-          cp squashfs-root/usr/share/icons/hicolor/512x512/apps/omacal.png \
-             squashfs-root/omacal.png
-          file -L squashfs-root/.DirIcon | grep -q '512 x 512' || {
-            echo "the AppImage's own icon is not the 512" >&2
-            file -L squashfs-root/.DirIcon >&2
-            exit 1
-          }
-          # The entry the AppImage carries is the deb's template (#187): a
-          # bundler that stopped using it would ship an empty Categories=.
-          grep -qx 'Categories=Office;Calendar;' squashfs-root/*.desktop || {
-            echo "the AppImage's desktop entry lost its categories" >&2
-            cat squashfs-root/*.desktop >&2
-            exit 1
-          }
-          # The GTK hook forces GDK_BACKEND=x11, guarding a WebKit-on-Wayland
-          # crash (tauri#8541) that in this AppImage was the bundled libwayland
-          # removed one line up. XWayland is not free either: under Hyprland's
-          # xwayland:force_zero_scaling with a session GDK_SCALE, the app
-          # renders at the wrong size (160% on the reference Omarchy laptop).
-          # Native Wayland sizes correctly whatever GDK_SCALE says.
-          sed -i 's/^export GDK_BACKEND=x11.*/# GDK_BACKEND left alone: the Wayland crash this guarded was the bundled libwayland this workflow strips./' \
-            squashfs-root/apprun-hooks/linuxdeploy-plugin-gtk.sh
-          if grep -q '^export GDK_BACKEND=x11' squashfs-root/apprun-hooks/*.sh; then
-            echo "the x11 forcing survived" >&2
-            exit 1
-          fi
-          # Issue #27, and the repack is the only place it can be done: the
-          # bundler writes no AppImage metadata at all, so an image managed by
-          # AppManager, appimaged or AppImageUpdate has nothing to read its
-          # own name, version or update source out of.
-          #
-          # `X-AppImage-Version` is the key that matters — it is what a
-          # manager compares against the newest release to decide there is
-          # one — and it comes from the same tauri.conf.json the release is
-          # cut from, so it cannot describe a different build than it ships in.
-          version=$(jq -r .version "$GITHUB_WORKSPACE/src-tauri/tauri.conf.json")
-          # Two names for the architecture, both read off this build: the
-          # machine's (`x86_64`, `aarch64`), which AppImage's own tools and
-          # keys use, and the bundler's, from the image's name (`amd64` on
-          # x86, `aarch64` on ARM), which the release assets carry.
-          arch=$(uname -m)
-          suffix=${image##*_}
-          suffix=${suffix%.AppImage}
-          case "$suffix" in
-            amd64 | aarch64) ;;
-            *) echo "unexpected AppImage name $image" >&2; exit 1 ;;
-          esac
-          # Resolved and de-duplicated: the AppDir's root .desktop is a
-          # symlink to the one under usr/share/applications, and `sed -i` on a
-          # symlink replaces it with a regular file. Patch the target once and
-          # the link stays a link.
-          desktops=$(for d in squashfs-root/*.desktop squashfs-root/usr/share/applications/*.desktop; do
-            [ -e "$d" ] && readlink -f "$d"
-          done | sort -u)
-          for desktop in $desktops; do
-            [ -f "$desktop" ] || continue
-            # Desktop Entry keys, so they must not land after a second group.
-            # Tauri's template has exactly one; if that ever changes, stop
-            # rather than write lines nothing will read.
-            if [ "$(grep -c '^\[' "$desktop")" != "1" ]; then
-              echo "$desktop has more than one group — the keys would land outside [Desktop Entry]" >&2
-              exit 1
-            fi
-            sed -i '/^X-AppImage-/d' "$desktop"
-            # The name people see is OmaCal (issue #40); the desktop template
-            # in packaging/linux already says so, and this holds it even if
-            # the bundler ever stops applying that template to the AppImage.
-            sed -i 's/^Name=omacal$/Name=OmaCal/' "$desktop"
-            {
-              printf 'X-AppImage-Name=omacal\n'
-              printf 'X-AppImage-Version=%s\n' "$version"
-              printf 'X-AppImage-Arch=%s\n' "$arch"
-              printf 'X-AppImage-Homepage=https://github.com/%s\n' "$GITHUB_REPOSITORY"
-              printf 'X-AppImage-UpdateURL=https://github.com/%s\n' "$GITHUB_REPOSITORY"
-            } >> "$desktop"
-          done
-          curl -fsSL -o appimagetool \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$arch.AppImage"
-          chmod +x appimagetool
-          # `-u` is the other half of issue #27, and the half that actually
-          # updates anything: it embeds AppImage's own update information in
-          # the image and writes the .zsync file AppImageUpdate and appimaged
-          # fetch to work out which blocks changed. The desktop keys above
-          # only let a manager *notice* a new version; without this there is
-          # no file behind the word "auto-update". The glob is matched against
-          # the release's assets, so it must keep describing whatever the
-          # bundler names the image (`omacal_<version>_amd64.AppImage`, or
-          # `_aarch64` on ARM) — and name this architecture's alone, or an
-          # x86 image could be "updated" with the ARM one's blocks.
-          APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$arch" ./appimagetool \
-            -u "gh-releases-zsync|${GITHUB_REPOSITORY%%/*}|${GITHUB_REPOSITORY#*/}|latest|omacal_*_${suffix}.AppImage.zsync" \
-            squashfs-root "$image"
-          test -s "$image.zsync" || { echo "appimagetool wrote no .zsync" >&2; exit 1; }
-          rm -rf squashfs-root appimagetool
-          # Re-extract the repacked image and prove the strip held.
-          ./"$image" --appimage-extract >/dev/null
-          if ls squashfs-root/usr/lib/libwayland-* 2>/dev/null; then
-            echo "libwayland survived the repack" >&2
-            exit 1
-          fi
-          if [ -e squashfs-root/usr/bin/xdg-open ]; then
-            echo "xdg-open survived the repack" >&2
-            exit 1
-          fi
-          if ! grep -qx "X-AppImage-Version=$version" squashfs-root/*.desktop; then
-            echo "the AppImage metadata did not survive the repack" >&2
-            exit 1
-          fi
-          if ! ./"$image" --appimage-updateinformation | grep -q "_${suffix}\.AppImage\.zsync"; then
-            echo "the update information does not name this architecture's image" >&2
-            ./"$image" --appimage-updateinformation >&2 || true
-            exit 1
-          fi
-          rm -rf squashfs-root
+          ./scripts/package-linux.sh --all --repo "$GITHUB_REPOSITORY"
 
-      # The updater's trust chain, and it must run HERE — after the repack.
-      # The strip step above rebuilds the AppImage with appimagetool, so any
-      # signature made during bundling describes bytes that no longer exist;
-      # signing is only honest about the file that actually ships. The .sig
-      # is what the updater plugin verifies against the pubkey baked into
-      # tauri.conf.json before it will touch the running image.
-      - name: Sign the AppImage for the in-app updater
-        if: startsWith(matrix.platform, 'ubuntu')
+      - name: Package macOS bundles
+        if: startsWith(matrix.platform, 'macos')
         env:
+          OMACAL_CLIENT_ID: ${{ secrets.OMACAL_CLIENT_ID }}
+          OMACAL_CLIENT_SECRET: ${{ secrets.OMACAL_CLIENT_SECRET }}
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          MINISIGN_KEY_PASSWORD: ${{ secrets.MINISIGN_KEY_PASSWORD }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          image=$(ls target/release/bundle/appimage/*.AppImage)
-          ui/node_modules/.bin/tauri signer sign "$image"
-          test -s "$image.sig" || { echo "no signature was produced" >&2; exit 1; }
+          ./scripts/package-macos.sh --dmg
 
-      # Tag push: attach the repaired bundles to a draft release for the tag.
-      # The matrix jobs race to create it; the losers just upload.
       - name: Attach to draft release
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -325,23 +142,6 @@ jobs:
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
               --draft --title "OmaCal $tag" --notes "" || true
           if [ "$RUNNER_OS" = "Linux" ]; then
-            # latest.json is NOT here: it moved to the updater-manifest
-            # join job, which needs both platforms' signatures in view —
-            # naming it here after the move is exactly the ls-failure that
-            # broke the v0.5.0 first build, on a step only tag pushes run.
-            # The .zsync rides along: an AppImage carrying update
-            # information whose zsync is not on the release describes a file
-            # that does not exist, which is worse than carrying none.
-            #
-            # Stable names beside the versioned ones, as the .dmg has below:
-            # the site's download buttons link
-            # releases/latest/download/omacal_amd64.AppImage (and _aarch64,
-            # and the two .debs), which no versioned name can serve — the
-            # buttons were 404s from the site's launch until v5.9.0. Copies,
-            # not renames: the installer, the updater manifest and the zsync
-            # glob all name the versioned file, and the installer refuses the
-            # copy on purpose (it has no .sig). The join job's checksum list
-            # hashes every asset, so it covers both.
             image=$(ls target/release/bundle/appimage/*.AppImage)
             suffix=${image##*_}
             suffix=${suffix%.AppImage}
@@ -351,42 +151,29 @@ jobs:
             debarch=${debarch%.deb}
             cp "$deb" "target/release/bundle/deb/omacal_${debarch}.deb"
             files=$(ls target/release/bundle/appimage/*.AppImage \
-                       target/release/bundle/appimage/*.AppImage.sig \
                        target/release/bundle/appimage/*.AppImage.zsync \
                        target/release/bundle/deb/*.deb \
                        target/release/bundle/rpm/*.rpm)
+            for sig in target/release/bundle/appimage/*.AppImage.sig; do
+              [ -e "$sig" ] && files="$files $sig"
+            done
           else
-            # The stable name beside the versioned one, so
-            # releases/latest/download/omacal.dmg is a link that never rots —
-            # the site's Download button points at it.
-            # Lowercase what the Mac bundler named after the product. Since
-            # the app's displayed name became OmaCal (#40), the bundler has
-            # been writing `OmaCal.app.tar.gz`, its signature and
-            # `OmaCal_<version>_aarch64.dmg`, while every Linux artifact
-            # stays lowercase — @xmha97 listed the mismatch on that issue.
-            # Renamed here rather than by changing the product name back:
-            # the bundle inside the dmg must stay `OmaCal.app`, which is
-            # what the Dock and Finder show. The updater manifest is built
-            # from these files in the join job below, after this, so it
-            # names whatever is uploaded.
             for f in target/release/bundle/macos/OmaCal.app.tar.gz \
                      target/release/bundle/macos/OmaCal.app.tar.gz.sig \
-                     target/release/bundle/dmg/OmaCal_*_aarch64.dmg; do
+                     target/release/bundle/dmg/OmaCal_*_*.dmg; do
               [ -e "$f" ] || continue
               mv -v "$f" "$(dirname "$f")/$(basename "$f" | tr 'A-Z' 'a-z')"
             done
-            # The stable name beside the versioned one, so
-            # releases/latest/download/omacal.dmg is a link that never rots.
-            cp target/release/bundle/dmg/omacal_*_aarch64.dmg \
+            cp target/release/bundle/dmg/omacal_*_*.dmg \
                target/release/bundle/dmg/omacal.dmg
             files=$(ls target/release/bundle/dmg/*.dmg \
-                       target/release/bundle/macos/*.app.tar.gz \
-                       target/release/bundle/macos/*.app.tar.gz.sig)
+                       target/release/bundle/macos/*.app.tar.gz)
+            for sig in target/release/bundle/macos/*.app.tar.gz.sig; do
+              [ -e "$sig" ] && files="$files $sig"
+            done
           fi
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber $files
 
-      # The bundles are useful even from a smoke test — graded runners keep
-      # them a few days, long enough to hand one to a tester.
       - name: Upload artifacts (smoke test)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v7
@@ -398,22 +185,16 @@ jobs:
             target/release/bundle/deb/*.deb
             target/release/bundle/rpm/*.rpm
             target/release/bundle/dmg/*.dmg
+            target/release/bundle/macos/*.app.tar.gz
           if-no-files-found: warn
 
-  # What the running app's update check reads (tauri.conf.json points at this
-  # file via the release's /latest redirect). A join job rather than a step of
-  # any build: each Linux signature exists only after that job's repack
-  # re-sign, and the macOS one only after its build — this is the one place
-  # all of them are in view. The darwin entry appears only when the mac updater
-  # artifact is on the release AND Apple signing ran (an unsigned .app would
-  # update users into a Gatekeeper wall); until the Apple secrets land, the
-  # manifest stays Linux-only exactly as before.
   updater-manifest:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
-      - name: Assemble and upload latest.json
+      - uses: actions/checkout@v7
+      - name: Assemble and upload latest.json and checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APPLE_SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' }}
@@ -423,48 +204,15 @@ jobs:
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
             -p "*.AppImage" -p "*.AppImage.sig" -p "*.app.tar.gz" -p "*.app.tar.gz.sig" || true
 
-          jq -n \
-            --arg version "${tag#v}" \
-            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            '{version: $version, pub_date: $date, platforms: {}}' \
-            > latest.json
-
-          # One entry per Linux architecture: keyed the way the updater plugin
-          # asks (`linux-<machine>`), matched to its image by the bundler's
-          # name for that architecture. Both are required. This job only runs
-          # when every build succeeded, so a missing image is a broken upload,
-          # and a manifest without it would quietly stop updating that
-          # architecture's AppImages.
-          for pair in amd64:linux-x86_64 aarch64:linux-aarch64; do
-            suffix=${pair%%:*}
-            key=${pair#*:}
-            image=$(ls omacal_*_"$suffix".AppImage)
-            test -s "$image.sig" || { echo "$image has no signature" >&2; exit 1; }
-            jq \
-              --arg key "$key" \
-              --arg sig "$(cat "$image.sig")" \
-              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$image" \
-              '.platforms[$key] = {signature: $sig, url: $url}' \
-              latest.json > latest.json.tmp && mv latest.json.tmp latest.json
-          done
-
-          mac=$(ls *.app.tar.gz 2>/dev/null | head -1 || true)
-          if [ -n "$mac" ] && [ -s "$mac.sig" ] && [ "$APPLE_SIGNED" = "true" ]; then
-            jq \
-              --arg sig "$(cat "$mac.sig")" \
-              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$mac" \
-              '.platforms["darwin-aarch64"] = {signature: $sig, url: $url}' \
-              latest.json > latest.json.tmp && mv latest.json.tmp latest.json
-          fi
+          ../scripts/package-linux.sh --manifest \
+            --assets-dir . \
+            --manifest-out ./latest.json \
+            --version "${tag#v}" \
+            --repo "$GITHUB_REPOSITORY"
 
           cat latest.json
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber latest.json
 
-          # SHA-256 over every artifact, for the install script and anyone
-          # verifying by hand. Assembled here for the same reason
-          # latest.json is: this is the one place every platform's files are
-          # in view. The manifest and this file are excluded from
-          # themselves — a checksum file listing itself can never verify.
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
             -p "*.dmg" -p "*.deb" -p "*.rpm" -p "*.AppImage.zsync" || true
           sha256sum $(ls | grep -v -e '^latest.json$' -e '^checksums.txt$') > checksums.txt

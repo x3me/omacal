@@ -19,7 +19,7 @@ ignore = [
     # only its own `omacal.db` (or `omacal-demo.db`), at a fixed name in its
     # own data directory, owner-only on Unix, and never a file somebody
     # chose or received.
-    # Check: `grep -rnE "omacal_store::connect(_readonly)?\(" src-tauri/src`
-    # shows the two openers (lib.rs, cli.rs) and one test.
+    # Check: `grep -rnE "omacal_store::connect(_readonly)?\(" crates/omacal-app/src`
+    # shows the openers (`lib.rs`, `backend/cli.rs`) and tests.
     "RUSTSEC-2026-0459",
 ]

@@ -41,18 +41,16 @@ use std::path::PathBuf;
 /// run, on a laptop or in CI, **fails** instead.
 const REGENERATE: &str = "OMACAL_REGENERATE_GOLDEN";
 
-/// `ui/tests/generated/<name>.json`.
+/// `crates/omacal-app/tests/fixtures/generated/<name>.json`.
 ///
-/// Resolved from `CARGO_MANIFEST_DIR` (this crate, `src-tauri`) rather than the
-/// process's working directory: cargo does set the latter to the package root
-/// for a test binary, but a golden file that landed somewhere else because
-/// someone ran the test a different way would be a bad afternoon.
+/// Resolved from `CARGO_MANIFEST_DIR` rather than the process's working
+/// directory: cargo sets the latter to the package root for a test binary,
+/// but a golden file that landed somewhere else because someone ran the test
+/// a different way would be a bad afternoon.
 fn golden_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("ui")
         .join("tests")
+        .join("fixtures")
         .join("generated")
         .join(format!("{name}.json"))
 }
