@@ -186,12 +186,37 @@ fn until_ms(upper: &str) -> Option<i64> {
     date.to_datetime(time).to_zoned(jiff::tz::TimeZone::UTC).ok().map(|z| z.timestamp().as_millisecond())
 }
 
-fn rule_set(mut source: String, recurrence: &[String]) -> Result<RRuleSet, RecurError> {
+/// `line` without the `VALUE=DATE` of a date-only `EXDATE` or `RDATE`, the
+/// form Google sends for an all-day series. `rrule` reads the date as midnight
+/// with or without it, but logs a warning for every line that carries it, on
+/// every expansion: 2,933 in two hours on one calendar store (2026-12-28).
+fn without_value_date(line: &str) -> std::borrow::Cow<'_, str> {
+    let Some((head, dates)) = line.split_once(':') else { return line.into() };
+    let mut parts = head.split(';');
+    let name = parts.next().unwrap_or_default();
+    if !["EXDATE", "RDATE"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        return line.into();
+    }
+    let mut out = name.to_string();
+    for param in parts.filter(|p| !p.eq_ignore_ascii_case("VALUE=DATE")) {
+        out.push(';');
+        out.push_str(param);
+    }
+    format!("{out}:{dates}").into()
+}
+
+/// The text `rrule` parses: `source` (the `DTSTART` line) and then each
+/// recurrence line, in the form it accepts without complaint.
+fn rule_source(mut source: String, recurrence: &[String]) -> String {
     for line in recurrence {
         source.push('\n');
-        source.push_str(&with_iana_tzid(line.trim()));
+        source.push_str(&without_value_date(&with_iana_tzid(line.trim())));
     }
+    source
+}
 
+fn rule_set(source: String, recurrence: &[String]) -> Result<RRuleSet, RecurError> {
+    let source = rule_source(source, recurrence);
     RRuleSet::from_str(&source)
         .map_err(|e| RecurError::InvalidRule(format!("{e}: {source}")))
 }
@@ -712,6 +737,24 @@ mod tests {
         );
         for kept in ["RRULE:FREQ=WEEKLY;BYDAY=MO", "EXDATE;TZID=Europe/Sofia:20260804T090000", "EXDATE;TZID=Customized Time Zone:20261019T180000"] {
             assert_eq!(with_iana_tzid(kept), kept);
+        }
+    }
+
+    /// Read off the text handed to `rrule`, so the rule cannot be written and
+    /// then left uncalled. That the exclusion still lands is
+    /// `exdate_removes_an_instance_from_an_all_day_series`.
+    #[test]
+    fn a_date_only_exclusion_reaches_rrule_without_its_value_parameter() {
+        let source = |line: &str| rule_source("DTSTART;VALUE=DATE:20260803".into(), &[line.to_string()]);
+        for (line, sent) in [
+            ("EXDATE;VALUE=DATE:20260804,20260805", "EXDATE:20260804,20260805"),
+            ("rdate;value=date;TZID=Europe/Sofia:20260804", "rdate;TZID=Europe/Sofia:20260804"),
+            ("EXDATE;TZID=India Standard Time;VALUE=DATE:20260804", "EXDATE;TZID=Asia/Kolkata:20260804"),
+            // A time is kept as one, and nothing else is touched.
+            ("EXDATE;VALUE=DATE-TIME:20260804T090000Z", "EXDATE;VALUE=DATE-TIME:20260804T090000Z"),
+            ("RRULE:FREQ=WEEKLY;BYDAY=MO", "RRULE:FREQ=WEEKLY;BYDAY=MO"),
+        ] {
+            assert_eq!(source(line), format!("DTSTART;VALUE=DATE:20260803\n{sent}"));
         }
     }
 
