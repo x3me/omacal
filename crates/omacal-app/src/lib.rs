@@ -20,15 +20,13 @@ pub(crate) use backend::notify_mac;
 #[cfg(target_os = "linux")]
 pub(crate) use backend::omarchy_plugin;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::prelude::FluentBuilder;
 use gpui::{
-    actions, div, point, px, rgb, size, App, AppContext, Bounds, Context, ExternalPaths,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, QuitMode, Render, Styled,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    actions, point, px, size, App, AppContext, Bounds, Entity, KeyBinding, QuitMode,
+    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
 };
 use sqlx::SqlitePool;
 
@@ -110,6 +108,8 @@ pub struct BackendHandle {
     pub events_tx: async_channel::Sender<BackendEvent>,
     pub app_version: String,
     notifier: Arc<std::sync::OnceLock<Arc<dyn notify::Notifier>>>,
+    #[cfg(test)]
+    inline_for_test: bool,
 }
 
 impl gpui::Global for BackendHandle {}
@@ -127,6 +127,8 @@ impl BackendHandle {
             events_tx,
             app_version,
             notifier: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(test)]
+            inline_for_test: false,
         }
     }
 
@@ -148,6 +150,10 @@ impl BackendHandle {
         F: FnOnce(Arc<AppState>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = T> + Send + 'static,
     {
+        #[cfg(test)]
+        if self.inline_for_test && tokio::runtime::Handle::try_current().is_err() {
+            return self.rt.block_on(f(self.state.clone()));
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let state = self.state.clone();
         self.rt.spawn(async move {
@@ -183,10 +189,9 @@ impl BackendHandle {
             open_date: Default::default(),
             history_months: tokio::sync::Mutex::new(settings::DEFAULT_HISTORY_MONTHS),
         });
-        (
-            Self::new(state, rt, tx, env!("CARGO_PKG_VERSION").to_string()),
-            rx,
-        )
+        let mut h = Self::new(state, rt, tx, env!("CARGO_PKG_VERSION").to_string());
+        h.inline_for_test = true;
+        (h, rx)
     }
 }
 
@@ -1230,187 +1235,12 @@ pub(crate) fn main_window_options(
     }
 }
 
-/// Initial GPUI root shell for Milestone 1 (replaced by full views in M3–M6).
-pub(crate) struct OmacalShell {
-    palette: theme::Palette,
-    demo: bool,
-    status_line: String,
-    _subscriptions: Vec<gpui::Subscription>,
-}
-
-impl OmacalShell {
-    fn new(
-        palette: theme::Palette,
-        demo: bool,
-        scale_percent: u32,
-        backend: BackendHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        if scale_percent != 100 {
-            window.set_rem_size(px(settings::rem_size_for_scale(scale_percent)));
-        }
-
-        if cfg!(target_os = "macos") {
-            let scheme = system_theme::from_window_appearance(window.appearance());
-            system_theme::changed(&backend, scheme);
-        }
-
-        let state_for_close = backend.state.clone();
-        window.on_window_should_close(cx, move |_window, cx| {
-            let quit = state_for_close
-                .quit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if quit {
-                cx.quit();
-            }
-            true
-        });
-
-        let focus_backend = backend.clone();
-        let activation_sub = cx.observe_window_activation(window, move |_this, window, _cx| {
-            if window.is_window_active() {
-                sync_loop::request_now(&focus_backend);
-                update::check_on_focus(&focus_backend);
-            }
-        });
-
-        let appearance_backend = backend.clone();
-        let appearance_sub = cx.observe_window_appearance(window, move |_this, window, _cx| {
-            if cfg!(target_os = "macos") {
-                let scheme = system_theme::from_window_appearance(window.appearance());
-                system_theme::changed(&appearance_backend, scheme);
-            }
-        });
-
-        Self {
-            palette,
-            demo,
-            status_line: if demo {
-                "OmaCal GPUI Shell (DEMO DATA)".into()
-            } else {
-                "OmaCal GPUI Shell".into()
-            },
-            _subscriptions: vec![activation_sub, appearance_sub],
-        }
-    }
-
-    fn apply_event(&mut self, event: &BackendEvent, cx: &mut Context<Self>) {
-        match event {
-            BackendEvent::ThemeChanged(palette) => {
-                self.palette = palette.clone();
-                cx.notify();
-            }
-            BackendEvent::OpenDate(ymd) => {
-                self.status_line = format!("Open date: {ymd}");
-                cx.notify();
-            }
-            BackendEvent::OpenFile(path) => {
-                self.status_line = format!("Open file: {path}");
-                cx.notify();
-            }
-            BackendEvent::OpenEvent { id, .. } => {
-                self.status_line = format!("Open event #{id}");
-                cx.notify();
-            }
-            BackendEvent::OpenTask { id } => {
-                self.status_line = format!("Open task #{id}");
-                cx.notify();
-            }
-            BackendEvent::QuickAddRequested => {
-                self.status_line = "Quick Add requested".into();
-                cx.notify();
-            }
-            BackendEvent::PreferencesRequested => {
-                self.status_line = "Preferences requested".into();
-                cx.notify();
-            }
-            BackendEvent::SyncFinished { upserted } => {
-                self.status_line = format!("Synced ({upserted} updates)");
-                cx.notify();
-            }
-            BackendEvent::SyncFailed { message } => {
-                self.status_line = message.clone();
-                cx.notify();
-            }
-            _ => {}
-        }
-    }
-}
-
-fn parse_hex_rgb(hex: &str, fallback: u32) -> gpui::Rgba {
-    let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-    let val = if trimmed.len() >= 6 {
-        u32::from_str_radix(&trimmed[..6], 16).unwrap_or(fallback)
-    } else {
-        fallback
-    };
-    rgb(val)
-}
-
-impl Render for OmacalShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = parse_hex_rgb(&self.palette.bg, 0x16171a);
-        let text = parse_hex_rgb(&self.palette.text, 0xeceef1);
-        let muted = parse_hex_rgb(&self.palette.muted, 0x9aa1ab);
-
-        div()
-            .id("omacal-shell")
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .bg(bg)
-            .text_color(text)
-            .on_drop::<ExternalPaths>(cx.listener(|_this, paths: &ExternalPaths, _window, cx| {
-                if let Some(backend) = cx.try_global::<BackendHandle>().cloned() {
-                    for p in paths.paths() {
-                        if p.extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("ics"))
-                        {
-                            tray::open_file(&backend, &p.to_string_lossy());
-                            break;
-                        }
-                    }
-                }
-            }))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("OmaCal"),
-            )
-            .child(
-                div()
-                    .mt_2()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(self.status_line.clone()),
-            )
-            .when(self.demo, |el| {
-                el.child(
-                    div()
-                        .mt_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(0xe2a03f))
-                        .text_color(rgb(0x14161a))
-                        .text_xs()
-                        .child("DEMO DATA"),
-                )
-            })
-    }
-}
-
 fn open_or_focus_main_window(
-    main_window: &Rc<RefCell<Option<WindowHandle<OmacalShell>>>>,
+    main_window: &Rc<RefCell<Option<WindowHandle<ui::app_window::OmacalApp>>>>,
     opening_main: &Rc<RefCell<bool>>,
-    backend: &BackendHandle,
-    initial_palette: &theme::Palette,
+    store: &Entity<ui::state::CalendarStore>,
     frame: settings::WindowFrame,
-    scale_percent: u32,
+    bench_epoch: &Rc<Cell<Option<std::time::Instant>>>,
     cx: &mut App,
 ) {
     if let Some(handle) = *main_window.borrow() {
@@ -1438,12 +1268,12 @@ fn open_or_focus_main_window(
         cx,
     )));
 
-    let palette = initial_palette.clone();
-    let b = backend.clone();
+    let store = store.clone();
+    let epoch = bench_epoch.take();
     let slot = main_window.clone();
     let opening_flag = opening_main.clone();
     let opening = cx.open_window(opts, move |window, cx| {
-        cx.new(|cx| OmacalShell::new(palette, b.state.demo, scale_percent, b, window, cx))
+        cx.new(|cx| ui::app_window::OmacalApp::new(store, epoch, window, cx))
     });
     cx.spawn(async move |cx| {
         let res = opening.await;
@@ -1522,11 +1352,11 @@ pub fn run() {
     ));
 
     let startup_settings = rt.block_on(settings::read_settings(&pool));
+    let bench_epoch = std::env::var_os("OMACAL_BENCH_STARTUP").map(|_| std::time::Instant::now());
     let start_on_login = startup_settings.start_on_login;
     let quit_on_close = startup_settings.quit_on_close;
     let history_months = startup_settings.history_span;
     let frame = startup_settings.window_frame.unwrap_or(settings::WindowFrame::Auto);
-    let scale_percent = startup_settings.interface_scale_percent;
     let tray_visible = startup_settings.tray_icon;
 
     let open_date = match tray::instance_action(&argv) {
@@ -1658,18 +1488,33 @@ pub fn run() {
         ));
         tray::refresh(&backend);
 
-        let main_window: Rc<RefCell<Option<WindowHandle<OmacalShell>>>> = Rc::new(RefCell::new(None));
+        let store = cx.new(|cx| {
+            let mut s = ui::state::CalendarStore::new(
+                initial_palette.clone(),
+                effective_timezone(),
+                Some(backend.clone()),
+                now_ms(),
+            );
+            s.apply_settings_snapshot(startup_settings.clone());
+            s.bootstrap(cx);
+            if let Some(ymd) = take_open_date(&backend.state) {
+                s.apply_backend_event(&BackendEvent::OpenDate(ymd), cx);
+            }
+            s
+        });
+
+        let main_window: Rc<RefCell<Option<WindowHandle<ui::app_window::OmacalApp>>>> =
+            Rc::new(RefCell::new(None));
         let opening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
-        let palette_state = Rc::new(RefCell::new(initial_palette.clone()));
+        let bench_slot = Rc::new(std::cell::Cell::new(bench_epoch));
 
         if opens_window {
             open_or_focus_main_window(
                 &main_window,
                 &opening_main,
-                &backend,
-                &palette_state.borrow(),
+                &store,
                 frame,
-                scale_percent,
+                &bench_slot,
                 cx,
             );
         }
@@ -1678,9 +1523,11 @@ pub fn run() {
         let loop_tray = tray_ctrl.clone();
         let loop_window = main_window.clone();
         let loop_opening = opening_main.clone();
-        let loop_palette = palette_state.clone();
+        let loop_store = store.clone();
+        let loop_bench = bench_slot;
         cx.spawn(async move |cx| {
             while let Ok(event) = events_rx.recv().await {
+                let mut open_main = false;
                 match &event {
                     BackendEvent::QuitRequested => {
                         cx.update(|cx| cx.quit());
@@ -1691,9 +1538,6 @@ pub fn run() {
                     }
                     BackendEvent::SetTrayVisible(on) => {
                         loop_tray.borrow_mut().set_visible(*on);
-                    }
-                    BackendEvent::ThemeChanged(p) => {
-                        *loop_palette.borrow_mut() = p.clone();
                     }
                     BackendEvent::SyncRequested => {
                         sync_loop::request_now(&loop_backend);
@@ -1728,31 +1572,31 @@ pub fn run() {
                     | BackendEvent::PreferencesRequested
                     | BackendEvent::TrayRightClick
                     | BackendEvent::TrayMiddleClick => {
-                        let p = loop_palette.borrow().clone();
-                        let b = loop_backend.clone();
-                        cx.update(|cx| {
-                            open_or_focus_main_window(
-                                &loop_window,
-                                &loop_opening,
-                                &b,
-                                &p,
-                                frame,
-                                scale_percent,
-                                cx,
-                            );
-                        });
+                        open_main = true;
                     }
                     _ => {}
                 }
 
-                if let Some(handle) = *loop_window.borrow() {
-                    let ev = event.clone();
-                    let _ = cx.update_window(handle.into(), |root, _window, cx| {
-                        if let Ok(shell) = root.downcast::<OmacalShell>() {
-                            shell.update(cx, |view, cx| view.apply_event(&ev, cx));
-                        }
+                let ev_for_store = if matches!(event, BackendEvent::TrayRightClick) {
+                    BackendEvent::QuickAddRequested
+                } else {
+                    event.clone()
+                };
+                cx.update(|cx| {
+                    loop_store.update(cx, |s, cx| {
+                        s.apply_backend_event(&ev_for_store, cx);
                     });
-                }
+                    if open_main {
+                        open_or_focus_main_window(
+                            &loop_window,
+                            &loop_opening,
+                            &loop_store,
+                            frame,
+                            &loop_bench,
+                            cx,
+                        );
+                    }
+                });
             }
         })
         .detach();
@@ -3003,29 +2847,311 @@ mod tests {
 #[cfg(all(test, feature = "test-support"))]
 mod gpui_shell_tests {
     use super::*;
+    use gpui::{ClipboardItem, Focusable, Keystroke, Modifiers};
 
     #[gpui::test]
-    fn omacal_shell_renders_and_applies_backend_events(cx: &mut gpui::TestAppContext) {
+    fn omacal_app_renders_switches_views_handles_escape_stack_and_live_theme(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         let pool = rt.block_on(omacal_store::connect_memory()).unwrap();
         let (backend, _rx) = BackendHandle::for_test(pool, rt.handle().clone());
+        let dark = theme::Palette::named(theme::Appearance::DaylightDark).unwrap();
+        let store = cx.new(|_cx| {
+            let mut s = ui::state::CalendarStore::new(
+                dark,
+                "UTC".into(),
+                Some(backend),
+                1_788_564_600_000,
+            );
+            s.status = Some(status::AppStatus {
+                accounts: vec![],
+                needs_reauth: vec![],
+                caldav_reauth: vec![],
+                update: None,
+                version: "6.22.0".into(),
+                system_tz_change: None,
+                last_sync_ms: None,
+                demo: true,
+                overlay_titlebar: cfg!(target_os = "macos"),
+                self_update: false,
+            });
+            s.login_prompt_visible = true;
+            s.push_toast("Imported 3 events", None);
+            s
+        });
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            ui::app_window::OmacalApp::new(store.clone(), None, window, cx)
+        });
+        vcx.run_until_parked();
+
+        // View switching and Filmstrip guard on Year/BigYear
+        view.update(vcx, |app, cx| {
+            app.switch_view(ui::logic::views::View::Month, cx);
+            assert_eq!(app.store.read(cx).view, ui::logic::views::View::Month);
+
+            app.toggle_list_mode(cx);
+            assert!(app.store.read(cx).filmstrip_mode);
+
+            app.switch_view(ui::logic::views::View::Year, cx);
+            assert_eq!(app.store.read(cx).view, ui::logic::views::View::Year);
+            app.toggle_list_mode(cx);
+            // Filmstrip toggle is a no-op in Year view
+            assert!(app.store.read(cx).filmstrip_mode);
+        });
+        vcx.run_until_parked();
+
+        // Modal Escape stack closes strictly highest-rank overlay one at a time
+        store.update(vcx, |s, cx| {
+            s.push_overlay(ui::state::OverlayLayer::HamburgerMenu);
+            s.push_overlay(ui::state::OverlayLayer::SettingsModal(
+                ui::state::SettingsTab::General,
+            ));
+            s.push_overlay(ui::state::OverlayLayer::QuickEventModal {
+                now_ms: 0,
+                anchor_day_ms: 0,
+            });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        let win_handle = vcx.windows()[0];
+        let esc = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "escape".into(),
+            key_char: None,
+        };
+        vcx.dispatch_keystroke(win_handle, esc.clone());
+        vcx.read(|cx| assert_eq!(store.read(cx).overlays.len(), 2));
+        vcx.dispatch_keystroke(win_handle, esc.clone());
+        vcx.read(|cx| assert_eq!(store.read(cx).overlays.len(), 1));
+        vcx.dispatch_keystroke(win_handle, esc);
+        vcx.read(|cx| assert!(store.read(cx).overlays.is_empty()));
+
+        // Live ThemeChanged updates ThemeTokens immediately
+        let light = theme::Palette::named(theme::Appearance::Daylight).unwrap();
+        view.update(vcx, |app, cx| {
+            app.apply_event(&BackendEvent::ThemeChanged(light.clone()), cx);
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert!(store.read(cx).year.is_some());
+            assert_eq!(store.read(cx).palette, light);
+            assert!(!store.read(cx).tokens.is_dark);
+            assert!(!store
+                .read(cx)
+                .backend
+                .as_ref()
+                .unwrap()
+                .state
+                .quit_on_close
+                .load(std::sync::atomic::Ordering::Relaxed));
+        });
+    }
+
+    #[gpui::test]
+    fn text_input_text_area_and_selectable_text_editing_clipboard_and_undo(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let palette = theme::Palette::named(theme::Appearance::DaylightDark).unwrap();
+        let tokens = ui::theme_gpui::ThemeTokens::from_palette(
+            &palette,
+            ui::theme_gpui::ThemeAppearanceConfig::default(),
+        );
 
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            OmacalShell::new(palette, true, 100, backend, window, cx)
+        let (input_view, vcx) = cx.add_window_view(|_window, cx| {
+            ui::components::TextInput::new("", "Title", &tokens, cx)
+        });
+        let win = vcx.windows()[0];
+        vcx.update_window(win, |_, window, cx| {
+            input_view.read(cx).focus_handle(cx).focus(window, cx);
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        vcx.simulate_input("Standup");
+        vcx.read(|cx| assert_eq!(input_view.read(cx).value(), "Standup"));
+
+        // Select all + paste replacement
+        input_view.update(vcx, |inp, cx| inp.select_all(cx));
+        vcx.write_to_clipboard(ClipboardItem::new_string("Review".into()));
+        let paste_key = Keystroke {
+            modifiers: if cfg!(target_os = "macos") {
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                }
+            } else {
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                }
+            },
+            key: "v".into(),
+            key_char: None,
+        };
+        vcx.dispatch_keystroke(win, paste_key);
+        vcx.read(|cx| assert_eq!(input_view.read(cx).value(), "Review"));
+
+        // Multi-line TextArea undo/redo
+        let (area_view, vcx2) = cx.add_window_view(|_window, cx| {
+            ui::components::TextArea::new("Line 1", "Notes", &tokens, cx)
+        });
+        let win2 = *vcx2.windows().last().unwrap();
+        vcx2.update_window(win2, |_, window, cx| {
+            area_view.read(cx).focus_handle(cx).focus(window, cx);
+        })
+        .unwrap();
+        vcx2.run_until_parked();
+        vcx2.simulate_input(" updated");
+        vcx2.read(|cx| {
+            assert_eq!(area_view.read(cx).value(), "Line 1 updated");
+            assert!(area_view.read(cx).can_undo());
+        });
+        vcx2.update_window(win2, |_, window, cx| {
+            area_view.update(cx, |a, cx| {
+                assert!(a.undo(window, cx));
+            });
+        })
+        .unwrap();
+        vcx2.read(|cx| {
+            assert_eq!(area_view.read(cx).value(), "Line 1");
+            assert!(area_view.read(cx).can_redo());
+        });
+        vcx2.update_window(win2, |_, window, cx| {
+            area_view.update(cx, |a, cx| {
+                assert!(a.redo(window, cx));
+            });
+        })
+        .unwrap();
+        vcx2.read(|cx| assert_eq!(area_view.read(cx).value(), "Line 1 updated"));
+
+        // SelectableText copy
+        let (sel_view, vcx3) = cx.add_window_view(|_window, cx| {
+            ui::components::SelectableText::new("Meet at Room 4B", &tokens, cx)
+        });
+        sel_view.update(vcx3, |st, cx| {
+            st.select_all(cx);
+            st.copy_selection(cx);
+        });
+        assert_eq!(
+            vcx3.read_from_clipboard().and_then(|c| c.text()),
+            Some("Meet at Room 4B".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn quit_mode_explicit_keeps_app_alive_and_reopens_store(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = rt.block_on(omacal_store::connect_memory()).unwrap();
+        let (backend, _rx) = BackendHandle::for_test(pool, rt.handle().clone());
+        let dark = theme::Palette::named(theme::Appearance::DaylightDark).unwrap();
+
+        cx.update(|app| {
+            app.set_quit_mode(QuitMode::Explicit);
         });
 
-        view.update(cx, |shell, cx| {
-            assert!(shell.demo);
-            shell.apply_event(&BackendEvent::OpenDate("2026-09-01".into()), cx);
-            assert_eq!(shell.status_line, "Open date: 2026-09-01");
-            let light = theme::Palette::named(theme::Appearance::Daylight).unwrap();
-            shell.apply_event(&BackendEvent::ThemeChanged(light.clone()), cx);
-            assert_eq!(shell.palette, light);
+        let store = cx.new(|_cx| {
+            ui::state::CalendarStore::new(dark, "UTC".into(), Some(backend.clone()), 1_788_564_600_000)
         });
-        cx.run_until_parked();
+
+        // Case 1: quit_on_close = false -> closing window leaves 0 windows while store stays alive
+        let (view1, vcx1) = cx.add_window_view(|window, cx| {
+            ui::app_window::OmacalApp::new(store.clone(), None, window, cx)
+        });
+        view1.update(vcx1, |app, cx| {
+            app.switch_view(ui::logic::views::View::Month, cx);
+        });
+        vcx1.run_until_parked();
+        assert!(vcx1.simulate_close());
+        let win1 = vcx1.windows()[0];
+        vcx1.update_window(win1, |_, window, _| window.remove_window())
+            .unwrap();
+        vcx1.run_until_parked();
+        assert!(vcx1.windows().is_empty());
+
+        // Reopen a fresh window attached to the preserved Entity<CalendarStore>
+        let (view2, vcx2) = cx.add_window_view(|window, cx| {
+            ui::app_window::OmacalApp::new(store.clone(), None, window, cx)
+        });
+        vcx2.read(|cx| {
+            assert_eq!(view2.read(cx).store.read(cx).view, ui::logic::views::View::Month);
+        });
+
+        // Case 2: quit_on_close = true -> closing window invokes cx.quit() cleanly
+        backend.state.quit_on_close.store(true, Ordering::SeqCst);
+        assert!(vcx2.simulate_close());
+        vcx2.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn date_field_time_field_select_and_slider_components(cx: &mut gpui::TestAppContext) {
+        let palette = theme::Palette::named(theme::Appearance::DaylightDark).unwrap();
+        let tokens = ui::theme_gpui::ThemeTokens::from_palette(
+            &palette,
+            ui::theme_gpui::ThemeAppearanceConfig::default(),
+        );
+        let ny = jiff::tz::TimeZone::get("America/New_York").unwrap();
+
+        let (df, vcx_df) = cx.add_window_view(|_window, cx| {
+            ui::components::DateField::new(
+                "2026-03-08",
+                settings::WeekStart::Monday,
+                ny.clone(),
+                &tokens,
+                cx,
+            )
+        });
+        vcx_df.read(|cx| assert_eq!(df.read(cx).value(), "2026-03-08"));
+
+        let (tf, vcx_tf) = cx.add_window_view(|_window, cx| {
+            ui::components::TimeField::new(
+                "02:30",
+                "Add time",
+                settings::TimeFormat::H24,
+                ny.clone(),
+                &tokens,
+                cx,
+            )
+        });
+        tf.update(vcx_tf, |f, cx| {
+            f.set_date_context(Some("2026-03-08".into()), false, cx);
+            assert_eq!(f.dst_status(), ui::components::DstTimeStatus::Gap);
+            f.set_value("01:30", cx);
+            f.set_date_context(Some("2026-11-01".into()), false, cx);
+            assert_eq!(f.dst_status(), ui::components::DstTimeStatus::Ambiguous);
+        });
+
+        let (sel, vcx_sel) = cx.add_window_view(|_window, cx| {
+            ui::components::Select::new(
+                vec![
+                    ui::components::SelectOption {
+                        value: 1,
+                        label: "One".into(),
+                    },
+                    ui::components::SelectOption {
+                        value: 2,
+                        label: "Two".into(),
+                    },
+                ],
+                1,
+                &tokens,
+                cx,
+            )
+        });
+        vcx_sel.read(|cx| assert_eq!(*sel.read(cx).selected(), 1));
+
+        let (slider, vcx_sl) = cx.add_window_view(|_window, cx| {
+            ui::components::Slider::new(75.0, 200.0, 5.0, 125.0, &tokens, cx)
+        });
+        vcx_sl.read(|cx| assert_eq!(slider.read(cx).value(), 125.0));
     }
 }
