@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod desktop;
+pub mod ui;
 
 // Re-export backend modules at crate root so internal `crate::<module>` paths
 // remain uniform across migrated modules and tests.
