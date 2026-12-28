@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "src-tauri"]
+members = ["crates/*"]
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.92"
 license = "MIT"
 
 [workspace.dependencies]
