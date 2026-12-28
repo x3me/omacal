@@ -26,7 +26,7 @@ idle, and active resource benchmarks via scripts/bench_native.swift.
 Options:
   --app <path>            Path to OmaCal.app or executable (default: target/release/bundle/macos/OmaCal.app)
   --tarball <path>        Path to .app.tar.gz archive (default: <app>.tar.gz if present)
-  --mode <mode>           startup | resource | all (default: all)
+  --mode <mode>           startup | interaction | resource | all (default: all)
   --startup-runs <n>      Measured startup runs after 1 warmup (default: 7)
   --resource-runs <n>     Measured 30s idle+active runs (default: 3)
   --window-sec <sec>      Seconds per idle/active measurement window (default: 30)
@@ -102,8 +102,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${MODE}" in
-    startup|resource|all) ;;
-    *) echo "error: --mode must be startup, resource, or all" >&2; exit 2 ;;
+    startup|interaction|resource|all) ;;
+    *) echo "error: --mode must be startup, interaction, resource, or all" >&2; exit 2 ;;
 esac
 
 case "${FORMAT}" in
@@ -288,6 +288,37 @@ if native is not None:
                 lines.append(
                     f"| {label} | {v['n']} | {v['median']:.2f} ms | {v['mean']:.2f} ms | {v['p95']:.2f} ms | {v['min']:.2f} ms | {v['max']:.2f} ms |"
                 )
+
+    ir = native.get("interaction")
+    if ir:
+        lines.append("")
+        lines.append("### Interaction Timing")
+        lines.append("")
+        vs_list = ir.get("view_switches", [])
+        if vs_list:
+            lines.append("| Transition | n | Render Median (p95) | Present Median | Present p95 | Present Range |")
+            lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+            for vs in vs_list:
+                rm = vs["render_ms"]
+                pm = vs["present_ms"]
+                lines.append(
+                    f"| `{vs['name']}` | {pm['n']} | {rm['median']:.2f} ms ({rm['p95']:.2f}) | {pm['median']:.2f} ms | {pm['p95']:.2f} ms | {pm['min']:.2f}–{pm['max']:.2f} ms |"
+                )
+        ws = ir.get("week_scroll")
+        if ws:
+            fi = ws["frame_interval_ms"]
+            fw = ws["frame_work_ms"]
+            lines.append("")
+            lines.append(
+                f"- `WeekGrid` vertical scroll (`n={fi['n']}` frames): interval median **{fi['median']:.2f} ms** (mean {fi['mean']:.2f}, p95 {fi['p95']:.2f}, range {fi['min']:.2f}–{fi['max']:.2f} ms, `>20ms`: {ws['over_20ms']}, `>33.3ms`: {ws['over_33ms']}); work median **{fw['median']:.2f} ms** (p95 {fw['p95']:.2f} ms)."
+            )
+        mp = ir.get("month_paging")
+        if mp:
+            rm = mp["render_ms"]
+            pm = mp["present_ms"]
+            lines.append(
+                f"- `MonthGrid` paging (`n={pm['n']}` turns): render median **{rm['median']:.2f} ms** (p95 {rm['p95']:.2f} ms); present median **{pm['median']:.2f} ms** (p95 {pm['p95']:.2f} ms, range {pm['min']:.2f}–{pm['max']:.2f} ms)."
+            )
 
     rs = native.get("resource_summary", {})
     if rs:

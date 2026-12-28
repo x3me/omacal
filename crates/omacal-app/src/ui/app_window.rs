@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -92,6 +93,8 @@ pub struct OmacalApp {
     last_rem_scale: u32,
     bench_epoch: Option<Instant>,
     bench_printed: bool,
+    bench_paint_slot: Option<Rc<Cell<(u64, View, Instant)>>>,
+    bench_interaction: Option<Rc<RefCell<InteractionBenchState>>>,
     pinch_start_hour_px: Option<f64>,
     _subscriptions: Vec<Subscription>,
 }
@@ -277,6 +280,22 @@ impl OmacalApp {
         let year_grid = cx.new(|cx| YearGrid::new(store.clone(), cx));
         let big_year_ribbon = cx.new(|cx| BigYearRibbon::new(store.clone(), cx));
         let filmstrip = cx.new(|cx| Filmstrip::new(store.clone(), cx));
+
+        let (bench_interaction, bench_paint_slot) =
+            if std::env::var_os("OMACAL_BENCH_INTERACTION").is_some() {
+                let app_slot = Rc::new(Cell::new((0u64, View::Week, Instant::now())));
+                let wk_slot = Rc::new(Cell::new((0u64, Instant::now())));
+                week_grid.update(cx, |g, _| g.set_bench_paint_slot(wk_slot.clone()));
+                (
+                    Some(Rc::new(RefCell::new(InteractionBenchState::new(
+                        app_slot.clone(),
+                        wk_slot,
+                    )))),
+                    Some(app_slot),
+                )
+            } else {
+                (None, None)
+            };
         let weak_for_sidebar = cx.weak_entity();
         let tasks_sidebar = cx.new(|cx| {
             TasksSidebar::new(store.clone(), cx)
@@ -322,6 +341,8 @@ impl OmacalApp {
             last_rem_scale: initial_scale,
             bench_epoch,
             bench_printed: false,
+            bench_paint_slot,
+            bench_interaction,
             pinch_start_hour_px: None,
             _subscriptions: vec![store_sub, activation_sub, appearance_sub],
         }
@@ -1064,6 +1085,20 @@ impl OmacalApp {
             });
         }
     }
+
+    fn maybe_start_interaction_bench(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bench_rc) = self.bench_interaction.clone() else {
+            return;
+        };
+        let should_start = {
+            let b = bench_rc.borrow();
+            !b.started && self.store.read(cx).week.is_some() && b.app_paint.get().0 > 0
+        };
+        if should_start {
+            bench_rc.borrow_mut().started = true;
+            schedule_interaction_tick(cx.entity(), bench_rc, window);
+        }
+    }
 }
 
 impl Focusable for OmacalApp {
@@ -1075,6 +1110,7 @@ impl Focusable for OmacalApp {
 impl Render for OmacalApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.maybe_record_startup_bench(window, cx);
+        self.maybe_start_interaction_bench(window, cx);
         if window.focused(cx).is_none() {
             self.focus_handle.focus(window, cx);
         }
@@ -1566,6 +1602,470 @@ impl Render for OmacalApp {
             .child(overlays_el)
             .child(login_prompt_el)
             .child(toast_el)
+            .when_some(self.bench_paint_slot.clone(), |el, slot| {
+                el.child(
+                    div().absolute().size_0().child(canvas(
+                        |_, _, _| {},
+                        move |_, _, _, _| {
+                            let prev = slot.get().0;
+                            slot.set((prev + 1, view, Instant::now()));
+                        },
+                    )),
+                )
+            })
+    }
+}
+
+const BENCH_SWITCH_TRANSITIONS: [(&str, View); 6] = [
+    ("week->day", View::Day),
+    ("day->week", View::Week),
+    ("week->month", View::Month),
+    ("month->year", View::Year),
+    ("year->bigyear", View::BigYear),
+    ("bigyear->week", View::Week),
+];
+const BENCH_SWITCH_CYCLES: usize = 10;
+const BENCH_SCROLL_FRAMES: usize = 60;
+const BENCH_MONTH_PAGES: usize = 8;
+
+enum InteractionBenchStage {
+    SettleInitial(u8),
+    ViewSwitchStart {
+        cycle: usize,
+        idx: usize,
+    },
+    ViewSwitchWait {
+        cycle: usize,
+        idx: usize,
+        target_view: View,
+        t0: Instant,
+        prev_paint_seq: u64,
+        ticks: usize,
+    },
+    WeekScrollSettle(u8),
+    WeekScrollStep {
+        step: usize,
+        dir: f32,
+        last_y: f32,
+        step_started_at: Instant,
+        prev_wk_seq: u64,
+    },
+    MonthSwitchWait {
+        prev_paint_seq: u64,
+        ticks: usize,
+    },
+    MonthPageStart {
+        turn: usize,
+    },
+    MonthPageWait {
+        turn: usize,
+        target_year: i32,
+        target_month: u32,
+        t0: Instant,
+        prev_paint_seq: u64,
+        ticks: usize,
+    },
+    Done,
+}
+
+struct InteractionBenchState {
+    started: bool,
+    app_paint: Rc<Cell<(u64, View, Instant)>>,
+    week_paint: Rc<Cell<(u64, Instant)>>,
+    stage: InteractionBenchStage,
+    switch_render_ms: [Vec<f64>; 6],
+    switch_present_ms: [Vec<f64>; 6],
+    scroll_interval_ms: Vec<f64>,
+    scroll_work_ms: Vec<f64>,
+    month_render_ms: Vec<f64>,
+    month_present_ms: Vec<f64>,
+}
+
+impl InteractionBenchState {
+    fn new(
+        app_paint: Rc<Cell<(u64, View, Instant)>>,
+        week_paint: Rc<Cell<(u64, Instant)>>,
+    ) -> Self {
+        Self {
+            started: false,
+            app_paint,
+            week_paint,
+            stage: InteractionBenchStage::SettleInitial(0),
+            switch_render_ms: Default::default(),
+            switch_present_ms: Default::default(),
+            scroll_interval_ms: Vec::with_capacity(BENCH_SCROLL_FRAMES),
+            scroll_work_ms: Vec::with_capacity(BENCH_SCROLL_FRAMES),
+            month_render_ms: Vec::with_capacity(BENCH_MONTH_PAGES),
+            month_present_ms: Vec::with_capacity(BENCH_MONTH_PAGES),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct BenchStatsSummary {
+    n: usize,
+    median: f64,
+    mean: f64,
+    p95: f64,
+    min: f64,
+    max: f64,
+}
+
+#[derive(serde::Serialize)]
+struct ViewSwitchBenchOutput {
+    name: String,
+    render_ms: BenchStatsSummary,
+    present_ms: BenchStatsSummary,
+}
+
+#[derive(serde::Serialize)]
+struct ScrollBenchOutput {
+    frame_interval_ms: BenchStatsSummary,
+    frame_work_ms: BenchStatsSummary,
+    over_20ms: usize,
+    over_33ms: usize,
+}
+
+#[derive(serde::Serialize)]
+struct MonthPagingBenchOutput {
+    render_ms: BenchStatsSummary,
+    present_ms: BenchStatsSummary,
+}
+
+#[derive(serde::Serialize)]
+struct InteractionBenchOutput {
+    view_switches: Vec<ViewSwitchBenchOutput>,
+    week_scroll: ScrollBenchOutput,
+    month_paging: MonthPagingBenchOutput,
+}
+
+fn summarize_bench_samples(vals: &[f64]) -> BenchStatsSummary {
+    if vals.is_empty() {
+        return BenchStatsSummary {
+            n: 0,
+            median: 0.0,
+            mean: 0.0,
+            p95: 0.0,
+            min: 0.0,
+            max: 0.0,
+        };
+    }
+    let mut s = vals.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let n = s.len();
+    let mean = s.iter().sum::<f64>() / n as f64;
+    let median = if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        (s[n / 2 - 1] + s[n / 2]) / 2.0
+    };
+    let p95_idx = (n - 1).min(((0.95 * (n - 1) as f64).floor()) as usize);
+    BenchStatsSummary {
+        n,
+        median,
+        mean,
+        p95: s[p95_idx],
+        min: s[0],
+        max: s[n - 1],
+    }
+}
+
+fn is_bench_view_loaded(s: &CalendarStore, view: View) -> bool {
+    match view {
+        View::Day => s
+            .week
+            .as_ref()
+            .is_some_and(|w| !w.days.is_empty() && w.days.len() <= 10),
+        View::Week => s.week.as_ref().is_some_and(|w| w.days.len() >= 11),
+        View::Month => s.month.is_some(),
+        View::Year => s.year.is_some(),
+        View::BigYear => s.big_year.is_some(),
+    }
+}
+
+fn schedule_interaction_tick(
+    entity: Entity<OmacalApp>,
+    bench_rc: Rc<RefCell<InteractionBenchState>>,
+    window: &mut Window,
+) {
+    window.on_next_frame(move |window, cx| {
+        let cont = entity.update(cx, |app, cx| step_interaction_bench(app, &bench_rc, cx));
+        if cont {
+            schedule_interaction_tick(entity, bench_rc, window);
+        }
+    });
+}
+
+fn step_interaction_bench(
+    app: &mut OmacalApp,
+    bench_rc: &Rc<RefCell<InteractionBenchState>>,
+    cx: &mut Context<OmacalApp>,
+) -> bool {
+    let mut b = bench_rc.borrow_mut();
+    let stage = std::mem::replace(&mut b.stage, InteractionBenchStage::Done);
+    match stage {
+        InteractionBenchStage::SettleInitial(n) => {
+            if n < 2 {
+                b.stage = InteractionBenchStage::SettleInitial(n + 1);
+            } else {
+                b.stage = InteractionBenchStage::ViewSwitchStart { cycle: 0, idx: 0 };
+            }
+            true
+        }
+        InteractionBenchStage::ViewSwitchStart { cycle, idx } => {
+            let (_name, target_view) = BENCH_SWITCH_TRANSITIONS[idx];
+            let prev_paint_seq = b.app_paint.get().0;
+            let t0 = Instant::now();
+            app.switch_view(target_view, cx);
+            b.stage = InteractionBenchStage::ViewSwitchWait {
+                cycle,
+                idx,
+                target_view,
+                t0,
+                prev_paint_seq,
+                ticks: 0,
+            };
+            true
+        }
+        InteractionBenchStage::ViewSwitchWait {
+            cycle,
+            idx,
+            target_view,
+            t0,
+            prev_paint_seq,
+            ticks,
+        } => {
+            let loaded = is_bench_view_loaded(app.store.read(cx), target_view);
+            let (pseq, pview, ptime) = b.app_paint.get();
+            if loaded && pseq > prev_paint_seq && pview == target_view {
+                let present_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let render_ms = if ptime >= t0 {
+                    (ptime - t0).as_secs_f64() * 1000.0
+                } else {
+                    present_ms
+                };
+                if cycle > 0 {
+                    b.switch_render_ms[idx].push(render_ms);
+                    b.switch_present_ms[idx].push(present_ms);
+                }
+                if idx + 1 < BENCH_SWITCH_TRANSITIONS.len() {
+                    b.stage = InteractionBenchStage::ViewSwitchStart {
+                        cycle,
+                        idx: idx + 1,
+                    };
+                } else if cycle < BENCH_SWITCH_CYCLES {
+                    b.stage = InteractionBenchStage::ViewSwitchStart {
+                        cycle: cycle + 1,
+                        idx: 0,
+                    };
+                } else {
+                    b.stage = InteractionBenchStage::WeekScrollSettle(0);
+                }
+                true
+            } else if ticks > 500 {
+                eprintln!("OMACAL_BENCH_INTERACTION timeout waiting for view {:?}", target_view);
+                cx.quit();
+                false
+            } else {
+                b.stage = InteractionBenchStage::ViewSwitchWait {
+                    cycle,
+                    idx,
+                    target_view,
+                    t0,
+                    prev_paint_seq,
+                    ticks: ticks + 1,
+                };
+                true
+            }
+        }
+        InteractionBenchStage::WeekScrollSettle(n) => {
+            if n < 1 {
+                b.stage = InteractionBenchStage::WeekScrollSettle(n + 1);
+                return true;
+            }
+            let prev_wk_seq = b.week_paint.get().0;
+            let (cur_y, _) = app.week_grid.update(cx, |g, cx| g.bench_scroll_step(-20.0, cx));
+            b.stage = InteractionBenchStage::WeekScrollStep {
+                step: 0,
+                dir: -1.0,
+                last_y: cur_y,
+                step_started_at: Instant::now(),
+                prev_wk_seq,
+            };
+            true
+        }
+        InteractionBenchStage::WeekScrollStep {
+            step,
+            dir,
+            last_y,
+            step_started_at,
+            prev_wk_seq,
+        } => {
+            let interval_ms = step_started_at.elapsed().as_secs_f64() * 1000.0;
+            let (wk_seq, wk_ptime) = b.week_paint.get();
+            let work_ms = if wk_seq > prev_wk_seq && wk_ptime >= step_started_at {
+                (wk_ptime - step_started_at).as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+            b.scroll_interval_ms.push(interval_ms);
+            b.scroll_work_ms.push(work_ms);
+
+            if step + 1 < BENCH_SCROLL_FRAMES {
+                let mut next_dir = if step + 1 == BENCH_SCROLL_FRAMES / 2 {
+                    -dir
+                } else {
+                    dir
+                };
+                let prev_seq = b.week_paint.get().0;
+                let (mut next_y, max_down) = app
+                    .week_grid
+                    .update(cx, |g, cx| g.bench_scroll_step(next_dir * 20.0, cx));
+                if max_down > 1.0 && (next_y - last_y).abs() < 0.5 {
+                    next_dir = -next_dir;
+                    (next_y, _) = app
+                        .week_grid
+                        .update(cx, |g, cx| g.bench_scroll_step(next_dir * 20.0, cx));
+                }
+                b.stage = InteractionBenchStage::WeekScrollStep {
+                    step: step + 1,
+                    dir: next_dir,
+                    last_y: next_y,
+                    step_started_at: Instant::now(),
+                    prev_wk_seq: prev_seq,
+                };
+            } else {
+                let prev_paint_seq = b.app_paint.get().0;
+                app.switch_view(View::Month, cx);
+                b.stage = InteractionBenchStage::MonthSwitchWait {
+                    prev_paint_seq,
+                    ticks: 0,
+                };
+            }
+            true
+        }
+        InteractionBenchStage::MonthSwitchWait {
+            prev_paint_seq,
+            ticks,
+        } => {
+            let loaded = app.store.read(cx).month.is_some();
+            let (pseq, pview, _) = b.app_paint.get();
+            if loaded && pseq > prev_paint_seq && pview == View::Month {
+                b.stage = InteractionBenchStage::MonthPageStart { turn: 0 };
+                true
+            } else if ticks > 500 {
+                eprintln!("OMACAL_BENCH_INTERACTION timeout waiting for Month view");
+                cx.quit();
+                false
+            } else {
+                b.stage = InteractionBenchStage::MonthSwitchWait {
+                    prev_paint_seq,
+                    ticks: ticks + 1,
+                };
+                true
+            }
+        }
+        InteractionBenchStage::MonthPageStart { turn } => {
+            let (target_year, target_month) = {
+                let s = app.store.read(cx);
+                let z = zoned_at(s.anchor_ms, &s.tz());
+                let total = i32::from(z.year()) * 12 + (i32::from(z.month()) - 1) + 1;
+                (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32)
+            };
+            let prev_paint_seq = b.app_paint.get().0;
+            let t0 = Instant::now();
+            app.step_period(1, cx);
+            b.stage = InteractionBenchStage::MonthPageWait {
+                turn,
+                target_year,
+                target_month,
+                t0,
+                prev_paint_seq,
+                ticks: 0,
+            };
+            true
+        }
+        InteractionBenchStage::MonthPageWait {
+            turn,
+            target_year,
+            target_month,
+            t0,
+            prev_paint_seq,
+            ticks,
+        } => {
+            let loaded = app
+                .store
+                .read(cx)
+                .month
+                .as_ref()
+                .is_some_and(|m| m.year == target_year && m.month == target_month);
+            let (pseq, pview, ptime) = b.app_paint.get();
+            if loaded && pseq > prev_paint_seq && pview == View::Month {
+                let present_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let render_ms = if ptime >= t0 {
+                    (ptime - t0).as_secs_f64() * 1000.0
+                } else {
+                    present_ms
+                };
+                if turn > 0 {
+                    b.month_render_ms.push(render_ms);
+                    b.month_present_ms.push(present_ms);
+                }
+                if turn < BENCH_MONTH_PAGES {
+                    b.stage = InteractionBenchStage::MonthPageStart { turn: turn + 1 };
+                    true
+                } else {
+                    let view_switches = BENCH_SWITCH_TRANSITIONS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (name, _))| ViewSwitchBenchOutput {
+                            name: (*name).to_string(),
+                            render_ms: summarize_bench_samples(&b.switch_render_ms[i]),
+                            present_ms: summarize_bench_samples(&b.switch_present_ms[i]),
+                        })
+                        .collect();
+                    let over_20ms = b.scroll_interval_ms.iter().filter(|&&v| v > 20.0).count();
+                    let over_33ms = b.scroll_interval_ms.iter().filter(|&&v| v > 33.3).count();
+                    let out = InteractionBenchOutput {
+                        view_switches,
+                        week_scroll: ScrollBenchOutput {
+                            frame_interval_ms: summarize_bench_samples(&b.scroll_interval_ms),
+                            frame_work_ms: summarize_bench_samples(&b.scroll_work_ms),
+                            over_20ms,
+                            over_33ms,
+                        },
+                        month_paging: MonthPagingBenchOutput {
+                            render_ms: summarize_bench_samples(&b.month_render_ms),
+                            present_ms: summarize_bench_samples(&b.month_present_ms),
+                        },
+                    };
+                    if let Ok(json) = serde_json::to_string(&out) {
+                        println!("OMACAL_BENCH_INTERACTION_JSON={json}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    cx.quit();
+                    false
+                }
+            } else if ticks > 500 {
+                eprintln!(
+                    "OMACAL_BENCH_INTERACTION timeout waiting for Month {}-{}",
+                    target_year, target_month
+                );
+                cx.quit();
+                false
+            } else {
+                b.stage = InteractionBenchStage::MonthPageWait {
+                    turn,
+                    target_year,
+                    target_month,
+                    t0,
+                    prev_paint_seq,
+                    ticks: ticks + 1,
+                };
+                true
+            }
+        }
+        InteractionBenchStage::Done => false,
     }
 }
 

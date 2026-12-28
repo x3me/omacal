@@ -82,6 +82,7 @@ func snapshotWebKitPids() -> [Int32: String] {
 
 enum BenchMode: String {
     case startup
+    case interaction
     case resource
     case all
 }
@@ -101,7 +102,7 @@ func printUsage() {
 
     Options:
       --app <path>            Path to OmaCal.app or executable binary (required)
-      --mode <mode>           startup | resource | all (default: all)
+      --mode <mode>           startup | interaction | resource | all (default: all)
       --startup-runs <n>      Measured startup runs after 1 warmup (default: 7)
       --resource-runs <n>     Measured idle+active runs (default: 3)
       --window-sec <sec>      Seconds per idle/active measurement window (default: 30)
@@ -130,7 +131,7 @@ func parseArgs() -> Options {
         case "--mode":
             i += 1
             guard i < args.count, let m = BenchMode(rawValue: args[i]) else {
-                fputs("error: --mode must be startup, resource, or all\n", stderr)
+                fputs("error: --mode must be startup, interaction, resource, or all\n", stderr)
                 exit(2)
             }
             opts.mode = m
@@ -238,7 +239,7 @@ func cleanupAndExit(_ code: Int32) -> Never {
 signal(SIGINT) { _ in cleanupAndExit(130) }
 signal(SIGTERM) { _ in cleanupAndExit(143) }
 
-func makeEnv(benchStartup: Bool = false) -> [String: String] {
+func makeEnv(benchStartup: Bool = false, benchInteraction: Bool = false) -> [String: String] {
     var env = ProcessInfo.processInfo.environment
     env["HOME"] = tmpHome
     env["XDG_DATA_HOME"] = xdgDir
@@ -247,13 +248,16 @@ func makeEnv(benchStartup: Bool = false) -> [String: String] {
     if benchStartup {
         env["OMACAL_BENCH_STARTUP"] = "1"
     }
+    if benchInteraction {
+        env["OMACAL_BENCH_INTERACTION"] = "1"
+    }
     return env
 }
 
-func launchApp(benchStartup: Bool = false, logPath: String? = nil) throws -> Process {
+func launchApp(benchStartup: Bool = false, benchInteraction: Bool = false, logPath: String? = nil) throws -> Process {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: binaryPath)
-    p.environment = makeEnv(benchStartup: benchStartup)
+    p.environment = makeEnv(benchStartup: benchStartup, benchInteraction: benchInteraction)
     if let lp = logPath {
         fm.createFile(atPath: lp, contents: nil)
         let fh = FileHandle(forWritingAtPath: lp) ?? FileHandle.nullDevice
@@ -296,6 +300,45 @@ func parseFirstRenderMs(fromLog path: String) -> Double? {
             let tail = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
             let token = tail.split(separator: " ").first.map(String.init) ?? tail
             if let v = Double(token) { return v }
+        }
+    }
+    return nil
+}
+
+struct ViewSwitchBenchOutput: Codable {
+    var name: String
+    var render_ms: StatsSummary
+    var present_ms: StatsSummary
+}
+
+struct ScrollBenchOutput: Codable {
+    var frame_interval_ms: StatsSummary
+    var frame_work_ms: StatsSummary
+    var over_20ms: Int
+    var over_33ms: Int
+}
+
+struct MonthPagingBenchOutput: Codable {
+    var render_ms: StatsSummary
+    var present_ms: StatsSummary
+}
+
+struct InteractionReport: Codable {
+    var view_switches: [ViewSwitchBenchOutput]
+    var week_scroll: ScrollBenchOutput
+    var month_paging: MonthPagingBenchOutput
+}
+
+func parseInteractionReport(fromLog path: String) -> InteractionReport? {
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+    for line in text.split(separator: "\n") {
+        if let range = line.range(of: "OMACAL_BENCH_INTERACTION_JSON=") {
+            let jsonStr = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if let data = jsonStr.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(InteractionReport.self, from: data)
+            {
+                return decoded
+            }
         }
     }
     return nil
@@ -489,6 +532,60 @@ if opts.mode == .startup || opts.mode == .all {
     if !firstRenderMs.isEmpty {
         print("Summary first_render_ms:    \(formatSummary(firstRenderMs))")
     }
+}
+
+var interactionReport: InteractionReport? = nil
+
+if opts.mode == .interaction || opts.mode == .all {
+    print("\n=== Phase 1.5: Interaction Timing (View Switches, WeekGrid Scroll, MonthGrid Paging) ===")
+    let beforeWK = Set(snapshotWebKitPids().keys)
+    let logPath = tmpHome + "/interaction.log"
+    let p = try launchApp(benchInteraction: true, logPath: logPath)
+    let deadline = DispatchTime.now().uptimeNanoseconds + 60_000_000_000
+    while p.isRunning && DispatchTime.now().uptimeNanoseconds < deadline {
+        usleep(100_000)
+    }
+    let afterWK = snapshotWebKitPids().filter { !beforeWK.contains($0.key) }
+    activeHelpers = Array(afterWK.keys)
+    if p.isRunning {
+        fputs("warning: interaction benchmark timed out after 60s\n", stderr)
+        stopApp(p, helpers: activeHelpers)
+    } else {
+        p.waitUntilExit()
+    }
+    activeChild = nil
+    activeHelpers = []
+
+    if let rep = parseInteractionReport(fromLog: logPath) {
+        interactionReport = rep
+        for vs in rep.view_switches {
+            print(String(
+                format: "  view_switch %-14s render_med=%.2f ms (p95=%.2f) | present_med=%.2f ms (p95=%.2f)",
+                (vs.name as NSString).utf8String!,
+                vs.render_ms.median, vs.render_ms.p95,
+                vs.present_ms.median, vs.present_ms.p95
+            ))
+        }
+        print(String(
+            format: "  week_scroll   interval_med=%.2f ms (p95=%.2f, max=%.2f, >20ms=%d, >33ms=%d) | work_med=%.2f ms",
+            rep.week_scroll.frame_interval_ms.median,
+            rep.week_scroll.frame_interval_ms.p95,
+            rep.week_scroll.frame_interval_ms.max,
+            rep.week_scroll.over_20ms,
+            rep.week_scroll.over_33ms,
+            rep.week_scroll.frame_work_ms.median
+        ))
+        print(String(
+            format: "  month_paging  render_med=%.2f ms (p95=%.2f) | present_med=%.2f ms (p95=%.2f)",
+            rep.month_paging.render_ms.median, rep.month_paging.render_ms.p95,
+            rep.month_paging.present_ms.median, rep.month_paging.present_ms.p95
+        ))
+    } else {
+        let logTail = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+        fputs("warning: OMACAL_BENCH_INTERACTION_JSON not found in log:\n\(logTail)\n", stderr)
+    }
+    try? fm.removeItem(atPath: logPath)
+    usleep(300_000)
 }
 
 struct SampleResult: Codable {
@@ -698,6 +795,7 @@ struct JsonReport: Codable {
     var window_sec: Double
     var startup_runs: [StartupRun]
     var startup_summary: [String: StatsSummary]
+    var interaction: InteractionReport?
     var idle_runs: [SampleResult]
     var active_runs: [SampleResult]
     var resource_summary: [String: StatsSummary]
@@ -728,6 +826,7 @@ if let jsonOut = opts.jsonOut {
         window_sec: opts.windowSec,
         startup_runs: startupRuns,
         startup_summary: startupSummary,
+        interaction: interactionReport,
         idle_runs: idleResults,
         active_runs: activeResults,
         resource_summary: resourceSummary,

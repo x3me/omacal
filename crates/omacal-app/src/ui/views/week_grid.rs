@@ -209,6 +209,8 @@ pub struct WeekGrid {
     pan_hidden: Vec<usize>,
     pan_epoch: Instant,
 
+    bench_paint_slot: Option<Rc<Cell<(u64, Instant)>>>,
+
     _sub: Subscription,
 }
 
@@ -264,8 +266,26 @@ impl WeekGrid {
             pan_lanes: Vec::new(),
             pan_hidden: Vec::new(),
             pan_epoch: Instant::now(),
+            bench_paint_slot: None,
             _sub: sub,
         }
+    }
+
+    pub fn set_bench_paint_slot(&mut self, slot: Rc<Cell<(u64, Instant)>>) {
+        self.bench_paint_slot = Some(slot);
+    }
+
+    pub fn bench_scroll_step(&mut self, delta_y: f32, cx: &mut Context<Self>) -> (f32, f32) {
+        let cur_y = f32::from(self.body_scroll.offset().y);
+        let max_down = f32::from(self.body_scroll.max_offset().y).max(0.0);
+        let next_y = if max_down > 0.0 {
+            (cur_y + delta_y).clamp(-max_down, 0.0)
+        } else {
+            cur_y
+        };
+        self.body_scroll.set_offset(gpui::point(px(0.0), px(next_y)));
+        cx.notify();
+        (next_y, max_down)
     }
 
     pub fn has_active_gesture(&self) -> bool {
@@ -2951,6 +2971,17 @@ impl Render for WeekGrid {
                     ),
             )
             .when_some(sweep_feedback_el, |el, sf| el.child(sf))
+            .when_some(self.bench_paint_slot.clone(), |el, slot| {
+                el.child(
+                    div().absolute().size_0().child(canvas(
+                        |_, _, _| {},
+                        move |_, _, _, _| {
+                            let prev = slot.get().0;
+                            slot.set((prev + 1, Instant::now()));
+                        },
+                    )),
+                )
+            })
             .into_any_element()
     }
 }
