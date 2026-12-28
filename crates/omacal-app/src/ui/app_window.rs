@@ -1,12 +1,13 @@
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, App, Context, Decorations, Entity, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    PinchEvent, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, WindowControlArea,
+    div, px, App, AppContext, Context, Decorations, Entity, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, PinchEvent, Render, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowControlArea,
 };
 use jiff::ToSpan;
 
@@ -15,20 +16,33 @@ use crate::ui::components::is_text_input_focused;
 use crate::ui::logic::daylayout::{
     hour_px_after_pinch, hour_px_after_wheel, hour_px_stepped, HOUR_PX_DEFAULT,
 };
-use crate::ui::logic::eventform::{blank_value_in, pasted_value};
+use crate::ui::logic::drag::Rect;
+use crate::ui::logic::eventform::{blank_value_in, is_unsaved, pasted_value, Occurrence};
+use crate::ui::logic::filmstrip::{all_days_from_month, all_days_from_week, ListDay};
 use crate::ui::logic::format::{
     apply_group_refusal, group_index_for_digit_char, is_ics, live_ids, offerable_calendar_id,
     zoned_at,
 };
-use crate::ui::logic::keyboardnav::{match_shortcut, ShortcutId};
+use crate::ui::logic::keyboardnav::{
+    day_cursor, event_at_cursor, match_shortcut, move_day, move_event, ShortcutId,
+};
 use crate::ui::logic::views::View;
-use crate::ui::logic::weekwindow::step_days_in;
+use crate::ui::logic::weekwindow::{
+    filter_weekends_in, skip_weekend_start_in, slice_week, step_day_in, step_days_in,
+    visible_index,
+};
 use crate::ui::overlays::{
     render_active_overlays, render_login_prompt, render_toasts, schedule_toast_timers, ToastUiState,
 };
-use crate::ui::state::{CalendarStore, FormRequest, OverlayLayer, SettingsTab, YEAR_MAX, YEAR_MIN};
+use crate::ui::state::{
+    CalendarStore, FormRequest, OverlayLayer, PendingDeleteConfirm, SettingsTab, YEAR_MAX,
+    YEAR_MIN,
+};
 use crate::ui::theme_gpui::with_alpha;
-use crate::ui::views::{render_header, HeaderCallbacks, HeaderUiState};
+use crate::ui::views::{
+    open_occurrence, render_header, BigYearRibbon, Filmstrip, HeaderCallbacks, HeaderUiState,
+    MonthGrid, WeekGrid, YearGrid,
+};
 use crate::{sync_loop, system_theme, update, BackendEvent};
 
 pub fn should_show_linux_csd_fallback(
@@ -45,6 +59,11 @@ pub fn should_show_linux_csd_fallback(
 
 pub struct OmacalApp {
     pub store: Entity<CalendarStore>,
+    pub week_grid: Entity<WeekGrid>,
+    pub month_grid: Entity<MonthGrid>,
+    pub year_grid: Entity<YearGrid>,
+    pub big_year_ribbon: Entity<BigYearRibbon>,
+    pub filmstrip: Entity<Filmstrip>,
     header_ui: HeaderUiState,
     toast_ui: ToastUiState,
     focus_handle: FocusHandle,
@@ -53,6 +72,110 @@ pub struct OmacalApp {
     bench_printed: bool,
     pinch_start_hour_px: Option<f64>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn keyboard_days_for(s: &CalendarStore) -> Vec<ListDay> {
+    let tz = s.tz();
+    match s.view {
+        View::Day | View::Week => {
+            let Some(week) = s.effective_week() else {
+                return Vec::new();
+            };
+            let is_day = s.view == View::Day;
+            let filtered = if s.hide_weekends && !is_day {
+                filter_weekends_in(&week, &tz)
+            } else {
+                week.clone()
+            };
+            let req_start = if is_day {
+                s.anchor_ms
+            } else {
+                s.panned_week_start_ms()
+            };
+            let eff_start = if s.hide_weekends && !is_day {
+                skip_weekend_start_in(&week.days, req_start, &tz)
+            } else {
+                req_start
+            };
+            let vis = visible_index(&filtered.days, eff_start).unwrap_or(0);
+            let vis_count = if is_day {
+                1usize
+            } else if !s.hide_weekends {
+                if s.week_starts_today {
+                    usize::from(s.week_view_days)
+                } else {
+                    7
+                }
+            } else {
+                let raw_vis = visible_index(&week.days, eff_start).unwrap_or(0);
+                let raw_cnt = if s.week_starts_today {
+                    usize::from(s.week_view_days)
+                } else {
+                    7
+                };
+                week.days
+                    .iter()
+                    .skip(raw_vis)
+                    .take(raw_cnt)
+                    .filter(|d| {
+                        !matches!(
+                            zoned_at(d.start_ms, &tz).weekday(),
+                            jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday
+                        )
+                    })
+                    .count()
+            };
+            let sliced = slice_week(&filtered, vis, vis_count, usize::MAX);
+            all_days_from_week(&sliced)
+        }
+        View::Month => s
+            .effective_month()
+            .map(|m| all_days_from_month(&m))
+            .unwrap_or_default(),
+        View::Year | View::BigYear => Vec::new(),
+    }
+}
+
+fn reconcile_keyboard_cursor(s: &mut CalendarStore) {
+    if !s.view.is_listable() {
+        return;
+    }
+    let days = keyboard_days_for(s);
+    if days.is_empty() {
+        return;
+    }
+    if let Some(pending_day) = s.pending_keyboard_day {
+        if !days.iter().any(|d| d.start_ms == pending_day) {
+            return;
+        }
+        let event_dir = s.pending_event_move;
+        let exact = s.pending_keyboard_event;
+        s.pending_keyboard_day = None;
+        s.pending_event_move = None;
+        s.pending_keyboard_event = None;
+        if let Some((id, start_ms)) = exact {
+            s.keyboard_cursor = crate::ui::logic::keyboardnav::KeyboardCursor {
+                day_start_ms: pending_day,
+                event_id: Some(id),
+                event_start_ms: Some(start_ms),
+            };
+        } else if let Some(dir) = event_dir {
+            let moved = move_event(&days, day_cursor(pending_day), dir, Some(crate::now_ms()));
+            s.keyboard_cursor = moved.cursor;
+        } else {
+            s.keyboard_cursor = day_cursor(pending_day);
+        }
+        return;
+    }
+    if !days.iter().any(|d| d.start_ms == s.keyboard_cursor.day_start_ms) {
+        let fallback = days
+            .iter()
+            .find(|d| d.start_ms == s.anchor_ms)
+            .or_else(|| days.first())
+            .map(|d| d.start_ms)
+            .unwrap_or(s.anchor_ms);
+        s.keyboard_cursor = day_cursor(fallback);
+    }
 }
 
 impl OmacalApp {
@@ -87,6 +210,7 @@ impl OmacalApp {
         });
 
         let store_sub = cx.observe(&store, |this, store, cx| {
+            store.update(cx, |s, _| reconcile_keyboard_cursor(s));
             schedule_toast_timers(&store, &mut this.toast_ui, cx);
             cx.notify();
         });
@@ -126,8 +250,19 @@ impl OmacalApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let week_grid = cx.new(|cx| WeekGrid::new(store.clone(), cx));
+        let month_grid = cx.new(|cx| MonthGrid::new(store.clone(), cx));
+        let year_grid = cx.new(|cx| YearGrid::new(store.clone(), cx));
+        let big_year_ribbon = cx.new(|cx| BigYearRibbon::new(store.clone(), cx));
+        let filmstrip = cx.new(|cx| Filmstrip::new(store.clone(), cx));
+
         Self {
             store,
+            week_grid,
+            month_grid,
+            year_grid,
+            big_year_ribbon,
+            filmstrip,
             header_ui: HeaderUiState::default(),
             toast_ui: ToastUiState::default(),
             focus_handle,
@@ -140,9 +275,13 @@ impl OmacalApp {
     }
 
     pub fn apply_event(&mut self, event: &BackendEvent, cx: &mut Context<Self>) {
+        let is_opened = matches!(event, BackendEvent::AppOpened);
         self.store.update(cx, |s, cx| {
             s.apply_backend_event(event, cx);
         });
+        if is_opened {
+            self.week_grid.update(cx, |g, cx| g.fit_again(cx));
+        }
     }
 
     pub fn switch_view(&mut self, next: View, cx: &mut Context<Self>) {
@@ -156,6 +295,10 @@ impl OmacalApp {
 
     pub fn step_period(&mut self, dir: i8, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
+            s.keyboard_active = false;
+            s.pending_keyboard_day = None;
+            s.pending_event_move = None;
+            s.pending_keyboard_event = None;
             let tz = s.tz();
             match s.view {
                 View::Day => {
@@ -202,7 +345,12 @@ impl OmacalApp {
 
     pub fn go_today(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
+            s.keyboard_active = false;
+            s.pending_keyboard_day = None;
+            s.pending_event_move = None;
+            s.pending_keyboard_event = None;
             s.go_today(crate::now_ms());
+            s.keyboard_cursor = day_cursor(s.anchor_ms);
             s.load_active_view(cx);
             cx.notify();
         });
@@ -319,10 +467,25 @@ impl OmacalApp {
     }
 
     fn apply_zoom_step(&mut self, dir: Option<i8>, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            if !matches!(s.view, View::Day | View::Week) || s.filmstrip_mode {
-                return;
+        let (is_grid, fit, cur_px) = {
+            let s = self.store.read(cx);
+            (
+                matches!(s.view, View::Day | View::Week) && !s.filmstrip_mode,
+                s.visible_hours.fit,
+                s.hour_px,
+            )
+        };
+        if !is_grid {
+            return;
+        }
+        if fit {
+            match dir {
+                None => self.week_grid.update(cx, |g, cx| g.fit_again(cx)),
+                Some(d) => self.week_grid.update(cx, |g, cx| g.zoom_fitted(d, cur_px, cx)),
             }
+            return;
+        }
+        self.store.update(cx, |s, cx| {
             let next = match dir {
                 None => HOUR_PX_DEFAULT,
                 Some(d) => hour_px_stepped(s.hour_px, d),
@@ -331,6 +494,160 @@ impl OmacalApp {
             s.set_setting(Setting::HourHeight(next.round() as i64), cx);
             cx.notify();
         });
+    }
+
+    fn navigate_selected_day(&mut self, dir: i8, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            if !s.view.is_listable() {
+                return;
+            }
+            s.keyboard_active = true;
+            let days = keyboard_days_for(s);
+            let moved = move_day(&days, s.keyboard_cursor, dir);
+            if moved.overflow.is_some() {
+                let skip = s.hide_weekends && s.view != View::Month;
+                let next_day = step_day_in(s.keyboard_cursor.day_start_ms, dir, skip, &s.tz());
+                s.pending_keyboard_day = Some(next_day);
+                s.pending_event_move = None;
+                s.pending_keyboard_event = None;
+                s.keyboard_cursor = day_cursor(next_day);
+                s.anchor_ms = next_day;
+                s.load_active_view(cx);
+            } else {
+                s.pending_keyboard_day = None;
+                s.pending_event_move = None;
+                s.pending_keyboard_event = None;
+                s.keyboard_cursor = moved.cursor;
+            }
+            cx.notify();
+        });
+    }
+
+    fn navigate_selected_event(&mut self, dir: i8, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            if !s.view.is_listable() {
+                return;
+            }
+            s.keyboard_active = true;
+            let days = keyboard_days_for(s);
+            let moved = move_event(&days, s.keyboard_cursor, dir, Some(crate::now_ms()));
+            if moved.overflow.is_some() {
+                let skip = s.hide_weekends && s.view != View::Month;
+                let edge_ms = if dir > 0 {
+                    days.last().map(|d| d.start_ms)
+                } else {
+                    days.first().map(|d| d.start_ms)
+                }
+                .unwrap_or(s.keyboard_cursor.day_start_ms);
+                let next_day = step_day_in(edge_ms, dir, skip, &s.tz());
+                s.pending_keyboard_day = Some(next_day);
+                s.pending_event_move = Some(dir);
+                s.pending_keyboard_event = None;
+                s.keyboard_cursor = day_cursor(next_day);
+                s.anchor_ms = next_day;
+                s.load_active_view(cx);
+            } else {
+                s.pending_keyboard_day = None;
+                s.pending_event_move = None;
+                s.keyboard_cursor = moved.cursor;
+            }
+            cx.notify();
+        });
+    }
+
+    fn open_selected_event(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let selected = {
+            let s = self.store.read(cx);
+            if !s.keyboard_active || !s.view.is_listable() {
+                None
+            } else {
+                let days = keyboard_days_for(s);
+                event_at_cursor(&days, s.keyboard_cursor)
+            }
+        };
+        let Some(ev) = selected else {
+            return;
+        };
+        let vp = window.viewport_size();
+        let anchor = Rect {
+            top: f32::from(vp.height) as f64 * 0.35,
+            left: f32::from(vp.width) as f64 * 0.45,
+            width: 140.0,
+            height: 28.0,
+        };
+        open_occurrence(
+            &self.store,
+            ev.id,
+            ev.start_ms,
+            ev.end_ms,
+            anchor,
+            ev.copies,
+            false,
+            cx,
+        );
+    }
+
+    fn delete_selected_event(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (selected, backend) = {
+            let s = self.store.read(cx);
+            let ev = if !s.keyboard_active || !s.view.is_listable() {
+                None
+            } else {
+                let days = keyboard_days_for(s);
+                event_at_cursor(&days, s.keyboard_cursor)
+            };
+            (ev, s.backend.clone())
+        };
+        let Some(ev) = selected else {
+            return;
+        };
+        if is_unsaved(&ev) {
+            return;
+        }
+        let Some(backend) = backend else {
+            return;
+        };
+        let vp = window.viewport_size();
+        let anchor = Rect {
+            top: f32::from(vp.height) as f64 * 0.35,
+            left: f32::from(vp.width) as f64 * 0.45,
+            width: 140.0,
+            height: 28.0,
+        };
+        let ev_id = ev.id;
+        let occ_start = ev.start_ms;
+        let occ_end = ev.end_ms;
+        let store_weak = self.store.downgrade();
+        cx.spawn(async move |_this, cx| {
+            let res = backend
+                .run(move |state| async move { crate::events::event_detail(&state, ev_id).await })
+                .await;
+            let _ = store_weak.update(cx, |s, cx| match res {
+                Ok(detail) => {
+                    if !detail.can_edit {
+                        s.error =
+                            Some("This calendar is read-only, so this event cannot be deleted.".into());
+                    } else {
+                        s.overlays
+                            .retain(|o| !matches!(o, OverlayLayer::DeleteConfirm(_)));
+                        s.push_overlay(OverlayLayer::DeleteConfirm(PendingDeleteConfirm {
+                            occurrence: Occurrence {
+                                detail: Arc::new(detail),
+                                start_ms: occ_start,
+                                end_ms: occ_end,
+                            },
+                            anchor,
+                        }));
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    s.error = Some(e);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_whats_new(&mut self, cx: &mut Context<Self>) {
@@ -371,8 +688,15 @@ impl OmacalApp {
         let key_lower = ev.keystroke.key.to_lowercase();
         let has_overlays = self.store.read(cx).has_overlays();
 
-        // Modal Escape stack: close one topmost layer per Escape keystroke.
+        // Modal Escape stack: cancel an active grid drag/sweep first, then close one topmost layer per Escape keystroke.
         if key_lower == "escape" && !secondary && !m.control && !m.alt {
+            let canceled_gesture = self
+                .week_grid
+                .update(cx, |g, cx| g.cancel_active_gesture(cx));
+            if canceled_gesture {
+                cx.stop_propagation();
+                return;
+            }
             if self.header_ui.connect_menu_open {
                 self.header_ui.connect_menu_open = false;
                 cx.notify();
@@ -516,13 +840,12 @@ impl OmacalApp {
             ShortcutId::Fullscreen => {
                 window.toggle_fullscreen();
             }
-            // Day/Event cursor keys handled in M4 views + App cursor extension
-            ShortcutId::PrevDay
-            | ShortcutId::NextDay
-            | ShortcutId::PrevEvent
-            | ShortcutId::NextEvent
-            | ShortcutId::OpenSelected
-            | ShortcutId::DeleteSelected => {}
+            ShortcutId::PrevDay => self.navigate_selected_day(-1, cx),
+            ShortcutId::NextDay => self.navigate_selected_day(1, cx),
+            ShortcutId::PrevEvent => self.navigate_selected_event(-1, cx),
+            ShortcutId::NextEvent => self.navigate_selected_event(1, cx),
+            ShortcutId::OpenSelected => self.open_selected_event(window, cx),
+            ShortcutId::DeleteSelected => self.delete_selected_event(window, cx),
         }
         cx.stop_propagation();
     }
@@ -559,6 +882,9 @@ impl Focusable for OmacalApp {
 impl Render for OmacalApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.maybe_record_startup_bench(window, cx);
+        if !self.store.read(cx).has_overlays() && window.focused(cx).is_none() {
+            self.focus_handle.focus(window, cx);
+        }
 
         let scale_pct = self.store.read(cx).tokens.scale.scale_percent;
         if scale_pct != self.last_rem_scale {
@@ -574,9 +900,6 @@ impl Render for OmacalApp {
             tasks_width,
             tasks_count,
             frame,
-            hour_px,
-            anchor_date,
-            active_summary,
         ) = {
             let snap = self.store.read(cx);
             let t = snap.tokens.clone();
@@ -590,41 +913,6 @@ impl Render for OmacalApp {
                 .as_ref()
                 .and_then(|s| s.window_frame)
                 .unwrap_or(WindowFrame::Auto);
-            let hour_px = snap.hour_px;
-            let anchor_date = zoned_at(snap.anchor_ms, &snap.tz()).date().to_string();
-            let active_summary = match view {
-                View::Day | View::Week => {
-                    let count = snap
-                        .effective_week()
-                        .map(|w| w.days.iter().map(|d| d.events.len()).sum::<usize>())
-                        .unwrap_or(0);
-                    format!(
-                        "{} {} · {count} events loaded",
-                        view.label(),
-                        if filmstrip { "(List)" } else { "(Grid)" }
-                    )
-                }
-                View::Month => {
-                    let count = snap
-                        .effective_month()
-                        .map(|m| {
-                            m.rows
-                                .iter()
-                                .map(|r| {
-                                    r.bar_events.len()
-                                        + r.cells.iter().map(|c| c.timed.len()).sum::<usize>()
-                                })
-                                .sum::<usize>()
-                        })
-                        .unwrap_or(0);
-                    format!(
-                        "Month {} · {count} events loaded",
-                        if filmstrip { "(List)" } else { "(Grid)" }
-                    )
-                }
-                View::Year => format!("Year {}", snap.year_num),
-                View::BigYear => format!("Big Year {}", snap.big_year_num),
-            };
             (
                 t,
                 view,
@@ -633,9 +921,6 @@ impl Render for OmacalApp {
                 tasks_width,
                 tasks_count,
                 frame,
-                hour_px,
-                anchor_date,
-                active_summary,
             )
         };
         let show_csd = should_show_linux_csd_fallback(
@@ -644,7 +929,16 @@ impl Render for OmacalApp {
             on_hyprland(),
             window.window_decorations(),
         );
-        let _ = (view, filmstrip);
+        let active_view_el = match (view, filmstrip) {
+            (View::Day | View::Week | View::Month, true) => {
+                self.filmstrip.clone().into_any_element()
+            }
+            (View::Day | View::Week, false) => self.week_grid.clone().into_any_element(),
+            (View::Month, false) => self.month_grid.clone().into_any_element(),
+            (View::Year, _) => self.year_grid.clone().into_any_element(),
+            (View::BigYear, _) => self.big_year_ribbon.clone().into_any_element(),
+        };
+        let store_mouse_clear_kbd = self.store.clone();
 
         let entity_for_cb = cx.entity();
         let callbacks = HeaderCallbacks {
@@ -977,30 +1271,16 @@ impl Render for OmacalApp {
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(Hsla::from(t.hairline))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(t.scale.px(15.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Hsla::from(t.text))
-                                            .child(SharedString::from(active_summary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(t.scale.px(12.0))
-                                            .text_color(Hsla::from(t.muted))
-                                            .child(SharedString::from(format!(
-                                                "Hour height: {:.0}px · Anchor: {}",
-                                                hour_px, anchor_date
-                                            ))),
-                                    ),
+                                    .overflow_hidden()
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        store_mouse_clear_kbd.update(cx, |s, cx| {
+                                            if s.keyboard_active {
+                                                s.keyboard_active = false;
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .child(active_view_el),
                             ),
                     ),
             )
@@ -1066,5 +1346,505 @@ mod tests {
                 tiling: Default::default(),
             }
         ));
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod gpui_view_tests {
+    use super::*;
+    use crate::theme::{Appearance, Palette};
+    use crate::ui::logic::views::View;
+    use crate::ui::state::{CalendarStore, OverlayLayer};
+    use crate::BackendHandle;
+    use gpui::{px, Keystroke, Modifiers, MouseButton, Pixels, VisualTestContext};
+    use std::time::Duration;
+
+    /// Monday 2026-08-03 00:00:00 UTC (matches `fixtures::tests::MON`).
+    const MON_MS: i64 = 1_785_715_200_000;
+    const DAY_MS: i64 = 24 * 3_600_000;
+    const NOW_MS: i64 = MON_MS + 3 * DAY_MS + 10 * 3_600_000;
+
+    fn new_rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn setup_seeded_app<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        rt: &tokio::runtime::Runtime,
+    ) -> (
+        Entity<CalendarStore>,
+        Entity<OmacalApp>,
+        &'a mut VisualTestContext,
+    ) {
+        cx.executor().allow_parking();
+        let pool = rt.block_on(omacal_store::connect_memory()).unwrap();
+        rt.block_on(crate::fixtures::seed_demo(&pool, MON_MS + 3 * DAY_MS))
+            .unwrap();
+        let (backend, _rx) = BackendHandle::for_test(pool, rt.handle().clone());
+        let dark = Palette::named(Appearance::DaylightDark).unwrap();
+        let store = cx.new(|_cx| CalendarStore::new(dark, "UTC".into(), Some(backend), NOW_MS));
+        store.update(cx, |s, cx| s.bootstrap(cx));
+
+        let (app, vcx) =
+            cx.add_window_view(|window, cx| OmacalApp::new(store.clone(), None, window, cx));
+        pump_until(vcx, "bootstrap", |cx| {
+            let s = store.read(cx);
+            s.week.is_some() && !s.calendars.is_empty()
+        });
+        vcx.run_until_parked();
+        (store, app, vcx)
+    }
+
+    fn pump_until(
+        vcx: &mut VisualTestContext,
+        label: &str,
+        mut pred: impl FnMut(&gpui::App) -> bool,
+    ) {
+        for _ in 0..1200 {
+            vcx.run_until_parked();
+            if vcx.read(|cx| pred(cx)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for UI condition: {label}");
+    }
+
+    fn send_key(vcx: &mut VisualTestContext, key: &str) {
+        let win = vcx.windows()[0];
+        vcx.dispatch_keystroke(
+            win,
+            Keystroke {
+                modifiers: Modifiers::none(),
+                key: key.to_string(),
+                key_char: (key.len() == 1).then(|| key.to_string()),
+            },
+        );
+        vcx.run_until_parked();
+    }
+
+    fn right_click(vcx: &mut VisualTestContext, pos: gpui::Point<Pixels>) {
+        vcx.simulate_mouse_down(pos, MouseButton::Right, Modifiers::none());
+        vcx.simulate_mouse_up(pos, MouseButton::Right, Modifiers::none());
+        vcx.run_until_parked();
+    }
+
+    fn has_popover(store: &Entity<CalendarStore>, cx: &gpui::App) -> bool {
+        store
+            .read(cx)
+            .overlays
+            .iter()
+            .any(|l| matches!(l, OverlayLayer::EventPopover(_)))
+    }
+
+    fn has_form(store: &Entity<CalendarStore>, cx: &gpui::App) -> bool {
+        store
+            .read(cx)
+            .overlays
+            .iter()
+            .any(|l| matches!(l, OverlayLayer::EventForm(_)))
+    }
+
+    fn has_move_confirm(store: &Entity<CalendarStore>, cx: &gpui::App) -> bool {
+        store
+            .read(cx)
+            .overlays
+            .iter()
+            .any(|l| matches!(l, OverlayLayer::MoveConfirm(_)))
+    }
+
+    fn find_editable_event_pos(
+        vcx: &mut VisualTestContext,
+        store: &Entity<CalendarStore>,
+        slots: &[&'static str],
+        container_selector: Option<&'static str>,
+    ) -> gpui::Point<Pixels> {
+        let clip = container_selector.and_then(|s| vcx.debug_bounds(s));
+        for &sel in slots {
+            let Some(b) = vcx.debug_bounds(sel) else {
+                continue;
+            };
+            let pos = b.center();
+            if let Some(c) = clip {
+                if pos.y < c.origin.y || pos.y > c.bottom() {
+                    continue;
+                }
+            }
+            vcx.simulate_click(pos, Modifiers::none());
+            pump_until(vcx, sel, |cx| has_popover(store, cx));
+            let can_edit = vcx.read(|cx| {
+                store.read(cx).overlays.iter().any(|l| {
+                    matches!(l, OverlayLayer::EventPopover(p) if p.detail.can_edit)
+                })
+            });
+            send_key(vcx, "escape");
+            if can_edit {
+                return pos;
+            }
+        }
+        panic!("no editable visible event found in {:?}", slots);
+    }
+
+    #[gpui::test]
+    fn renders_all_five_views_and_filmstrip_with_seeded_demo(cx: &mut gpui::TestAppContext) {
+        let rt = new_rt();
+        let _tok = rt.enter();
+        let (store, _app, vcx) = setup_seeded_app(cx, &rt);
+
+        // Week view (default)
+        assert!(vcx.debug_bounds("week-grid-root").is_some());
+
+        // 1 -> Day view
+        send_key(vcx, "1");
+        pump_until(vcx, "day-view", |cx| store.read(cx).view == View::Day && store.read(cx).week.is_some());
+        assert!(vcx.debug_bounds("week-grid-root").is_some());
+
+        // 2 -> Week view
+        send_key(vcx, "2");
+        pump_until(vcx, "week-view", |cx| store.read(cx).view == View::Week);
+        assert!(vcx.debug_bounds("week-grid-root").is_some());
+
+        // 3 -> Month view
+        send_key(vcx, "3");
+        pump_until(vcx, "month-view", |cx| {
+            store.read(cx).view == View::Month && store.read(cx).month.is_some()
+        });
+        assert!(vcx.debug_bounds("month-grid-root").is_some());
+
+        // 4 -> Year view
+        send_key(vcx, "4");
+        pump_until(vcx, "year-view", |cx| {
+            store.read(cx).view == View::Year && store.read(cx).year.is_some()
+        });
+        assert!(vcx.debug_bounds("year-grid-root").is_some());
+
+        // 5 -> BigYear view; pressing f on BigYear is a no-op because !is_listable()
+        send_key(vcx, "5");
+        pump_until(vcx, "bigyear-view", |cx| {
+            store.read(cx).view == View::BigYear && store.read(cx).big_year.is_some()
+        });
+        assert!(vcx.debug_bounds("big-year-ribbon-root").is_some());
+        send_key(vcx, "f");
+        assert!(!vcx.read(|cx| store.read(cx).filmstrip_mode));
+
+        // 2 + f -> Filmstrip populated from Week
+        send_key(vcx, "2");
+        pump_until(vcx, "week-before-filmstrip", |cx| store.read(cx).view == View::Week && store.read(cx).week.is_some());
+        send_key(vcx, "f");
+        assert!(vcx.read(|cx| store.read(cx).filmstrip_mode));
+        assert!(vcx.debug_bounds("filmstrip-root").is_some());
+
+        // Empty Filmstrip shows "Nothing scheduled." placeholder
+        store.update(vcx, |s, cx| {
+            s.anchor_ms = MON_MS + 3650 * DAY_MS;
+            s.load_active_view(cx);
+        });
+        pump_until(vcx, "empty-filmstrip", |cx| {
+            store
+                .read(cx)
+                .week
+                .as_ref()
+                .is_some_and(|w| w.days.iter().all(|d| d.events.is_empty()) && w.all_day.is_empty())
+        });
+        assert!(vcx.debug_bounds("filmstrip-empty").is_some());
+    }
+
+    #[gpui::test]
+    fn clicking_and_right_clicking_events_across_all_views(cx: &mut gpui::TestAppContext) {
+        let rt = new_rt();
+        let _tok = rt.enter();
+        let (store, _app, vcx) = setup_seeded_app(cx, &rt);
+
+        // 1. WeekGrid timed event click -> EventPopover, right-click -> EventForm
+        const WEEK_EV_SLOTS: [&str; 12] = [
+            "week-ev-0-0",
+            "week-ev-1-0",
+            "week-ev-2-0",
+            "week-ev-3-0",
+            "week-ev-4-0",
+            "week-ev-0-1",
+            "week-ev-1-1",
+            "week-ev-2-1",
+            "week-ev-3-1",
+            "week-ev-4-1",
+            "week-ev-5-0",
+            "week-ev-6-0",
+        ];
+        store.update(vcx, |s, cx| {
+            s.visible_hours.fit = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let target_week_pos = find_editable_event_pos(vcx, &store, &WEEK_EV_SLOTS, None);
+        vcx.simulate_click(target_week_pos, Modifiers::none());
+        pump_until(vcx, "week-open", |cx| has_popover(&store, cx));
+        send_key(vcx, "escape");
+        right_click(vcx, target_week_pos);
+        pump_until(vcx, "week-right-edit", |cx| has_form(&store, cx));
+        send_key(vcx, "escape");
+
+        // 2. AllDayBand chip click -> EventPopover
+        let allday_b = vcx
+            .debug_bounds("allday-chip-0")
+            .expect("allday-chip-0 rendered in demo week");
+        vcx.simulate_click(allday_b.center(), Modifiers::none());
+        pump_until(vcx, "allday-open", |cx| has_popover(&store, cx));
+        send_key(vcx, "escape");
+
+        // 3. MonthGrid chip/bar click -> EventPopover, right-click -> EventForm
+        send_key(vcx, "3");
+        pump_until(vcx, "month-load", |cx| {
+            store.read(cx).view == View::Month && store.read(cx).month.is_some()
+        });
+        const MONTH_SLOTS: [&str; 22] = [
+            "month-timed-7-0",
+            "month-timed-7-1",
+            "month-timed-8-0",
+            "month-timed-8-1",
+            "month-timed-9-0",
+            "month-timed-9-1",
+            "month-timed-10-0",
+            "month-timed-10-1",
+            "month-timed-11-0",
+            "month-timed-11-1",
+            "month-timed-14-0",
+            "month-timed-15-0",
+            "month-timed-16-0",
+            "month-timed-17-0",
+            "month-bar-0-0",
+            "month-bar-1-0",
+            "month-bar-1-1",
+            "month-bar-2-0",
+            "month-bar-2-1",
+            "month-bar-3-0",
+            "month-bar-4-0",
+            "month-bar-0-1",
+        ];
+        let month_pos = find_editable_event_pos(vcx, &store, &MONTH_SLOTS, None);
+        vcx.simulate_click(month_pos, Modifiers::none());
+        pump_until(vcx, "month-open", |cx| has_popover(&store, cx));
+        send_key(vcx, "escape");
+        right_click(vcx, month_pos);
+        pump_until(vcx, "month-right-edit", |cx| has_form(&store, cx));
+        send_key(vcx, "escape");
+
+        // 4. BigYearRibbon pill click -> EventPopover, right-click -> EventForm, legend click toggles
+        send_key(vcx, "5");
+        pump_until(vcx, "bigyear-load", |cx| {
+            store.read(cx).view == View::BigYear && store.read(cx).big_year.is_some()
+        });
+        const BY_PILL_SLOTS: [&str; 14] = [
+            "by-pill-0-0",
+            "by-pill-1-0",
+            "by-pill-2-0",
+            "by-pill-3-0",
+            "by-pill-4-0",
+            "by-pill-5-0",
+            "by-pill-6-0",
+            "by-pill-7-0",
+            "by-pill-8-0",
+            "by-pill-9-0",
+            "by-pill-10-0",
+            "by-pill-11-0",
+            "by-pill-12-0",
+            "by-pill-13-0",
+        ];
+        let by_pos = find_editable_event_pos(vcx, &store, &BY_PILL_SLOTS, None);
+        vcx.simulate_click(by_pos, Modifiers::none());
+        pump_until(vcx, "bigyear-open", |cx| has_popover(&store, cx));
+        send_key(vcx, "escape");
+        right_click(vcx, by_pos);
+        pump_until(vcx, "bigyear-right-edit", |cx| has_form(&store, cx));
+        send_key(vcx, "escape");
+
+        let leg0 = vcx
+            .debug_bounds("by-legend-0")
+            .expect("BigYear calendar legend rendered");
+        let was_sel = vcx.read(|cx| store.read(cx).calendars[0].selected);
+        vcx.simulate_click(leg0.center(), Modifiers::none());
+        pump_until(vcx, "bigyear-legend-off", |cx| store.read(cx).calendars[0].selected != was_sel);
+        vcx.simulate_click(leg0.center(), Modifiers::none());
+        pump_until(vcx, "bigyear-legend-on", |cx| store.read(cx).calendars[0].selected == was_sel);
+
+        // 5. Filmstrip row click -> EventPopover, right-click -> EventForm
+        send_key(vcx, "2");
+        pump_until(vcx, "week-for-filmstrip", |cx| store.read(cx).view == View::Week && store.read(cx).week.is_some());
+        send_key(vcx, "f");
+        vcx.run_until_parked();
+        const FILM_SLOTS: [&str; 12] = [
+            "film-row-0-0",
+            "film-row-0-1",
+            "film-row-0-2",
+            "film-row-1-0",
+            "film-row-1-1",
+            "film-row-1-2",
+            "film-row-2-0",
+            "film-row-2-1",
+            "film-row-3-0",
+            "film-row-3-1",
+            "film-row-4-0",
+            "film-row-4-1",
+        ];
+        let film_pos = find_editable_event_pos(vcx, &store, &FILM_SLOTS, None);
+        vcx.simulate_click(film_pos, Modifiers::none());
+        pump_until(vcx, "film-open", |cx| has_popover(&store, cx));
+        send_key(vcx, "escape");
+        right_click(vcx, film_pos);
+        pump_until(vcx, "film-right-edit", |cx| has_form(&store, cx));
+        send_key(vcx, "escape");
+    }
+
+    #[gpui::test]
+    fn month_and_year_day_clicks_switch_to_day_view_and_drag_guards_hold(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let rt = new_rt();
+        let _tok = rt.enter();
+        let (store, _app, vcx) = setup_seeded_app(cx, &rt);
+
+        // Clicking day number in MonthGrid jumps to Day view at that day
+        send_key(vcx, "3");
+        pump_until(vcx, "month-nav", |cx| {
+            store.read(cx).view == View::Month && store.read(cx).month.is_some()
+        });
+        let aug_mon_day = vcx
+            .debug_bounds("month-day-7")
+            .expect("month-day-7 (2026-08-03 Mon) rendered");
+        let expected_month_aug3 = vcx.read(|cx| {
+            store
+                .read(cx)
+                .month
+                .as_ref()
+                .expect("month loaded")
+                .rows[1]
+                .cells[0]
+                .start_ms
+        });
+        vcx.simulate_click(aug_mon_day.center(), Modifiers::none());
+        pump_until(vcx, "month-day-click", |cx| store.read(cx).view == View::Day);
+        assert_eq!(vcx.read(|cx| store.read(cx).anchor_ms), expected_month_aug3);
+
+        // Clicking day cell in YearGrid jumps to Day view at that day
+        send_key(vcx, "4");
+        pump_until(vcx, "year-nav", |cx| {
+            store.read(cx).view == View::Year && store.read(cx).year.is_some()
+        });
+        let year_aug3 = vcx
+            .debug_bounds("year-day-7-2")
+            .expect("year-day-7-2 (Aug 3) rendered");
+        let expected_year_aug3 = vcx.read(|cx| {
+            store
+                .read(cx)
+                .year
+                .as_ref()
+                .expect("year loaded")
+                .months[7]
+                .days[2]
+                .start_ms
+        });
+        vcx.simulate_click(year_aug3.center(), Modifiers::none());
+        pump_until(vcx, "year-day-click", |cx| store.read(cx).view == View::Day);
+        assert_eq!(vcx.read(|cx| store.read(cx).anchor_ms), expected_year_aug3);
+
+        // Keyboard `t` resets pan/today and increments reveal_now_request
+        let prev_reveal = vcx.read(|cx| store.read(cx).reveal_now_request);
+        send_key(vcx, "t");
+        assert_eq!(vcx.read(|cx| store.read(cx).week_pan_days), 0);
+        assert!(vcx.read(|cx| store.read(cx).reveal_now_request) > prev_reveal);
+
+        // Re-anchor on seeded demo week with full day visible before WeekGrid drag/keyboard checks
+        let aug3_noon = MON_MS + 12 * 3_600_000;
+        store.update(vcx, |s, cx| {
+            let aug3 = crate::ui::views::local_day_start_ms(aug3_noon, &s.tz());
+            s.week = None;
+            s.anchor_ms = aug3;
+            s.keyboard_cursor = day_cursor(aug3);
+            s.visible_hours.fit = true;
+            s.switch_view(View::Week);
+            s.load_active_view(cx);
+        });
+        pump_until(vcx, "reanchor-week", |cx| {
+            store.read(cx).view == View::Week
+                && store.read(cx).week.as_ref().is_some_and(|w| {
+                    w.days
+                        .iter()
+                        .any(|d| d.start_ms <= aug3_noon && aug3_noon < d.end_ms)
+                        && w.days.iter().any(|d| !d.events.is_empty())
+                })
+        });
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+        const WEEK_SLOTS: [&str; 8] = [
+            "week-ev-0-0",
+            "week-ev-1-0",
+            "week-ev-2-0",
+            "week-ev-3-0",
+            "week-ev-4-0",
+            "week-ev-0-1",
+            "week-ev-1-1",
+            "week-ev-2-1",
+        ];
+        let body_clip = vcx.debug_bounds("week-grid-body");
+        let mut guard_center = None;
+        for sel in WEEK_SLOTS {
+            let Some(b) = vcx.debug_bounds(sel) else {
+                continue;
+            };
+            if let Some(clip) = body_clip {
+                if b.center().y < clip.origin.y || b.center().y > clip.bottom() {
+                    continue;
+                }
+            }
+            vcx.simulate_click(b.center(), Modifiers::none());
+            pump_until(vcx, sel, |cx| has_popover(&store, cx));
+            let needs_confirm = vcx.read(|cx| {
+                store.read(cx).overlays.iter().any(|l| {
+                    matches!(
+                        l,
+                        OverlayLayer::EventPopover(p)
+                            if p.detail.can_edit
+                                && (p.detail.is_recurring || !p.detail.attendees.is_empty())
+                    )
+                })
+            });
+            send_key(vcx, "escape");
+            if needs_confirm {
+                guard_center = Some(b.center());
+                break;
+            }
+        }
+        let pos = guard_center.expect("demo week has an editable recurring or guest event");
+        // Zero-distance mouse_down + mouse_up behaves as a click (opens EventPopover),
+        // never triggering MoveConfirm or a move mutation.
+        vcx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::none());
+        pump_until(vcx, "noop-drop-popover", |cx| has_popover(&store, cx));
+        assert!(
+            !vcx.read(|cx| has_move_confirm(&store, cx)),
+            "zero-delta drop must not open MoveConfirm"
+        );
+        send_key(vcx, "escape");
+        assert!(!vcx.read(|cx| store.read(cx).has_overlays()));
+
+        // Real drag (+64px downward) opens MoveConfirm
+        let dest = gpui::point(pos.x, pos.y + px(64.0));
+        vcx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(dest, Some(MouseButton::Left), Modifiers::none());
+        vcx.simulate_mouse_up(dest, MouseButton::Left, Modifiers::none());
+        pump_until(vcx, "drag-move-confirm", |cx| has_move_confirm(&store, cx));
+        send_key(vcx, "escape");
+        assert!(!vcx.read(|cx| store.read(cx).has_overlays()));
+
+        // Keyboard cursor `w` steps day, `j` selects next event, and `o` opens EventPopover
+        send_key(vcx, "w");
+        assert!(vcx.read(|cx| store.read(cx).keyboard_active));
+        send_key(vcx, "j");
+        assert!(vcx.read(|cx| store.read(cx).keyboard_cursor.event_id.is_some()));
+        send_key(vcx, "o");
+        pump_until(vcx, "kbd-open-popover", |cx| has_popover(&store, cx));
+        send_key(vcx, "escape");
     }
 }
