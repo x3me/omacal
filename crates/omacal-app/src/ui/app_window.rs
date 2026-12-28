@@ -1,47 +1,52 @@
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, App, AppContext, Context, Decorations, Entity, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, PinchEvent, Render, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, WindowControlArea,
+    canvas, deferred, div, px, App, AppContext, Bounds, Context, Decorations, Entity,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, WindowControlArea,
 };
 use jiff::ToSpan;
 
 use crate::backend::settings::{decorated, on_hyprland, Setting, WindowFrame};
-use crate::ui::components::is_text_input_focused;
+use crate::ui::components::{is_text_input_focused, PriorityMarks};
 use crate::ui::logic::daylayout::{
     hour_px_after_pinch, hour_px_after_wheel, hour_px_stepped, HOUR_PX_DEFAULT,
 };
-use crate::ui::logic::drag::Rect;
+use crate::ui::logic::drag::{snap_ms_in, Rect, SNAP_MS};
 use crate::ui::logic::eventform::{blank_value_in, is_unsaved, pasted_value, Occurrence};
 use crate::ui::logic::filmstrip::{all_days_from_month, all_days_from_week, ListDay};
 use crate::ui::logic::format::{
-    apply_group_refusal, group_index_for_digit_char, is_ics, live_ids, offerable_calendar_id,
-    zoned_at,
+    apply_group_refusal, format_clock_in, group_index_for_digit_char, is_ics, live_ids,
+    offerable_calendar_id, zoned_at,
 };
 use crate::ui::logic::keyboardnav::{
     day_cursor, event_at_cursor, match_shortcut, move_day, move_event, ShortcutId,
 };
+use crate::ui::logic::palette::PaletteAction;
 use crate::ui::logic::views::View;
 use crate::ui::logic::weekwindow::{
     filter_weekends_in, skip_weekend_start_in, slice_week, step_day_in, step_days_in,
     visible_index,
 };
+use crate::ui::overlays::command_palette::PaletteDispatchFn;
 use crate::ui::overlays::{
-    render_active_overlays, render_login_prompt, render_toasts, schedule_toast_timers, ToastUiState,
+    keystroke_code_guess, render_login_prompt, render_toasts, schedule_toast_timers, OverlayHost,
+    ToastUiState,
 };
 use crate::ui::state::{
     CalendarStore, FormRequest, OverlayLayer, PendingDeleteConfirm, SettingsTab, YEAR_MAX,
     YEAR_MIN,
 };
-use crate::ui::theme_gpui::with_alpha;
+use crate::ui::theme_gpui::{parse_hex_rgba, with_alpha};
 use crate::ui::views::{
     open_occurrence, render_header, BigYearRibbon, Filmstrip, HeaderCallbacks, HeaderUiState,
-    MonthGrid, WeekGrid, YearGrid,
+    MonthGrid, TaskVmSnapshot, TasksSidebar, WeekGrid, YearGrid,
 };
 use crate::{sync_loop, system_theme, update, BackendEvent};
 
@@ -57,6 +62,19 @@ pub fn should_show_linux_csd_fallback(
     decorated(frame, hyprland) && matches!(decorations, Decorations::Client { .. })
 }
 
+#[derive(Clone)]
+struct ActiveTaskCarry {
+    task: TaskVmSnapshot,
+    position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskLanding {
+    pub day_start_ms: i64,
+    pub due_ms: i64,
+    pub all_day: bool,
+}
+
 pub struct OmacalApp {
     pub store: Entity<CalendarStore>,
     pub week_grid: Entity<WeekGrid>,
@@ -64,6 +82,10 @@ pub struct OmacalApp {
     pub year_grid: Entity<YearGrid>,
     pub big_year_ribbon: Entity<BigYearRibbon>,
     pub filmstrip: Entity<Filmstrip>,
+    pub tasks_sidebar: Entity<TasksSidebar>,
+    overlay_host: OverlayHost,
+    active_view_bounds: Rc<Cell<Bounds<Pixels>>>,
+    active_task_carry: Option<ActiveTaskCarry>,
     header_ui: HeaderUiState,
     toast_ui: ToastUiState,
     focus_handle: FocusHandle,
@@ -255,6 +277,33 @@ impl OmacalApp {
         let year_grid = cx.new(|cx| YearGrid::new(store.clone(), cx));
         let big_year_ribbon = cx.new(|cx| BigYearRibbon::new(store.clone(), cx));
         let filmstrip = cx.new(|cx| Filmstrip::new(store.clone(), cx));
+        let weak_for_sidebar = cx.weak_entity();
+        let tasks_sidebar = cx.new(|cx| {
+            TasksSidebar::new(store.clone(), cx)
+                .on_close({
+                    let weak = weak_for_sidebar.clone();
+                    move |_w, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.store.update(cx, |s, cx| {
+                                s.tasks_open = false;
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
+                .on_carry_start({
+                    let weak = weak_for_sidebar;
+                    move |task, pos, _w, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.active_task_carry = Some(ActiveTaskCarry {
+                                task,
+                                position: pos,
+                            });
+                            cx.notify();
+                        });
+                    }
+                })
+        });
 
         Self {
             store,
@@ -263,6 +312,10 @@ impl OmacalApp {
             year_grid,
             big_year_ribbon,
             filmstrip,
+            tasks_sidebar,
+            overlay_host: OverlayHost::default(),
+            active_view_bounds: Rc::new(Cell::new(Bounds::default())),
+            active_task_carry: None,
             header_ui: HeaderUiState::default(),
             toast_ui: ToastUiState::default(),
             focus_handle,
@@ -682,14 +735,184 @@ impl OmacalApp {
         .detach();
     }
 
+    pub fn resolve_task_landing(&self, pos: Point<Pixels>, cx: &App) -> Option<TaskLanding> {
+        let bounds = self.active_view_bounds.get();
+        let w = f32::from(bounds.size.width) as f64;
+        let h = f32::from(bounds.size.height) as f64;
+        if w <= 1.0 || h <= 1.0 {
+            return None;
+        }
+        let ox = f32::from(bounds.origin.x) as f64;
+        let oy = f32::from(bounds.origin.y) as f64;
+        let px_x = f32::from(pos.x) as f64;
+        let px_y = f32::from(pos.y) as f64;
+        if px_x < ox || px_x > ox + w || px_y < oy || px_y > oy + h {
+            return None;
+        }
+        let lx = px_x - ox;
+        let ly = px_y - oy;
+
+        let s = self.store.read(cx);
+        if s.filmstrip_mode {
+            return None;
+        }
+        let days = keyboard_days_for(s);
+        if days.is_empty() {
+            return None;
+        }
+        match s.view {
+            View::Day | View::Week => {
+                let gutter = if s.second_timezone.is_some() {
+                    104.0
+                } else {
+                    44.0
+                };
+                if lx < gutter {
+                    return None;
+                }
+                let col_w = ((w - gutter) / days.len() as f64).max(1.0);
+                let col_idx = (((lx - gutter) / col_w).floor() as usize).min(days.len() - 1);
+                let day = &days[col_idx];
+                let band_h = 76.0;
+                if ly < band_h {
+                    return Some(TaskLanding {
+                        day_start_ms: day.start_ms,
+                        due_ms: day.start_ms,
+                        all_day: true,
+                    });
+                }
+                let (drawn_start, drawn_end) = if s.visible_hours.fit {
+                    (0.0_f64, 24.0_f64)
+                } else {
+                    (
+                        f64::from(s.visible_hours.start),
+                        f64::from(s.visible_hours.end),
+                    )
+                };
+                let frac = ((ly - band_h) / (h - band_h).max(1.0)).clamp(0.0, 1.0);
+                let hour_f = drawn_start + frac * (drawn_end - drawn_start);
+                let rel_ms = (hour_f * 3_600_000.0).round() as i64;
+                let tz = s.tz();
+                let due_ms = snap_ms_in(day.start_ms + rel_ms, SNAP_MS, &tz);
+                Some(TaskLanding {
+                    day_start_ms: day.start_ms,
+                    due_ms,
+                    all_day: false,
+                })
+            }
+            View::Month => {
+                let left_pad = if s.show_week_numbers { 28.0 } else { 0.0 };
+                let top_pad = 24.0;
+                if lx < left_pad || ly < top_pad {
+                    return None;
+                }
+                let row_count = (days.len() / 7).max(1);
+                let col_w = ((w - left_pad) / 7.0).max(1.0);
+                let row_h = ((h - top_pad) / row_count as f64).max(1.0);
+                let col_idx = (((lx - left_pad) / col_w).floor() as usize).min(6);
+                let row_idx = (((ly - top_pad) / row_h).floor() as usize).min(row_count - 1);
+                let day = days.get(row_idx * 7 + col_idx)?;
+                Some(TaskLanding {
+                    day_start_ms: day.start_ms,
+                    due_ms: day.start_ms,
+                    all_day: true,
+                })
+            }
+            View::Year | View::BigYear => None,
+        }
+    }
+
+    fn dispatch_shortcut(
+        &mut self,
+        id: ShortcutId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match id {
+            ShortcutId::Day => self.switch_view(View::Day, cx),
+            ShortcutId::Week => self.switch_view(View::Week, cx),
+            ShortcutId::Month => self.switch_view(View::Month, cx),
+            ShortcutId::Year => self.switch_view(View::Year, cx),
+            ShortcutId::BigYear => self.switch_view(View::BigYear, cx),
+            ShortcutId::Prev => self.step_period(-1, cx),
+            ShortcutId::Next => self.step_period(1, cx),
+            ShortcutId::Today => self.go_today(cx),
+            ShortcutId::List => self.toggle_list_mode(cx),
+            ShortcutId::Tasks => self.toggle_tasks(cx),
+            ShortcutId::QuickCreate => self.open_quick_add(cx),
+            ShortcutId::Search => self.open_search(cx),
+            ShortcutId::Create => self.open_new_event(cx),
+            ShortcutId::About => self.open_settings(SettingsTab::About, cx),
+            ShortcutId::Help => {
+                self.store.update(cx, |s, cx| {
+                    s.push_overlay(OverlayLayer::ShortcutSheet);
+                    cx.notify();
+                });
+            }
+            ShortcutId::Fullscreen => {
+                window.toggle_fullscreen();
+            }
+            ShortcutId::PrevDay => self.navigate_selected_day(-1, cx),
+            ShortcutId::NextDay => self.navigate_selected_day(1, cx),
+            ShortcutId::PrevEvent => self.navigate_selected_event(-1, cx),
+            ShortcutId::NextEvent => self.navigate_selected_event(1, cx),
+            ShortcutId::OpenSelected => self.open_selected_event(window, cx),
+            ShortcutId::DeleteSelected => self.delete_selected_event(window, cx),
+        }
+    }
+
+    fn dispatch_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PaletteAction::Shortcut(id) => self.dispatch_shortcut(id, window, cx),
+            PaletteAction::Settings => self.open_settings(SettingsTab::General, cx),
+            PaletteAction::CalendarGroup(idx) => self.apply_group(idx, cx),
+            PaletteAction::Calendars => {
+                self.store.update(cx, |s, cx| {
+                    s.push_overlay(OverlayLayer::CalendarPopover);
+                    cx.notify();
+                });
+            }
+            PaletteAction::Calendar(cal_id) => {
+                let shown = self
+                    .store
+                    .read(cx)
+                    .calendars
+                    .iter()
+                    .find(|c| c.id == cal_id)
+                    .is_some_and(|c| c.selected);
+                self.store.update(cx, |s, cx| {
+                    s.set_calendar_selected(cal_id, !shown, cx);
+                });
+            }
+            PaletteAction::AddCalendar {
+                account_id,
+                address,
+            } => {
+                self.store.update(cx, |s, cx| {
+                    s.add_google_calendar(account_id, address, cx);
+                });
+            }
+        }
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
         let secondary = m.secondary(cx);
         let key_lower = ev.keystroke.key.to_lowercase();
         let has_overlays = self.store.read(cx).has_overlays();
 
-        // Modal Escape stack: cancel an active grid drag/sweep first, then close one topmost layer per Escape keystroke.
+        // Modal Escape stack: cancel an active task carry or grid drag/sweep first, then close one topmost layer per Escape keystroke.
         if key_lower == "escape" && !secondary && !m.control && !m.alt {
+            if self.active_task_carry.take().is_some() {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             let canceled_gesture = self
                 .week_grid
                 .update(cx, |g, cx| g.cancel_active_gesture(cx));
@@ -808,45 +1031,15 @@ impl OmacalApp {
             return;
         }
 
-        let code_guess = "";
+        let code_guess = keystroke_code_guess(&ev.keystroke.key);
         let key_str = ev.keystroke.key_char.as_deref().unwrap_or(&ev.keystroke.key);
-        let Some(hit) = match_shortcut(key_str, code_guess)
-            .or_else(|| match_shortcut(&ev.keystroke.key, code_guess))
+        let Some(hit) = match_shortcut(key_str, &code_guess)
+            .or_else(|| match_shortcut(&ev.keystroke.key, &code_guess))
         else {
             return;
         };
 
-        match hit.id {
-            ShortcutId::Day => self.switch_view(View::Day, cx),
-            ShortcutId::Week => self.switch_view(View::Week, cx),
-            ShortcutId::Month => self.switch_view(View::Month, cx),
-            ShortcutId::Year => self.switch_view(View::Year, cx),
-            ShortcutId::BigYear => self.switch_view(View::BigYear, cx),
-            ShortcutId::Prev => self.step_period(-1, cx),
-            ShortcutId::Next => self.step_period(1, cx),
-            ShortcutId::Today => self.go_today(cx),
-            ShortcutId::List => self.toggle_list_mode(cx),
-            ShortcutId::Tasks => self.toggle_tasks(cx),
-            ShortcutId::QuickCreate => self.open_quick_add(cx),
-            ShortcutId::Search => self.open_search(cx),
-            ShortcutId::Create => self.open_new_event(cx),
-            ShortcutId::About => self.open_settings(SettingsTab::About, cx),
-            ShortcutId::Help => {
-                self.store.update(cx, |s, cx| {
-                    s.push_overlay(OverlayLayer::ShortcutSheet);
-                    cx.notify();
-                });
-            }
-            ShortcutId::Fullscreen => {
-                window.toggle_fullscreen();
-            }
-            ShortcutId::PrevDay => self.navigate_selected_day(-1, cx),
-            ShortcutId::NextDay => self.navigate_selected_day(1, cx),
-            ShortcutId::PrevEvent => self.navigate_selected_event(-1, cx),
-            ShortcutId::NextEvent => self.navigate_selected_event(1, cx),
-            ShortcutId::OpenSelected => self.open_selected_event(window, cx),
-            ShortcutId::DeleteSelected => self.delete_selected_event(window, cx),
-        }
+        self.dispatch_shortcut(hit.id, window, cx);
         cx.stop_propagation();
     }
 
@@ -882,7 +1075,7 @@ impl Focusable for OmacalApp {
 impl Render for OmacalApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.maybe_record_startup_bench(window, cx);
-        if !self.store.read(cx).has_overlays() && window.focused(cx).is_none() {
+        if window.focused(cx).is_none() {
             self.focus_handle.focus(window, cx);
         }
 
@@ -897,8 +1090,6 @@ impl Render for OmacalApp {
             view,
             filmstrip,
             tasks_open,
-            tasks_width,
-            tasks_count,
             frame,
         ) = {
             let snap = self.store.read(cx);
@@ -906,8 +1097,6 @@ impl Render for OmacalApp {
             let view = snap.view;
             let filmstrip = snap.filmstrip_mode;
             let tasks_open = snap.tasks_open;
-            let tasks_width = snap.tasks_width as f32;
-            let tasks_count = snap.tasks.len();
             let frame = snap
                 .settings
                 .as_ref()
@@ -918,8 +1107,6 @@ impl Render for OmacalApp {
                 view,
                 filmstrip,
                 tasks_open,
-                tasks_width,
-                tasks_count,
                 frame,
             )
         };
@@ -1031,7 +1218,21 @@ impl Render for OmacalApp {
         };
 
         let header_el = render_header(&self.store, &mut self.header_ui, &callbacks, window, cx);
-        let overlays_el = render_active_overlays(&self.store, window, cx);
+        let on_palette_action: PaletteDispatchFn = {
+            let weak = cx.weak_entity();
+            Rc::new(move |action, window, cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    app.dispatch_palette_action(action, window, cx);
+                });
+            })
+        };
+        let overlays_el = self.overlay_host.render(
+            &self.store,
+            &self.focus_handle,
+            &on_palette_action,
+            window,
+            cx,
+        );
         let login_prompt_el = render_login_prompt(&self.store, &t, window, cx);
         let toast_el = render_toasts(
             &self.store,
@@ -1055,6 +1256,73 @@ impl Render for OmacalApp {
 
         let store_drop = self.store.clone();
         let store_csd_close = self.store.clone();
+        let carry_ghost_el = self.active_task_carry.as_ref().map(|carry| {
+            let landing = self.resolve_task_landing(carry.position, cx);
+            let (tz, tf) = {
+                let s = self.store.read(cx);
+                (s.tz(), s.time_format)
+            };
+            let time_chip = landing.map(|l| {
+                if l.all_day {
+                    "All day".to_string()
+                } else {
+                    format_clock_in(l.due_ms, tf, &tz)
+                }
+            });
+            let accent = carry
+                .task
+                .color
+                .as_deref()
+                .map(|hex| parse_hex_rgba(hex, t.accent))
+                .unwrap_or(t.accent);
+            let left_px = f32::from(carry.position.x) + 12.0;
+            let top_px = f32::from(carry.position.y) + 12.0;
+            deferred(
+                div()
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
+                    .max_w(t.scale.px(240.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(Hsla::from(t.surface))
+                    .border_1()
+                    .border_color(Hsla::from(accent))
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(Hsla::from(accent)),
+                    )
+                    .when(carry.task.priority > 0, |el| {
+                        el.child(PriorityMarks::new(carry.task.priority, &t))
+                    })
+                    .child(
+                        div()
+                            .text_size(t.scale.px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Hsla::from(t.text))
+                            .truncate()
+                            .child(SharedString::from(carry.task.summary.clone())),
+                    )
+                    .when_some(time_chip, |el, label| {
+                        el.child(
+                            div()
+                                .text_size(t.scale.px(11.0))
+                                .text_color(Hsla::from(t.accent))
+                                .child(SharedString::from(label)),
+                        )
+                    }),
+            )
+            .with_priority(3)
+        });
+        let bounds_sink = self.active_view_bounds.clone();
 
         div()
             .id("omacal-app-root")
@@ -1065,6 +1333,35 @@ impl Render for OmacalApp {
             .bg(Hsla::from(t.calendar_canvas))
             .text_color(Hsla::from(t.text))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                if let Some(carry) = &mut this.active_task_carry {
+                    carry.position = ev.position;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
+                    let Some(carry) = this.active_task_carry.take() else {
+                        return;
+                    };
+                    if let Some(landing) = this.resolve_task_landing(ev.position, cx) {
+                        this.store.update(cx, |s, cx| {
+                            s.update_task(
+                                carry.task.id,
+                                carry.task.summary,
+                                Some(landing.due_ms),
+                                landing.all_day,
+                                carry.task.notes,
+                                Some(carry.task.calendar_id),
+                                carry.task.priority,
+                                cx,
+                            );
+                        });
+                    }
+                    cx.notify();
+                }),
+            )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
                 let m = &ev.modifiers;
                 if m.secondary(cx) {
@@ -1233,45 +1530,26 @@ impl Render for OmacalApp {
                             .flex_row()
                             .gap(t.scale.px(12.0))
                             // M5 TasksSidebar slot
-                            .when(tasks_open, |el| {
-                                el.child(
-                                    div()
-                                        .id("tasks-sidebar-slot")
-                                        .w(t.scale.px(tasks_width))
-                                        .h_full()
-                                        .rounded(px(8.0))
-                                        .bg(Hsla::from(with_alpha(t.surface, 0.6)))
-                                        .border_1()
-                                        .border_color(Hsla::from(t.hairline))
-                                        .p(px(12.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_size(t.scale.px(13.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Hsla::from(t.text))
-                                                .child("Tasks"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(t.scale.px(12.0))
-                                                .text_color(Hsla::from(t.muted))
-                                                .child(SharedString::from(format!(
-                                                    "{tasks_count} open tasks"
-                                                ))),
-                                        ),
-                                )
-                            })
+                            .when(tasks_open, |el| el.child(self.tasks_sidebar.clone()))
                             // M4 ActiveView slot
                             .child(
                                 div()
                                     .id("active-view-slot")
+                                    .relative()
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
                                     .overflow_hidden()
+                                    .child(
+                                        canvas(
+                                            move |bounds, _window, _cx| {
+                                                bounds_sink.set(bounds);
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
                                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         store_mouse_clear_kbd.update(cx, |s, cx| {
                                             if s.keyboard_active {
@@ -1284,6 +1562,7 @@ impl Render for OmacalApp {
                             ),
                     ),
             )
+            .when_some(carry_ghost_el, |el, ghost| el.child(ghost))
             .child(overlays_el)
             .child(login_prompt_el)
             .child(toast_el)
@@ -1845,6 +2124,468 @@ mod gpui_view_tests {
         assert!(vcx.read(|cx| store.read(cx).keyboard_cursor.event_id.is_some()));
         send_key(vcx, "o");
         pump_until(vcx, "kbd-open-popover", |cx| has_popover(&store, cx));
+        send_key(vcx, "escape");
+    }
+
+    fn send_key_with(vcx: &mut VisualTestContext, key: &str, key_char: Option<&str>, modifiers: Modifiers) {
+        let win = vcx.windows()[0];
+        vcx.dispatch_keystroke(
+            win,
+            Keystroke {
+                modifiers,
+                key: key.to_string(),
+                key_char: key_char.map(str::to_string),
+            },
+        );
+        vcx.run_until_parked();
+    }
+
+    fn debug_bounds_dyn(vcx: &mut VisualTestContext, sel: String) -> Option<Bounds<Pixels>> {
+        vcx.debug_bounds(Box::leak(sel.into_boxed_str()))
+    }
+
+    fn secondary_mods(vcx: &VisualTestContext) -> Modifiers {
+        vcx.read(Modifiers::secondary_key)
+    }
+
+    #[gpui::test]
+    fn gpui_tasks_sidebar_workflows(cx: &mut gpui::TestAppContext) {
+        let rt = new_rt();
+        let _tok = rt.enter();
+        let (store, app, vcx) = setup_seeded_app(cx, &rt);
+
+        // Press X (Shift+x) to open TasksSidebar
+        send_key_with(vcx, "x", Some("X"), Modifiers::shift());
+        pump_until(vcx, "tasks-sidebar-open", |cx| {
+            store.read(cx).tasks_open
+        });
+        assert!(vcx.debug_bounds("tasks-sidebar-root").is_some());
+        assert!(vcx.debug_bounds("tasks-resize-handle").is_some());
+
+        // Keyboard resize on resize handle
+        let before_w = vcx.read(|cx| store.read(cx).tasks_width);
+        let handle_b = vcx.debug_bounds("tasks-resize-handle").unwrap();
+        vcx.simulate_click(handle_b.center(), Modifiers::none());
+        send_key(vcx, "right");
+        let after_w = vcx.read(|cx| store.read(cx).tasks_width);
+        assert!(after_w > before_w, "before={before_w} after={after_w}");
+
+        // Create a local task list and a new task, then toggle completion
+        store.update(vcx, |s, cx| {
+            s.create_local_task_list(cx);
+        });
+        pump_until(vcx, "local-task-list-created", |cx| {
+            store.read(cx).task_lists.iter().any(|l| l.local)
+        });
+        let target_cal = vcx
+            .read(|cx| store.read(cx).task_lists.first().map(|l| l.calendar_id))
+            .unwrap();
+        store.update(vcx, |s, cx| {
+            s.create_task(target_cal, "Buy coffee filters".into(), None, None, None, cx);
+        });
+        pump_until(vcx, "created-task-present", |cx| {
+            store
+                .read(cx)
+                .tasks
+                .iter()
+                .any(|t| t.summary == "Buy coffee filters" && !t.completed)
+        });
+        let task_id = vcx
+            .read(|cx| {
+                store
+                    .read(cx)
+                    .tasks
+                    .iter()
+                    .find(|t| t.summary == "Buy coffee filters")
+                    .map(|t| t.id)
+            })
+            .unwrap();
+        assert!(debug_bounds_dyn(vcx, format!("tasks-row-{task_id}")).is_some());
+
+        // Click task checkbox to complete it
+        let chk_b = debug_bounds_dyn(vcx, format!("tasks-check-{task_id}"))
+            .expect("task checkbox rendered");
+        vcx.simulate_click(chk_b.center(), Modifiers::none());
+        pump_until(vcx, "task-completed", |cx| {
+            store
+                .read(cx)
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .is_some_and(|t| t.completed)
+        });
+
+        // Verify resolve_task_landing maps onto WeekGrid coordinates cleanly
+        let view_b = vcx.read(|cx| app.read(cx).active_view_bounds.get());
+        let drop_pt = gpui::point(
+            view_b.origin.x + px(140.0),
+            view_b.origin.y + px(180.0),
+        );
+        let landing = vcx.read(|cx| app.read(cx).resolve_task_landing(drop_pt, cx));
+        assert!(landing.is_some());
+
+        // Toggle TasksSidebar closed with X
+        send_key_with(vcx, "x", Some("X"), Modifiers::shift());
+        assert!(!vcx.read(|cx| store.read(cx).tasks_open));
+    }
+
+    #[gpui::test]
+    fn gpui_quick_event_nlp_create_and_continue(cx: &mut gpui::TestAppContext) {
+        let rt = new_rt();
+        let _tok = rt.enter();
+        let (store, _app, vcx) = setup_seeded_app(cx, &rt);
+
+        // Press q to open QuickEventModal
+        send_key(vcx, "q");
+        pump_until(vcx, "quick-event-open", |cx| {
+            store
+                .read(cx)
+                .overlays
+                .iter()
+                .any(|o| matches!(o, OverlayLayer::QuickEventModal { .. }))
+        });
+        assert!(vcx.debug_bounds("quick-event-dialog").is_some());
+
+        // Type NLP line and submit with Enter -> dispatches create via pending_queue
+        vcx.simulate_input("Design Sync 2026-08-05 2pm-3pm at Studio");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("quick-event-preview").is_some());
+        send_key_with(vcx, "enter", None, Modifiers::none());
+        pump_until(vcx, "quick-event-dispatched", |cx| {
+            let s = store.read(cx);
+            !s.overlays
+                .iter()
+                .any(|o| matches!(o, OverlayLayer::QuickEventModal { .. }))
+                && s.reopen_draft.as_ref().is_some_and(|d| {
+                    d.title == "Design Sync" && d.location == "Studio"
+                })
+        });
+
+        // Reopen Quick Add, type, and Continue editing into EventForm
+        send_key(vcx, "q");
+        pump_until(vcx, "quick-event-reopen", |cx| {
+            store
+                .read(cx)
+                .overlays
+                .iter()
+                .any(|o| matches!(o, OverlayLayer::QuickEventModal { .. }))
+        });
+        vcx.simulate_input("Lunch Friday 12pm");
+        vcx.run_until_parked();
+        let cont_b = vcx
+            .debug_bounds("quick-event-continue")
+            .expect("continue button rendered");
+        vcx.simulate_click(cont_b.center(), Modifiers::none());
+        pump_until(vcx, "continue-to-event-form", |cx| has_form(&store, cx));
+        let prefilled = vcx.read(|cx| {
+            store.read(cx).overlays.iter().find_map(|o| match o {
+                OverlayLayer::EventForm(req) => Some(req.value.title.clone()),
+                _ => None,
+            })
+        });
+        assert_eq!(prefilled.as_deref(), Some("Lunch"));
+        send_key(vcx, "escape");
+    }
+
+    #[gpui::test]
+    fn gpui_search_overlay_navigation(cx: &mut gpui::TestAppContext) {
+        let rt = new_rt();
+        let _tok = rt.enter();
+        let (store, _app, vcx) = setup_seeded_app(cx, &rt);
+
+        send_key(vcx, "/");
+        pump_until(vcx, "search-overlay-open", |cx| {
+            store
+                .read(cx)
+                .overlays
+                .iter()
+                .any(|o| matches!(o, OverlayLayer::SearchOverlay))
+        });
+        assert!(vcx.debug_bounds("search-overlay-dialog").is_some());
+
+        vcx.simulate_input("Excitel");
+        pump_until(vcx, "search-results-arrived", |cx| {
+            store
+                .read(cx)
+                .last_search_results
+                .as_ref()
+                .is_some_and(|r| !r.events.is_empty())
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("search-hit-0").is_some());
+
+        // Navigate down to first hit and press Enter -> closes SearchOverlay and opens EventPopover
+        send_key(vcx, "down");
+        send_key(vcx, "enter");
+        pump_until(vcx, "search-jumped-to-popover", |cx| {
+            let s = store.read(cx);
+            !s.overlays
+                .iter()
+                .any(|o| matches!(o, OverlayLayer::SearchOverlay))
+                && s.overlays
+                    .iter()
+                    .any(|o| matches!(o, OverlayLayer::EventPopover(_)))
+        });
+        send_key(vcx, "escape");
+    }
+
+    #[gpui::test]
+    fn gpui_command_palette_workflows(cx: &mut gpui::TestAppContext) {
+        let rt = new_rt();
+        let _tok = rt.enter();
+        let (store, _app, vcx) = setup_seeded_app(cx, &rt);
+
+        // Open CommandPalette with Cmd/Ctrl+K
+        let sec = secondary_mods(vcx);
+        send_key_with(vcx, "k", Some("k"), sec);
+        pump_until(vcx, "palette-open", |cx| {
+            store
+                .read(cx)
+                .overlays
+                .iter()
+                .any(|o| matches!(o, OverlayLayer::CommandPalette))
+        });
+        assert!(vcx.debug_bounds("command-palette-dialog").is_some());
+
+        // Filter to Month view and execute
+        vcx.simulate_input("month");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("palette-opt-0").is_some());
+        send_key(vcx, "enter");
+        pump_until(vcx, "palette-switched-month", |cx| {
+            store.read(cx).view == View::Month
+                && !store
+                    .read(cx)
+                    .overlays
+                    .iter()
+                    .any(|o| matches!(o, OverlayLayer::CommandPalette))
+        });
+
+        // Reopen palette, enter calendar sub-list, toggle a calendar
+        send_key_with(vcx, "k", Some("k"), sec);
+        pump_until(vcx, "palette-reopen", |cx| {
+            store
+                .read(cx)
+                .overlays
+                .iter()
+                .any(|o| matches!(o, OverlayLayer::CommandPalette))
+        });
+        vcx.simulate_input("show or hide a calendar");
+        vcx.run_until_parked();
+        send_key(vcx, "enter");
+        vcx.run_until_parked();
+        assert!(
+            vcx.read(|cx| {
+                store
+                    .read(cx)
+                    .overlays
+                    .iter()
+                    .any(|o| matches!(o, OverlayLayer::CommandPalette))
+            }),
+            "selecting calendar sub-list keeps CommandPalette open"
+        );
+        send_key(vcx, "escape");
+    }
+
+    #[gpui::test]
+    fn gpui_event_popover_form_save_confirm(cx: &mut gpui::TestAppContext) {
+        let rt = new_rt();
+        let _tok = rt.enter();
+        let (store, _app, vcx) = setup_seeded_app(cx, &rt);
+
+        // Anchor on seeded demo week and locate an editable recurring or guest event
+        let aug3_noon = MON_MS + 12 * 3_600_000;
+        store.update(vcx, |s, cx| {
+            let aug3 = crate::ui::views::local_day_start_ms(aug3_noon, &s.tz());
+            s.week = None;
+            s.anchor_ms = aug3;
+            s.visible_hours.fit = true;
+            s.switch_view(View::Week);
+            s.load_active_view(cx);
+        });
+        pump_until(vcx, "week-ready", |cx| {
+            store.read(cx).week.as_ref().is_some_and(|w| {
+                w.days.iter().any(|d| !d.events.is_empty())
+            })
+        });
+        vcx.run_until_parked();
+
+        const SLOTS: [&str; 8] = [
+            "week-ev-0-0",
+            "week-ev-1-0",
+            "week-ev-2-0",
+            "week-ev-3-0",
+            "week-ev-4-0",
+            "week-ev-0-1",
+            "week-ev-1-1",
+            "week-ev-2-1",
+        ];
+        let body_clip = vcx.debug_bounds("week-grid-body");
+        let mut opened = false;
+        for sel in SLOTS {
+            let Some(b) = vcx.debug_bounds(sel) else {
+                continue;
+            };
+            if let Some(clip) = body_clip {
+                if b.center().y < clip.origin.y || b.center().y > clip.bottom() {
+                    continue;
+                }
+            }
+            vcx.simulate_click(b.center(), Modifiers::none());
+            pump_until(vcx, sel, |cx| has_popover(&store, cx));
+            let guarded = vcx.read(|cx| {
+                let s = store.read(cx);
+                s.overlays.iter().any(|l| {
+                    matches!(
+                        l,
+                        OverlayLayer::EventPopover(p)
+                            if p.detail.can_edit
+                                && s.calendars.iter().any(|c| c.id == p.detail.calendar_id && c.provider == "google")
+                                && p.detail.attendees.iter().any(|a| !a.is_self)
+                    )
+                })
+            });
+            if guarded {
+                opened = true;
+                break;
+            }
+            send_key(vcx, "escape");
+        }
+        assert!(opened, "demo week must expose a guarded editable event");
+        assert!(vcx.debug_bounds("event-popover-card").is_some());
+
+        // Press `e` in EventPopover -> opens EventForm
+        send_key(vcx, "e");
+        pump_until(vcx, "form-opened", |cx| has_form(&store, cx));
+        assert!(vcx.debug_bounds("event-form-dialog").is_some());
+
+        // Modify title and press Cmd/Ctrl+Enter -> opens SaveConfirm over EventForm
+        vcx.simulate_input(" (edited)");
+        vcx.run_until_parked();
+        let sec = secondary_mods(vcx);
+        send_key_with(vcx, "enter", None, sec);
+        pump_until(vcx, "save-confirm-opened", |cx| {
+            store
+                .read(cx)
+                .overlays
+                .iter()
+                .any(|o| matches!(o, OverlayLayer::SaveConfirm(_)))
+        });
+        assert!(vcx.debug_bounds("save-confirm-dialog").is_some());
+
+        // Confirm SaveConfirm -> commits update and closes both SaveConfirm and EventForm
+        let confirm_b = vcx
+            .debug_bounds("save-confirm-confirm")
+            .expect("save confirm primary button");
+        vcx.simulate_click(confirm_b.center(), Modifiers::none());
+        pump_until(vcx, "save-confirmed", |cx| {
+            let s = store.read(cx);
+            !s.has_overlays() && s.write_error.is_some()
+        });
+    }
+
+    #[gpui::test]
+    fn gpui_invite_tray_workflows(cx: &mut gpui::TestAppContext) {
+        let rt = new_rt();
+        let _tok = rt.enter();
+        let (store, _app, vcx) = setup_seeded_app(cx, &rt);
+
+        // Insert a future needsAction invite into SQLite so pending_invites(now_ms) returns it
+        let backend = vcx
+            .read(|cx| store.read(cx).backend.clone())
+            .expect("backend present");
+        let cal_id = vcx
+            .read(|cx| store.read(cx).calendars[0].id);
+        let fut_start = crate::now_ms() + 3_600_000;
+        rt.block_on(omacal_store::upsert_event(
+            &backend.state.pool,
+            &omacal_store::StoredEvent {
+                id: 0,
+                calendar_id: cal_id,
+                google_id: "future-invite-test".into(),
+                summary: Some("Future Sync Invite".into()),
+                location: None,
+                start_utc: fut_start,
+                end_utc: fut_start + 1_800_000,
+                start_tz: "UTC".into(),
+                end_tz: "UTC".into(),
+                is_all_day: false,
+                recurrence: None,
+                recurring_event_id: None,
+                original_start_utc: None,
+                status: "confirmed".into(),
+                self_response: Some("needsAction".into()),
+                conference_uri: None,
+                color_hex: None,
+                calendar_timezone: "UTC".into(),
+                description: None,
+                etag: None,
+                sequence: 0,
+                organizer_email: Some("alex@example.com".into()),
+                guests_can_modify: false,
+                transparency: "opaque".into(),
+                visibility: "default".into(),
+                attendees: vec![
+                    omacal_store::Attendee {
+                        email: "demo@omacal.local".into(),
+                        display_name: Some("Demo".into()),
+                        response_status: "needsAction".into(),
+                        optional: false,
+                        is_self: true,
+                        comment: None,
+                        additional_guests: 0,
+                    },
+                    omacal_store::Attendee {
+                        email: "alex@example.com".into(),
+                        display_name: Some("Alex".into()),
+                        response_status: "accepted".into(),
+                        optional: false,
+                        is_self: false,
+                        comment: None,
+                        additional_guests: 0,
+                    },
+                ],
+                reminders: Default::default(),
+                calendar_default_reminders: Vec::new(),
+            },
+        ))
+        .unwrap();
+
+        store.update(vcx, |s, cx| s.refresh_invites(cx));
+        pump_until(vcx, "invites-loaded", |cx| {
+            !store.read(cx).invites.is_empty()
+        });
+        let first_inv_id = vcx.read(|cx| store.read(cx).invites[0].id);
+
+        store.update(vcx, |s, cx| {
+            s.push_overlay(OverlayLayer::InviteTray);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("invite-tray-dialog").is_some());
+        assert!(debug_bounds_dyn(vcx, format!("invite-row-{first_inv_id}")).is_some());
+        assert!(debug_bounds_dyn(vcx, format!("invite-yes-{first_inv_id}")).is_some());
+
+        // Click the Dismiss button on InviteTray -> removes invite from list
+        let dismiss_b = debug_bounds_dyn(vcx, format!("invite-dismiss-{first_inv_id}"))
+            .expect("invite dismiss button rendered");
+        vcx.simulate_click(dismiss_b.center(), Modifiers::none());
+        pump_until(vcx, "invite-dismissed", |cx| {
+            !store.read(cx).invites.iter().any(|i| i.id == first_inv_id)
+        });
+
+        // Open ShortcutSheet via `?` after closing InviteTray
+        send_key(vcx, "escape");
+        assert!(!vcx.read(|cx| store.read(cx).has_overlays()));
+        send_key_with(vcx, "/", Some("?"), Modifiers::shift());
+        pump_until(vcx, "shortcut-sheet-open", |cx| {
+            store
+                .read(cx)
+                .overlays
+                .iter()
+                .any(|o| matches!(o, OverlayLayer::ShortcutSheet))
+        });
+        assert!(vcx.debug_bounds("shortcut-sheet-dialog").is_some());
         send_key(vcx, "escape");
     }
 }
