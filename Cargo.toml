@@ -18,6 +18,7 @@ tracing   = "0.1"
 # panic inside the task that raised it, and the resident app (reminders, the
 # tray) keeps running; with abort, any task's panic would end the process.
 [profile.release]
+opt-level = "s"
 strip = "symbols"
-lto = "thin"
+lto = true
 codegen-units = 1

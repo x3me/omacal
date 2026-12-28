@@ -1328,6 +1328,9 @@ pub fn run() {
         .enable_all()
         .build()
         .expect("tokio runtime");
+    // Keep the Tokio context active on the main thread (including inside GPUI
+    // callbacks) so any helper calling `tokio::spawn` never panics.
+    let _rt_guard = rt.enter();
 
     let dir = cli::app_data_dir().expect("could not determine application data directory");
     std::fs::create_dir_all(&dir).expect("could not create application data directory");
@@ -1708,6 +1711,7 @@ pub fn run() {
     });
 
     // Keep Tokio runtime alive until GPUI exits, then drop cleanly.
+    drop(_rt_guard);
     drop(rt);
 }
 

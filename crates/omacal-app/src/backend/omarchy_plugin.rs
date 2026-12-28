@@ -123,11 +123,15 @@ pub fn spawn(pool: SqlitePool, demo: bool) {
     if demo {
         return;
     }
-    tokio::spawn(async move {
-        if let Err(e) = run_once(&pool).await {
-            tracing::warn!(%e, "could not install the Omarchy bar widget");
-        }
-    });
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if let Err(e) = run_once(&pool).await {
+                tracing::warn!(%e, "could not install the Omarchy bar widget");
+            }
+        });
+    } else {
+        tracing::warn!("omarchy_plugin::spawn called outside a Tokio runtime");
+    }
 }
 
 async fn run_once(pool: &SqlitePool) -> anyhow::Result<()> {

@@ -252,7 +252,7 @@ else
 fi
 
 rm -f "${TARBALL_PATH}" "${TARBALL_PATH}.sig"
-COPYFILE_DISABLE=1 tar -czf "${TARBALL_PATH}" -C "${MACOS_BUNDLE_DIR}" "OmaCal.app"
+COPYFILE_DISABLE=1 tar -cf - -C "${MACOS_BUNDLE_DIR}" "OmaCal.app" | gzip -9 -n > "${TARBALL_PATH}"
 
 MINISIGN_SECRET_FILE=""
 if [[ -n "${MINISIGN_KEY_FILE:-}" && -f "${MINISIGN_KEY_FILE}" ]]; then

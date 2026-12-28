@@ -469,7 +469,14 @@ pub async fn refresh(pool: &SqlitePool, demo: bool) {
 /// [`refresh`] for callers holding only clones — the mutation commands, which
 /// must not keep the borrow across an await they do not own.
 pub fn refresh_soon(pool: SqlitePool, demo: bool) {
-    tokio::spawn(async move { refresh(&pool, demo).await });
+    if demo {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move { refresh(&pool, demo).await });
+    } else {
+        tracing::warn!("upcoming::refresh_soon called outside a Tokio runtime");
+    }
 }
 
 /// The snapshot itself, before anyone decides what to do with it.

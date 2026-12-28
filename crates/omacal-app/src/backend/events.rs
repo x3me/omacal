@@ -2645,12 +2645,16 @@ pub(crate) async fn delete_event_body(
             crate::upcoming::refresh_soon(state.pool.clone(), state.demo);
             if let Some((calendar_id, gid, series)) = target {
                 let pool = state.pool.clone();
-                tokio::spawn(async move {
-                    let root = series.unwrap_or(gid);
-                    if let Err(e) = omacal_store::forget_changes(&pool, calendar_id, &root).await {
-                        tracing::warn!(%e, "could not clear the change ledger after a delete");
-                    }
-                });
+                let root = series.unwrap_or(gid);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        if let Err(e) = omacal_store::forget_changes(&pool, calendar_id, &root).await {
+                            tracing::warn!(%e, "could not clear the change ledger after a delete");
+                        }
+                    });
+                } else {
+                    tracing::warn!("forget_changes skipped outside a Tokio runtime");
+                }
             }
         })
 }
