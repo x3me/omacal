@@ -1,5 +1,6 @@
 export type Rect = { top: number; left: number; width: number; height: number };
 export type Size = { width: number; height: number };
+export type Point = { top: number; left: number };
 
 export function placePopover(
   anchor: Rect, popover: Size, viewport: Size, gap = 8,
@@ -47,5 +48,19 @@ export function placeDropdown(
   top = Math.max(margin, Math.min(top, viewport.height - popup.height - margin));
   let left = Math.min(field.left, viewport.width - popup.width - margin);
   left = Math.max(margin, left);
+  return { top, left };
+}
+
+/**
+ * Holds a positioned box inside the viewport with `margin` clearance on every
+ * edge — the same 8px margin and pinning order `placePopover` uses, so a box
+ * larger than the viewport pins to the top-left margin rather than going
+ * negative.
+ */
+export function clampToViewport(
+  pos: Point, box: Size, viewport: Size, margin = 8,
+): Point {
+  const left = Math.max(margin, Math.min(pos.left, viewport.width - box.width - margin));
+  const top = Math.max(margin, Math.min(pos.top, viewport.height - box.height - margin));
   return { top, left };
 }

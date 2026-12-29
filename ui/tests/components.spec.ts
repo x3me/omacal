@@ -6695,6 +6695,392 @@ test.describe('EventForm', () => {
     const [saved] = await saves(page);
     expect(saved.notify).toBe('none');
   });
+
+  // --- Dragging the panel by its top grip strip (#293) ---------------------
+
+  test.describe('moving the panel', () => {
+    /** Wait out the 120ms `pop-in` transform animation so `boundingBox()`
+     *  measures the settled panel rather than a mid-entrance frame. */
+    const openSettled = async (page: import('@playwright/test').Page, fixture: string) => {
+      await open(page, fixture);
+      await page.locator('.pop').evaluate((el) =>
+        Promise.all(el.getAnimations().map((a) => a.finished)),
+      );
+    };
+
+    const dragGrip = async (
+      page: import('@playwright/test').Page,
+      dx: number,
+      dy: number,
+      steps = 6,
+    ) => {
+      const grip = page.locator('.pop .dragbar');
+      const box = (await grip.boundingBox())!;
+      const cx = box.x + box.width / 2;
+      const cy = box.y + box.height / 2;
+      await page.mouse.move(cx, cy);
+      await page.mouse.down();
+      await page.mouse.move(cx + dx, cy + dy, { steps });
+      await page.mouse.up();
+    };
+
+    test('dragging the top grip moves the panel and switches grab/grabbing cursors', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 1000 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+      const grip = pop.locator('.dragbar');
+
+      await expect(grip).toBeVisible();
+      const rest = await grip.evaluate((el) => {
+        const s = getComputedStyle(el);
+        return { cursor: s.cursor, touchAction: s.touchAction };
+      });
+      expect(rest.cursor).toBe('grab');
+      expect(rest.touchAction).toBe('none');
+
+      const before = (await pop.boundingBox())!;
+      const g = (await grip.boundingBox())!;
+      const cx = g.x + g.width / 2;
+      const cy = g.y + g.height / 2;
+
+      await page.mouse.move(cx, cy);
+      await page.mouse.down();
+      expect(await grip.evaluate((el) => getComputedStyle(el).cursor)).toBe('grabbing');
+
+      await page.mouse.move(cx + 140, cy + 70, { steps: 6 });
+      const mid = (await pop.boundingBox())!;
+      expect(Math.abs(mid.x - (before.x + 140))).toBeLessThanOrEqual(2);
+      expect(Math.abs(mid.y - (before.y + 70))).toBeLessThanOrEqual(2);
+
+      await page.mouse.up();
+      expect(await grip.evaluate((el) => getComputedStyle(el).cursor)).toBe('grab');
+
+      // Moving the pointer after release leaves the panel where it was dropped.
+      await page.mouse.move(cx + 300, cy + 160, { steps: 4 });
+      const after = (await pop.boundingBox())!;
+      expect(Math.abs(after.x - mid.x)).toBeLessThanOrEqual(1);
+      expect(Math.abs(after.y - mid.y)).toBeLessThanOrEqual(1);
+    });
+
+    test('only the primary button drags; pen and touch pointer drags move the panel too', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 1000 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+      const grip = pop.locator('.dragbar');
+      const before = (await pop.boundingBox())!;
+      const g = (await grip.boundingBox())!;
+      const cx = g.x + g.width / 2;
+      const cy = g.y + g.height / 2;
+
+      for (const button of ['right', 'middle'] as const) {
+        await page.mouse.move(cx, cy);
+        await page.mouse.down({ button });
+        await page.mouse.move(cx + 120, cy + 60, { steps: 4 });
+        await page.mouse.up({ button });
+        const now = (await pop.boundingBox())!;
+        expect(Math.abs(now.x - before.x)).toBeLessThanOrEqual(1);
+        expect(Math.abs(now.y - before.y)).toBeLessThanOrEqual(1);
+      }
+
+      // Touch and pen pointer drags through the same pointer handlers.
+      for (const [pointerType, pointerId, dx, dy] of [
+        ['touch', 11, 80, 40],
+        ['pen', 12, 50, 30],
+      ] as const) {
+        const start = (await pop.boundingBox())!;
+        const cur = (await grip.boundingBox())!;
+        const sx = cur.x + cur.width / 2;
+        const sy = cur.y + cur.height / 2;
+        await grip.evaluate((el, arg) => {
+          const base = {
+            bubbles: true, cancelable: true, isPrimary: true, button: 0,
+            pointerId: arg.pointerId, pointerType: arg.pointerType,
+          };
+          el.dispatchEvent(new PointerEvent('pointerdown', { ...base, clientX: arg.sx, clientY: arg.sy }));
+          el.dispatchEvent(new PointerEvent('pointermove', { ...base, clientX: arg.sx + arg.dx, clientY: arg.sy + arg.dy }));
+          el.dispatchEvent(new PointerEvent('pointerup', { ...base, clientX: arg.sx + arg.dx, clientY: arg.sy + arg.dy }));
+        }, { pointerType, pointerId, sx, sy, dx, dy });
+        const end = (await pop.boundingBox())!;
+        expect(Math.abs(end.x - (start.x + dx))).toBeLessThanOrEqual(2);
+        expect(Math.abs(end.y - (start.y + dy))).toBeLessThanOrEqual(2);
+      }
+    });
+
+    test('pointer capture keeps a fast drag moving when the pointer jumps off the strip', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 1000 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+      const grip = pop.locator('.dragbar');
+      const before = (await pop.boundingBox())!;
+      const g = (await grip.boundingBox())!;
+      const cx = g.x + g.width / 2;
+      const cy = g.y + g.height / 2;
+
+      await page.mouse.move(cx, cy);
+      await page.mouse.down();
+      // One abrupt jump well outside the 18px-tall strip: without pointer
+      // capture, `moveDrag` on `.dragbar` never receives this event.
+      await page.mouse.move(cx + 220, cy + 120, { steps: 1 });
+      await page.mouse.up();
+
+      const after = (await pop.boundingBox())!;
+      expect(Math.abs(after.x - (before.x + 220))).toBeLessThanOrEqual(2);
+      expect(Math.abs(after.y - (before.y + 120))).toBeLessThanOrEqual(2);
+    });
+
+    test('the grip strip stays reachable when the panel content is scrolled', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 420 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+      const grip = pop.locator('.dragbar');
+
+      const scrolled = await pop.evaluate((el) => {
+        el.scrollTop = el.scrollHeight;
+        return el.scrollTop;
+      });
+      expect(scrolled).toBeGreaterThan(80);
+
+      const popBox = (await pop.boundingBox())!;
+      const gripBox = (await grip.boundingBox())!;
+      expect(Math.abs(gripBox.y - popBox.y)).toBeLessThanOrEqual(2);
+
+      // Hit-test the grip while scrolled so content cannot cover it.
+      const hit = await page.evaluate(({ x, y }) => {
+        const el = document.elementFromPoint(x, y);
+        return el?.classList.contains('dragbar') ?? false;
+      }, { x: gripBox.x + gripBox.width / 2, y: gripBox.y + gripBox.height / 2 });
+      expect(hit).toBe(true);
+
+      await dragGrip(page, 160, 0);
+      const movedBox = (await pop.boundingBox())!;
+      expect(Math.abs(movedBox.x - (popBox.x + 160))).toBeLessThanOrEqual(2);
+    });
+
+    test('dragging keeps the whole panel inside the window with an 8px margin', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+      const grip = pop.locator('.dragbar');
+
+      // Drag far past the top-left corner.
+      let g = (await grip.boundingBox())!;
+      await page.mouse.move(g.x + g.width / 2, g.y + g.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(-400, -400, { steps: 6 });
+      await page.mouse.up();
+      const topLeft = (await pop.boundingBox())!;
+      expect(Math.abs(topLeft.x - 8)).toBeLessThanOrEqual(1);
+      expect(Math.abs(topLeft.y - 8)).toBeLessThanOrEqual(1);
+
+      // Drag far past the bottom-right corner.
+      g = (await grip.boundingBox())!;
+      await page.mouse.move(g.x + g.width / 2, g.y + g.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(1700, 1100, { steps: 6 });
+      await page.mouse.up();
+      const bottomRight = (await pop.boundingBox())!;
+      expect(Math.abs(bottomRight.x + bottomRight.width - (1280 - 8))).toBeLessThanOrEqual(1);
+      expect(Math.abs(bottomRight.y + bottomRight.height - (720 - 8))).toBeLessThanOrEqual(1);
+    });
+
+    test('after a move, growing the panel stays put and only nudges back inside the window', async ({ page }) => {
+      // Tall viewport so `max-height: 80vh` (960px) does not cap growth before
+      // ResizeObserver fires on both the mid-screen and bottom-edge cases.
+      await page.setViewportSize({ width: 1280, height: 1200 });
+      await openSettled(page, 'create-guests');
+      const pop = page.locator('.pop');
+      const initial = (await pop.boundingBox())!;
+      // Before any move, the panel opened beside its anchor, not at (8, 8).
+      expect(initial.x).toBeGreaterThan(100);
+
+      // Move well away from the anchor, with plenty of room below.
+      await dragGrip(page, 260, 0);
+      const placed = (await pop.boundingBox())!;
+      expect(placed.x - initial.x).toBeGreaterThan(200);
+
+      // Adding guests grows the panel and fires ResizeObserver: it must stay
+      // where the user put it rather than jumping back beside the anchor.
+      const guestInput = page.getByLabel('Add guest', { exact: true });
+      await guestInput.fill('alice@example.com');
+      await page.getByRole('button', { name: 'Add', exact: true }).click();
+      await guestInput.fill('bob@example.com');
+      await page.getByRole('button', { name: 'Add', exact: true }).click();
+
+      await expect.poll(async () => (await pop.boundingBox())!.height).toBeGreaterThan(placed.height + 20);
+      const grown = (await pop.boundingBox())!;
+      expect(Math.abs(grown.x - placed.x)).toBeLessThanOrEqual(1);
+      expect(Math.abs(grown.y - placed.y)).toBeLessThanOrEqual(1);
+
+      // Now drag the panel down against the bottom margin and grow it again:
+      // horizontal position stays, vertical position nudges up just enough.
+      await dragGrip(page, 0, 700);
+      const atBottom = (await pop.boundingBox())!;
+      expect(Math.abs(atBottom.y + atBottom.height - (1200 - 8))).toBeLessThanOrEqual(2);
+
+      await page.getByLabel('Repeat', { exact: true }).selectOption('weekly');
+      await page.getByRole('button', { name: '+ Add notification' }).click();
+
+      await expect.poll(async () => (await pop.boundingBox())!.height).toBeGreaterThan(atBottom.height + 20);
+      const nudged = (await pop.boundingBox())!;
+      expect(Math.abs(nudged.x - atBottom.x)).toBeLessThanOrEqual(1);
+      expect(nudged.y).toBeLessThan(atBottom.y);
+      expect(nudged.y + nudged.height).toBeLessThanOrEqual(1200 - 8 + 1);
+    });
+
+    test('after a move, resizing the window keeps the panel put and only pushes it inside', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+
+      // Drag all the way to the right margin, keeping a moderate top.
+      await dragGrip(page, 700, 40);
+      const movedRight = (await pop.boundingBox())!;
+      expect(movedRight.x).toBeGreaterThan(800);
+
+      // Narrow the window: the panel must be pulled inside the new right edge
+      // without resetting its vertical spot.
+      await page.setViewportSize({ width: 900, height: 800 });
+      await expect.poll(async () => {
+        const b = (await pop.boundingBox())!;
+        return Math.abs(b.x + b.width - (900 - 8));
+      }).toBeLessThanOrEqual(2);
+      const afterShrink = (await pop.boundingBox())!;
+      expect(Math.abs(afterShrink.y - movedRight.y)).toBeLessThanOrEqual(2);
+
+      // When the panel already fits in the new viewport, resizing leaves it put.
+      await dragGrip(page, -400, 0);
+      const onLeft = (await pop.boundingBox())!;
+      await page.setViewportSize({ width: 1100, height: 800 });
+      await page.waitForTimeout(50);
+      const afterGrow = (await pop.boundingBox())!;
+      expect(Math.abs(afterGrow.x - onLeft.x)).toBeLessThanOrEqual(1);
+      expect(Math.abs(afterGrow.y - onLeft.y)).toBeLessThanOrEqual(1);
+    });
+
+    test('letting go over the backdrop after a drag does not close an unchanged panel', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+      const grip = pop.locator('.dragbar');
+
+      // Drag past the right edge so mouseup lands at x = 1278 (inside the 8px
+      // margin, strictly over `.scrim`), on a clean form where a real outside
+      // click closes the dialog.
+      let g = (await grip.boundingBox())!;
+      await page.mouse.move(g.x + g.width / 2, g.y + g.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(1278, g.y + g.height / 2, { steps: 6 });
+      await page.mouse.up();
+      await expect(pop).toBeVisible();
+      expect(await page.evaluate(() => (window as any).__cancels)).toBe(0);
+
+      // Same over the top-left backdrop margin (2, 2).
+      g = (await grip.boundingBox())!;
+      await page.mouse.move(g.x + g.width / 2, g.y + g.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(2, 2, { steps: 6 });
+      await page.mouse.up();
+      await expect(pop).toBeVisible();
+      expect(await page.evaluate(() => (window as any).__cancels)).toBe(0);
+
+      // Witness: a real click on the backdrop still closes the unchanged panel.
+      await page.locator('button.scrim[aria-label="Cancel"]').click({ position: { x: 2, y: 2 } });
+      await expect(pop).toHaveCount(0);
+      expect(await page.evaluate(() => (window as any).__cancels)).toBe(1);
+    });
+
+    test('dragging keeps focus and typed text in the active field and selects no text', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await openSettled(page, 'create');
+      const title = page.getByLabel('Title', { exact: true });
+      await title.fill('Quarterly review');
+      await expect(title).toBeFocused();
+
+      await dragGrip(page, 180, 60);
+
+      await expect(title).toBeFocused();
+      await expect(title).toHaveValue('Quarterly review');
+      expect(await page.evaluate(() => window.getSelection()?.toString() ?? '')).toBe('');
+
+      // Typing continues in the same field without refocusing it.
+      await page.keyboard.type(' notes');
+      await expect(title).toHaveValue('Quarterly review notes');
+    });
+
+    test('dragging the grip closes open date, time and calendar choosers instead of stranding them', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+
+      // Date chooser
+      await page.getByRole('button', { name: 'Pick date', exact: true }).click();
+      await expect(page.getByRole('dialog', { name: 'Date chooser' })).toBeVisible();
+      let before = (await pop.boundingBox())!;
+      await dragGrip(page, 140, 40);
+      await expect(page.getByRole('dialog', { name: 'Date chooser' })).toHaveCount(0);
+      let after = (await pop.boundingBox())!;
+      expect(Math.abs(after.x - (before.x + 140))).toBeLessThanOrEqual(2);
+
+      // Time chooser (and focus in Start stays intact)
+      const start = page.getByLabel('Start', { exact: true });
+      await start.click();
+      await expect(page.getByRole('listbox', { name: 'Start options' })).toBeVisible();
+      before = (await pop.boundingBox())!;
+      await dragGrip(page, -90, 40);
+      await expect(page.getByRole('listbox', { name: 'Start options' })).toHaveCount(0);
+      after = (await pop.boundingBox())!;
+      expect(Math.abs(after.x - (before.x - 90))).toBeLessThanOrEqual(2);
+      await expect(start).toBeFocused();
+
+      // Calendar chooser
+      await page.getByRole('button', { name: 'Calendar' }).click();
+      await expect(page.getByRole('listbox', { name: 'Calendar' })).toBeVisible();
+      before = (await pop.boundingBox())!;
+      await dragGrip(page, 80, -30);
+      await expect(page.getByRole('listbox', { name: 'Calendar' })).toHaveCount(0);
+      after = (await pop.boundingBox())!;
+      expect(Math.abs(after.x - (before.x + 80))).toBeLessThanOrEqual(2);
+    });
+
+    test('the grip is hidden from screen readers and keyboard focus, while Escape, Save and Cancel stay intact', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+      const grip = pop.locator('.dragbar');
+      const title = page.getByLabel('Title', { exact: true });
+
+      await expect(grip).toHaveAttribute('aria-hidden', 'true');
+      await expect(grip).not.toHaveAttribute('tabindex', /.+/);
+      expect(await grip.evaluate((el) => el.tabIndex)).toBe(-1);
+      await expect(title).toBeFocused();
+
+      // Reverse-tabbing from the first field must never land on the grip.
+      await page.keyboard.press('Shift+Tab');
+      expect(await grip.evaluate((el) => document.activeElement === el)).toBe(false);
+
+      // Drag, then Escape still closes the form.
+      await dragGrip(page, 120, 40);
+      await page.keyboard.press('Escape');
+      await expect(pop).toHaveCount(0);
+      expect(await page.evaluate(() => (window as any).__cancels)).toBe(1);
+
+      // Drag, then Save still submits.
+      await open(page, 'create');
+      await page.getByLabel('Title', { exact: true }).fill('Moved event');
+      await dragGrip(page, 100, 30);
+      await page.getByRole('button', { name: 'Create' }).click();
+      const saved = await saves(page);
+      expect(saved).toHaveLength(1);
+      expect(saved[0].fields.summary).toBe('Moved event');
+
+      // Drag, then Cancel still cancels.
+      await open(page, 'create');
+      await dragGrip(page, 100, 30);
+      await page.locator('.pop').getByRole('button', { name: 'Cancel' }).click();
+      await expect(page.locator('.pop')).toHaveCount(0);
+      expect(await page.evaluate(() => (window as any).__cancels)).toBe(1);
+    });
+  });
 });
 
 test.describe('DeleteConfirm', () => {

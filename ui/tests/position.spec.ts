@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { placeDropdown, placePopover } from '../src/lib/position';
+import { clampToViewport, placeDropdown, placePopover } from '../src/lib/position';
 
 const VIEW = { width: 1200, height: 800 };
 const POP = { width: 320, height: 400 };
@@ -72,5 +72,31 @@ test.describe('placeDropdown', () => {
 
   test('a popup wider than the window pins to its left margin', () => {
     expect(placeDropdown(field(100, 100), { width: 1200, height: 100 }, VIEW).left).toBe(8);
+  });
+});
+
+test.describe('clampToViewport', () => {
+  test('leaves a box that already fits untouched', () => {
+    expect(clampToViewport({ top: 120, left: 300 }, POP, VIEW)).toEqual({ top: 120, left: 300 });
+  });
+
+  test('clamps all four edges to the 8px margin', () => {
+    expect(clampToViewport({ top: -40, left: -20 }, POP, VIEW)).toEqual({ top: 8, left: 8 });
+    expect(clampToViewport({ top: 500, left: 950 }, POP, VIEW)).toEqual({
+      top: 800 - 400 - 8,
+      left: 1200 - 320 - 8,
+    });
+  });
+
+  test('pins a box larger than the viewport to the top-left margin', () => {
+    expect(clampToViewport({ top: 200, left: 200 }, { width: 1400, height: 950 }, VIEW))
+      .toEqual({ top: 8, left: 8 });
+  });
+
+  test('respects a custom margin', () => {
+    expect(clampToViewport({ top: 0, left: 1000 }, POP, VIEW, 16)).toEqual({
+      top: 16,
+      left: 1200 - 320 - 16,
+    });
   });
 });

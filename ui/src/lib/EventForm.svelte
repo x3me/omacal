@@ -11,7 +11,7 @@
   import { containsHttpUrl } from './location';
   import { searchPlaces, type PlaceHit } from './places';
   import { escapeCloses } from './dismiss.svelte';
-  import { placePopover, type Rect } from './position';
+  import { clampToViewport, placePopover, type Rect } from './position';
   import { REMINDER_UNITS, reminderAmountOf, reminderMax, reminderUnitOf } from './reminders';
   import { offerableCalendarId, writableCalendars, type Calendar } from './calendars';
   import CalendarPicker from './CalendarPicker.svelte';
@@ -397,6 +397,7 @@
   let endTimeBad = $state(false);
 
   let panelEl: HTMLDivElement | undefined = $state();
+  let dragbarEl: HTMLDivElement | undefined = $state();
   let formEl: HTMLFormElement | undefined = $state();
   let titleEl: HTMLInputElement | undefined = $state();
   // A neutral default so the panel renders — and is measurable — before
@@ -408,11 +409,90 @@
   // grown bottom — the Create button — sat below the viewport with nothing
   // to scroll it into view. So the placement follows the size.
   let pos = $state<{ top: number; left: number }>({ top: 0, left: 0 });
+  /** Once dragged, the panel stays where the user put it — a size change or
+   *  window resize only nudges it back inside the viewport rather than jumping
+   *  it back beside `anchor`. Never persisted across opens. */
+  let moved = false;
+  let dragging = $state(false);
+  let drag: {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originTop: number;
+    originLeft: number;
+  } | null = null;
+
+  function closeChoosers() {
+    calOpen = false;
+    startDateOpen = false;
+    endDateOpen = false;
+    repeatEndOpen = false;
+    startTimeOpen = false;
+    endTimeOpen = false;
+  }
 
   function place() {
     if (!panelEl) return;
+    const size = { width: panelEl.offsetWidth, height: panelEl.offsetHeight };
     const viewport = { width: window.innerWidth, height: window.innerHeight };
-    pos = placePopover(anchor, { width: panelEl.offsetWidth, height: panelEl.offsetHeight }, viewport);
+    pos = moved
+      ? clampToViewport(pos, size, viewport)
+      : placePopover(anchor, size, viewport);
+  }
+
+  function startDrag(e: PointerEvent) {
+    if (asking || e.button !== 0 || !e.isPrimary || !dragbarEl) return;
+    e.preventDefault();
+    closeChoosers();
+    drag = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originTop: pos.top,
+      originLeft: pos.left,
+    };
+    dragging = true;
+    try {
+      dragbarEl.setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic pointer events without an active pointer cannot be captured.
+    }
+  }
+
+  function moveDrag(e: PointerEvent) {
+    if (!drag || e.pointerId !== drag.pointerId || !panelEl) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (dx === 0 && dy === 0) return;
+    moved = true;
+    pos = clampToViewport(
+      { top: drag.originTop + dy, left: drag.originLeft + dx },
+      { width: panelEl.offsetWidth, height: panelEl.offsetHeight },
+      { width: window.innerWidth, height: window.innerHeight },
+    );
+  }
+
+  function endDrag(e: PointerEvent) {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const active = drag;
+    drag = null;
+    dragging = false;
+    if (dragbarEl?.hasPointerCapture(active.pointerId)) {
+      dragbarEl.releasePointerCapture(active.pointerId);
+    }
+  }
+
+  /** An open date, time or calendar chooser puts a full-window `.scrim` over
+   *  the panel so any outside press closes it. When that press lands on the
+   *  grip strip (and not on the popup itself), close the chooser and start
+   *  moving in the same gesture so the popup is never left floating behind. */
+  function onPanelPointerDownCapture(e: PointerEvent) {
+    if (asking || e.button !== 0 || !e.isPrimary || !dragbarEl) return;
+    if (!(e.target instanceof HTMLButtonElement) || !e.target.classList.contains('scrim')) return;
+    const r = dragbarEl.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+    e.stopPropagation();
+    startDrag(e);
   }
 
   onMount(() => {
@@ -425,6 +505,14 @@
     // form that grew slides up enough to keep its buttons reachable.
     const ro = new ResizeObserver(place);
     if (panelEl) ro.observe(panelEl);
+    const onResize = () => {
+      if (!moved) return;
+      const prevTop = pos.top;
+      const prevLeft = pos.left;
+      place();
+      if (pos.top !== prevTop || pos.left !== prevLeft) closeChoosers();
+    };
+    window.addEventListener('resize', onResize);
     // The first field, not the panel: this is a form, and the first thing
     // anybody does with it is type a title. `role="dialog"` + `aria-modal`
     // still oblige focus to start *inside*, which this satisfies.
@@ -435,6 +523,7 @@
     } else titleEl?.focus();
     return () => {
       ro.disconnect();
+      window.removeEventListener('resize', onResize);
       if (locTimer) clearTimeout(locTimer);
     };
   });
@@ -707,12 +796,27 @@
 
 <div
   class="pop"
+  class:dragging
   bind:this={panelEl}
   role="dialog"
   aria-modal="true"
   aria-label={initial.isEdit ? 'Edit event' : 'New event'}
   style="top:{pos.top}px; left:{pos.left}px"
+  onpointerdowncapture={onPanelPointerDownCapture}
 >
+  <!-- Quiet grip strip along the top edge: sticky so it stays reachable when
+       the form scrolls, hidden from screen readers and keyboard focus. -->
+  <div
+    class="dragbar"
+    class:dragging
+    bind:this={dragbarEl}
+    aria-hidden="true"
+    onpointerdown={startDrag}
+    onpointermove={moveDrag}
+    onpointerup={endDrag}
+    onpointercancel={endDrag}
+    onlostpointercapture={endDrag}
+  ></div>
   <form
     bind:this={formEl}
     onsubmit={(e) => {
@@ -1322,10 +1426,21 @@
 <style>
   .scrim { position: fixed; inset: 0; background: none; border: 0; cursor: default; z-index: 40; }
 
-  .pop { position: fixed; z-index: 41; width: 320px; max-height: 80vh; overflow-y: auto;
+  .pop { position: fixed; z-index: 41; width: 348px; max-height: 80vh; overflow-y: auto;
          background: var(--surface); border: 1px solid var(--hairline);
-         border-radius: 10px; padding: 12px 14px; box-shadow: 0 8px 28px rgba(0, 0, 0, .45);
+         border-radius: 10px; padding: 0; box-shadow: 0 8px 28px rgba(0, 0, 0, .45);
          font-size: 12px; color: var(--text); }
+  .pop.dragging { user-select: none; -webkit-user-select: none; }
+
+  .dragbar { position: sticky; top: 0; z-index: 2; height: 18px;
+             display: flex; align-items: center; justify-content: center;
+             background: var(--surface); cursor: grab;
+             touch-action: none; user-select: none; -webkit-user-select: none; }
+  .dragbar::before { content: ''; width: 32px; height: 3px; border-radius: 999px;
+                     background: color-mix(in srgb, var(--muted) 40%, transparent); }
+  .dragbar:hover::before, .dragbar.dragging::before {
+    background: color-mix(in srgb, var(--muted) 75%, transparent); }
+  .dragbar.dragging { cursor: grabbing; }
 
   /* A brief entrance, not a production: the panel settles rather than pops.
      Transform only, so the placement measured in onMount is never disturbed. */
@@ -1336,7 +1451,7 @@
     from { opacity: 0; transform: scale(.98) translateY(3px); }
   }
 
-  form { display: flex; flex-direction: column; gap: 8px; }
+  form { display: flex; flex-direction: column; gap: 8px; padding: 2px 14px 12px; }
 
   /* The reference's grouped blocks: each card is one question the form asks
      — when, where, notify, how it shows, what, how often, who. Wrappers and paint only;
