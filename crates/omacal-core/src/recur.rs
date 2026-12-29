@@ -205,6 +205,13 @@ fn without_value_date(line: &str) -> std::borrow::Cow<'_, str> {
     format!("{out}:{dates}").into()
 }
 
+/// Whether `line` is an RFC 5545 date-generating property (`RRULE` or `RDATE`),
+/// matched by property name (case-insensitive, up to `;` or `:`).
+fn is_date_generator(line: &str) -> bool {
+    let name = line.trim().split([';', ':']).next().unwrap_or_default();
+    name.eq_ignore_ascii_case("RRULE") || name.eq_ignore_ascii_case("RDATE")
+}
+
 /// The text `rrule` parses: `source` (the `DTSTART` line) and then each
 /// recurrence line, in the form it accepts without complaint.
 fn rule_source(mut source: String, recurrence: &[String]) -> String {
@@ -215,8 +222,26 @@ fn rule_source(mut source: String, recurrence: &[String]) -> String {
     source
 }
 
+/// Builds the full text handed to `rrule`. Google can store an event whose
+/// `recurrence` carries only `EXDATE` lines, with no `RRULE` or `RDATE`.
+/// `rrule` rejects a set without a date-generating property even though
+/// RFC 5545 defines `DTSTART` as the first instance, so when no line is an
+/// `RRULE` or `RDATE`, append `DTSTART` itself as an `RDATE` and let `rrule`
+/// apply any `EXDATE` exclusions.
+fn rule_set_source(source: String, recurrence: &[String]) -> String {
+    let fallback_rdate = (!recurrence.iter().any(|line| is_date_generator(line)))
+        .then(|| source.strip_prefix("DTSTART").map(|rest| format!("RDATE{rest}")))
+        .flatten();
+    let mut source = rule_source(source, recurrence);
+    if let Some(rdate) = fallback_rdate {
+        source.push('\n');
+        source.push_str(&without_value_date(&rdate));
+    }
+    source
+}
+
 fn rule_set(source: String, recurrence: &[String]) -> Result<RRuleSet, RecurError> {
-    let source = rule_source(source, recurrence);
+    let source = rule_set_source(source, recurrence);
     RRuleSet::from_str(&source)
         .map_err(|e| RecurError::InvalidRule(format!("{e}: {source}")))
 }
@@ -892,6 +917,132 @@ mod tests {
         let series = Series { dtstart_ms: MON_0900_SOFIA, dtstart_tz: "UTC",
             duration_ms: HOUR, is_all_day: false, recurrence: &recurrence };
         let _ = expand(&series, MON_0900_SOFIA, MON_0900_SOFIA + DAY, 32);
+    }
+
+    /// Google can store an event whose `recurrence` holds only `EXDATE` lines
+    /// with no `RRULE` or `RDATE`. It must still occur once at `DTSTART` in
+    /// its own zone unless excluded or outside the window.
+    #[test]
+    fn a_timed_event_with_only_an_exdate_occurs_once_unless_excluded() {
+        let other_day = Series {
+            dtstart_ms: MON_0900_SOFIA,
+            dtstart_tz: "Europe/Sofia",
+            duration_ms: HOUR,
+            is_all_day: false,
+            recurrence: &weekly(&["EXDATE;TZID=Europe/Sofia:20260804T090000"]),
+        };
+        let out = expand(&other_day, MON_0900_SOFIA - DAY, MON_0900_SOFIA + 3 * DAY, 50).unwrap();
+        assert!(!out.truncated);
+        assert_eq!(out.intervals, vec![Interval { start_ms: MON_0900_SOFIA, end_ms: MON_0900_SOFIA + HOUR }]);
+
+        // Outside the window: empty, not an error.
+        let outside = expand(&other_day, MON_0900_SOFIA + 5 * DAY, MON_0900_SOFIA + 10 * DAY, 50).unwrap();
+        assert!(outside.intervals.is_empty());
+        assert!(!outside.truncated);
+
+        // An EXDATE on the start itself (local, equivalent UTC instant, or in a comma list) drops it.
+        for exdate in [
+            "EXDATE;TZID=Europe/Sofia:20260803T090000",
+            "EXDATE:20260803T060000Z",
+            "EXDATE;TZID=Europe/Sofia:20260804T090000,20260803T090000",
+        ] {
+            let excluded = Series {
+                recurrence: &weekly(&[exdate]),
+                ..other_day
+            };
+            let out = expand(&excluded, MON_0900_SOFIA - DAY, MON_0900_SOFIA + 3 * DAY, 50).unwrap();
+            assert!(out.intervals.is_empty(), "{exdate} should exclude DTSTART");
+            assert!(!out.truncated);
+        }
+    }
+
+    #[test]
+    fn an_all_day_event_with_only_an_exdate_occurs_once_unless_excluded() {
+        let other_day = Series {
+            dtstart_ms: ALL_DAY_AUG3_SOFIA,
+            dtstart_tz: "Europe/Sofia",
+            duration_ms: DAY,
+            is_all_day: true,
+            recurrence: &weekly(&["EXDATE;VALUE=DATE:20260804"]),
+        };
+        let out = expand(&other_day, ALL_DAY_AUG3_SOFIA - DAY, ALL_DAY_AUG3_SOFIA + 5 * DAY, 50).unwrap();
+        assert!(!out.truncated);
+        assert_eq!(
+            out.intervals,
+            vec![Interval { start_ms: ALL_DAY_AUG3_SOFIA, end_ms: ALL_DAY_AUG3_SOFIA + DAY }]
+        );
+
+        let outside = expand(&other_day, ALL_DAY_AUG3_SOFIA + 5 * DAY, ALL_DAY_AUG3_SOFIA + 10 * DAY, 50).unwrap();
+        assert!(outside.intervals.is_empty());
+        assert!(!outside.truncated);
+
+        let excluded = Series {
+            recurrence: &weekly(&["EXDATE;VALUE=DATE:20260803"]),
+            ..other_day
+        };
+        let out = expand(&excluded, ALL_DAY_AUG3_SOFIA - DAY, ALL_DAY_AUG3_SOFIA + 5 * DAY, 50).unwrap();
+        assert!(out.intervals.is_empty(), "date-only EXDATE on DTSTART should exclude the event");
+        assert!(!out.truncated);
+    }
+
+    #[test]
+    fn fallback_rdate_is_added_only_when_no_generator_property_is_present() {
+        // Date-only DTSTART synthesizes an RDATE without VALUE=DATE so `rrule`
+        // does not log a warning per expansion.
+        assert_eq!(
+            rule_set_source(
+                "DTSTART;VALUE=DATE:20260803".into(),
+                &weekly(&["EXDATE;VALUE=DATE:20260804"]),
+            ),
+            "DTSTART;VALUE=DATE:20260803\nEXDATE:20260804\nRDATE:20260803"
+        );
+
+        // Generator names inside parameters or X-properties do not count as RRULE/RDATE.
+        for line in [
+            "EXDATE;X-RRULE=1:20260804T090000Z",
+            "EXDATE;X-RDATE=1:20260804T090000Z",
+            "X-RRULE:FREQ=DAILY",
+        ] {
+            let text = rule_set_source(
+                "DTSTART;TZID=Europe/Sofia:20260803T090000".into(),
+                &weekly(&[line]),
+            );
+            assert!(
+                text.ends_with("\nRDATE;TZID=Europe/Sofia:20260803T090000"),
+                "{line} should still trigger the fallback RDATE, got:\n{text}"
+            );
+        }
+
+        // Any RRULE or RDATE property (case-insensitive, with or without params) leaves
+        // the source unchanged.
+        for line in [
+            "RRULE:FREQ=DAILY",
+            "rrule;X-FOO=1:FREQ=DAILY",
+            "RDATE;TZID=Europe/Sofia:20260805T090000",
+            "  rdate:20260805T060000Z",
+        ] {
+            let text = rule_set_source(
+                "DTSTART;TZID=Europe/Sofia:20260803T090000".into(),
+                &weekly(&[line]),
+            );
+            assert_eq!(
+                text,
+                rule_source("DTSTART;TZID=Europe/Sofia:20260803T090000".into(), &weekly(&[line])),
+                "{line} already generates dates so no fallback RDATE should be added"
+            );
+        }
+
+        // End-to-end: an RDATE-only series still expands only its own RDATE, not DTSTART.
+        let rdate_only = Series {
+            dtstart_ms: MON_0900_SOFIA,
+            dtstart_tz: "Europe/Sofia",
+            duration_ms: HOUR,
+            is_all_day: false,
+            recurrence: &weekly(&["RDATE;TZID=Europe/Sofia:20260805T090000"]),
+        };
+        let out = expand(&rdate_only, MON_0900_SOFIA - DAY, MON_0900_SOFIA + 5 * DAY, 50).unwrap();
+        let starts: Vec<i64> = out.intervals.iter().map(|i| i.start_ms).collect();
+        assert_eq!(starts, vec![MON_0900_SOFIA + 2 * DAY]);
     }
 
 }
