@@ -18,8 +18,13 @@ import {
  *  need a few, which is what stops a stray two-finger wobble from paging. */
 export const PAGE_THRESHOLD_PX = 50;
 
-/** Forget sub-threshold travel after the hand has been idle. */
+/** Forget sub-threshold travel after the hand has been idle, and end a roll of
+ *  a mouse wheel. */
 export const PAGE_IDLE_MS = 180;
+
+/** An event this large after a pause is a mouse wheel's notch, not a finger
+ *  touching down: the recorded MacBook swipes all start at 3 px or less. */
+export const NOTCH_MIN_PX = 20;
 
 /** The snap's travel time and easing, shared with `App`'s animated page. */
 export const PAGE_SLIDE_MS = 260;
@@ -49,6 +54,12 @@ export function wheelPage(
   let tail = a.tail;
   let travel = a.acc;
   if (tail && now - tail.at > MOMENTUM_GAP_MS) {
+    // Notches come further apart than a trackpad's frames, so the gap alone
+    // turned six months for one roll of a mouse wheel. A roll is one gesture
+    // until the wheel goes quiet or turns back.
+    if (sign === tail.sign && abs >= NOTCH_MIN_PX && now - tail.at < PAGE_IDLE_MS) {
+      return { acc: { acc: 0, tail: { ...tail, at: now } }, page: 0 };
+    }
     tail = null;
     travel = 0;
   }

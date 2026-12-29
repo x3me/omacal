@@ -81,6 +81,19 @@ test.describe('the wheel page accumulator', () => {
     expect(pages).toEqual([1, 1, -1, -1]);
   });
 
+  test('one roll of a mouse wheel is one page, however far apart its notches', () => {
+    for (const gap of [16, 60, 90, 120, 170]) {
+      expect(wheelPages(Array.from({ length: 6 }, (): Wheel => [gap, 120])), `${gap} ms`).toEqual([1]);
+    }
+    // macOS speeds a wheel up as it turns, so its notches are not all alike.
+    expect(wheelPages([4, 40, 120, 200, 240, 160, 40, 40].map((dy): Wheel => [70, dy]))).toEqual([1]);
+  });
+
+  test('a mouse wheel pages again once it has been quiet, or turns back', () => {
+    expect(wheelPages([[0, 120], [70, 120], [200, 120], [70, 120]])).toEqual([1, 1]);
+    expect(wheelPages([[0, 120], [70, 120], [100, -120], [70, -120]])).toEqual([1, -1]);
+  });
+
   test('a firm reversal can page back immediately during momentum', () => {
     let a = wheelPage(newAccumulator(), 80, 0).acc;
     const pages: number[] = [];

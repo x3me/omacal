@@ -885,22 +885,26 @@ test.describe('App', () => {
     });
 
     test('a notch pages the Month view forward, and its tail does not', async ({ page }) => {
+      await page.clock.install({ time: APP_NOW });
       await page.goto(app('connected'));
       await expect(page.locator('.vswitch button')).toHaveCount(5);
       await page.keyboard.press('3'); // Month view, anchored Mon 29 Jan 2024
       await expect(page.locator('h1')).toHaveText('January 2024');
 
+      await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 500);
+
       const view = page.locator('.view');
       await view.dispatchEvent('wheel', { deltaY: 120, cancelable: true });
       await expect(page.locator('h1')).toHaveText('February 2024');
 
-      // The tail: an immediate second notch belongs to the same gesture and is
-      // swallowed by the lock, so the month does not run away.
+      // The rest of the roll: the next notch belongs to the same gesture and
+      // is swallowed, so the month does not run away.
+      await page.clock.runFor(120);
       await view.dispatchEvent('wheel', { deltaY: 120, cancelable: true });
       await expect(page.locator('h1')).toHaveText('February 2024');
 
-      // A deliberate flick after the lock is a new gesture, and pages once.
-      await page.waitForTimeout(400);
+      // A deliberate notch after a pause is a new gesture, and pages once.
+      await page.clock.runFor(400);
       await view.dispatchEvent('wheel', { deltaY: 120, cancelable: true });
       await expect(page.locator('h1')).toHaveText('March 2024');
     });
