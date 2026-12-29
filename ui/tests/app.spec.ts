@@ -2585,6 +2585,38 @@ test.describe('App', () => {
         await expect(editForm(page)).toHaveCount(0);
       });
 
+      test('reopening the event panel places it beside the slot again without remembering a move', async ({ page }) => {
+        await writable(page);
+        await openBoardPrepForm(page);
+        const dialog = editForm(page);
+        const settle = () => dialog.evaluate((el) =>
+          Promise.all(el.getAnimations().map((a) => a.finished)),
+        );
+        await settle();
+        const first = (await dialog.boundingBox())!;
+
+        const grip = (await dialog.locator('.dragbar').boundingBox())!;
+        const cx = grip.x + grip.width / 2;
+        const cy = grip.y + grip.height / 2;
+        await page.mouse.move(cx, cy);
+        await page.mouse.down();
+        await page.mouse.move(cx + 220, cy - 40, { steps: 6 });
+        await page.mouse.up();
+
+        const moved = (await dialog.boundingBox())!;
+        expect(Math.abs(moved.x - (first.x + 220))).toBeLessThanOrEqual(2);
+        expect(Math.abs(moved.y - (first.y - 40))).toBeLessThanOrEqual(2);
+
+        await dialog.getByRole('button', { name: 'Cancel' }).click();
+        await expect(dialog).toHaveCount(0);
+
+        await openBoardPrepForm(page);
+        await settle();
+        const reopened = (await dialog.boundingBox())!;
+        expect(Math.abs(reopened.x - first.x)).toBeLessThanOrEqual(2);
+        expect(Math.abs(reopened.y - first.y)).toBeLessThanOrEqual(2);
+      });
+
       test('an edited occurrence survives a week step while its sync runs', async ({ page }) => {
         await writable(page);
         await page.evaluate(() => window.__harness.holdNextSync());
