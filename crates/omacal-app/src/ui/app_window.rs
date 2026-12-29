@@ -1424,6 +1424,9 @@ impl Render for OmacalApp {
                 }),
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
+                if this.store.read(cx).has_overlays() {
+                    return;
+                }
                 let m = &ev.modifiers;
                 if m.secondary(cx) {
                     let dy = match ev.delta {
@@ -1456,6 +1459,9 @@ impl Render for OmacalApp {
                 }
             }))
             .on_pinch(cx.listener(|this, ev: &PinchEvent, _window, cx| {
+                if this.store.read(cx).has_overlays() {
+                    return;
+                }
                 let (is_grid, visible_hours, hour_px) = {
                     let s = this.store.read(cx);
                     (

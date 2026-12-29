@@ -751,6 +751,8 @@ pub fn render_header(
                                         .id("hamburger-menu-scrim")
                                         .absolute()
                                         .inset_0()
+                                        .occlude()
+                                        .on_scroll(|_, _, cx| cx.stop_propagation())
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             move |_, _window, cx| {

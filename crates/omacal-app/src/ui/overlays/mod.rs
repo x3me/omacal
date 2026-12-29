@@ -379,6 +379,8 @@ impl OverlayHost {
             .id("overlay-host-root")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .children(rendered)
             .into_any_element()
     }

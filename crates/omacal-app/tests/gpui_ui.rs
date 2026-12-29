@@ -881,3 +881,99 @@ fn gate2_menubar_omarchy_font_root_rendering(cx: &mut gpui::TestAppContext) {
     });
     assert!(popup_vcx.debug_bounds("menubar-popup-root").is_some());
 }
+
+#[gpui::test]
+fn trackpad_horizontal_scroll_advances_forward_on_negative_dx(cx: &mut gpui::TestAppContext) {
+    let (rt, pool) = setup_rt_and_pool();
+    let now_ms = 1_788_775_200_000_i64;
+    rt.block_on(seed_demo(&pool, now_ms)).unwrap();
+    let (backend, _rx) = BackendHandle::for_test_with_demo(pool, rt.handle().clone(), true);
+    let dark = Palette::named(Appearance::DaylightDark).unwrap();
+    let store = cx.new(|cx| {
+        let mut s = CalendarStore::new(dark, "UTC".into(), Some(backend), now_ms);
+        s.bootstrap(cx);
+        s
+    });
+
+    let (_app, vcx) = cx.add_window_view(|w, cx| OmacalApp::new(store.clone(), None, w, cx));
+    for _ in 0..400 {
+        vcx.run_until_parked();
+        if vcx.read(|cx| store.read(cx).week.is_some())
+            && vcx.debug_bounds("week-grid-body").is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let body_bounds = vcx
+        .debug_bounds("week-grid-body")
+        .expect("week-grid-body rendered");
+
+    // Swiping two fingers left on a trackpad (GPUI negative delta.x) pushes content left
+    // and advances the calendar forward in time (week_pan_days > 0).
+    let pan_before = vcx.read(|cx| store.read(cx).week_pan_days);
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: body_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(-220.0), px(0.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    vcx.run_until_parked();
+    let pan_after = vcx.read(|cx| store.read(cx).week_pan_days);
+    assert!(
+        pan_after > pan_before,
+        "expected negative delta.x (swipe left) to advance calendar forward, got pan_before={pan_before} pan_after={pan_after}"
+    );
+
+    teardown_rt(vcx, &rt);
+}
+
+#[gpui::test]
+fn scrolling_inside_settings_modal_does_not_scroll_calendar(cx: &mut gpui::TestAppContext) {
+    let (rt, pool) = setup_rt_and_pool();
+    let now_ms = 1_788_775_200_000_i64;
+    rt.block_on(seed_demo(&pool, now_ms)).unwrap();
+    let (backend, _rx) = BackendHandle::for_test_with_demo(pool, rt.handle().clone(), true);
+    let dark = Palette::named(Appearance::DaylightDark).unwrap();
+    let store = cx.new(|cx| {
+        let mut s = CalendarStore::new(dark, "UTC".into(), Some(backend), now_ms);
+        s.bootstrap(cx);
+        s
+    });
+
+    let (app, vcx) = cx.add_window_view(|w, cx| OmacalApp::new(store.clone(), None, w, cx));
+    let week_grid = vcx.read(|cx| app.read(cx).week_grid.clone());
+    for _ in 0..400 {
+        vcx.run_until_parked();
+        if vcx.read(|cx| store.read(cx).week.is_some())
+            && vcx.debug_bounds("week-grid-body").is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let body_bounds = vcx
+        .debug_bounds("week-grid-body")
+        .expect("week-grid-body rendered");
+
+    // Open Settings and scroll vertically over the modal; the calendar behind it must not scroll.
+    app.update(vcx, |a, cx| a.open_settings(SettingsTab::General, cx));
+    vcx.run_until_parked();
+    let scroll_y_before = week_grid.update(vcx, |g, cx| g.bench_scroll_step(0.0, cx).0);
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: body_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-180.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    vcx.run_until_parked();
+    let scroll_y_after = week_grid.update(vcx, |g, cx| g.bench_scroll_step(0.0, cx).0);
+    assert!(
+        (scroll_y_after - scroll_y_before).abs() < 0.5,
+        "expected calendar scroll_y to stay unchanged while scrolling Settings, before={scroll_y_before} after={scroll_y_after}"
+    );
+
+    teardown_rt(vcx, &rt);
+}

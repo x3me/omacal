@@ -609,7 +609,7 @@ impl WeekGrid {
         }
         self.pan_active = true;
 
-        let mut days = -(dx * PAN_GAIN) / self.pan_col_width;
+        let mut days = (dx * PAN_GAIN) / self.pan_col_width;
         let t_ms = self.pan_epoch.elapsed().as_secs_f64() * 1000.0;
         self.pan_samples.push(PanSample { t: t_ms, days });
         if self.pan_samples.len() > 12 {

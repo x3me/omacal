@@ -70,6 +70,8 @@ pub fn render_login_prompt(
         .flex()
         .flex_col()
         .gap(px(6.0))
+        .occlude()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
