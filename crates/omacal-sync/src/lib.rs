@@ -9,6 +9,8 @@ pub use convert::{
 
 use omacal_google::{ApiError, CalendarClient, EventsRequest};
 use sqlx::SqlitePool;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct SyncOutcome {
@@ -128,9 +130,35 @@ pub async fn window_needs_refetch(
     }
 }
 
+/// Sync tokens the server rejected and then handed straight back, each with
+/// the Google id of its calendar.
+///
+/// Google does this for its holiday calendars (found live, 2026-12-28): the
+/// token is answered `410 GONE`, the full fetch that follows returns the same
+/// token, and the next sync repeats the pair. Two such calendars logged 160
+/// warnings in two hours, for a request whose answer was already known.
+///
+/// Held in memory rather than stored, so a restart asks once more: a token the
+/// server starts honouring again must not be refused for good.
+fn reissued_tokens() -> &'static Mutex<HashSet<(String, String)>> {
+    static TOKENS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    TOKENS.get_or_init(Default::default)
+}
+
+fn was_reissued(google_id: &str, token: &str) -> bool {
+    let tokens = reissued_tokens().lock().unwrap_or_else(|e| e.into_inner());
+    tokens.contains(&(google_id.to_string(), token.to_string()))
+}
+
+fn remember_reissued(google_id: &str, token: String) {
+    let mut tokens = reissued_tokens().lock().unwrap_or_else(|e| e.into_inner());
+    tokens.insert((google_id.to_string(), token));
+}
+
 /// Uses the stored `sync_token` when present. On `410 GONE` the token is
 /// discarded and a full windowed sync runs instead — expected behaviour, not an
-/// error (spec §5).
+/// error (spec §5). A token the server then hands back is not tried again: see
+/// [`reissued_tokens`].
 ///
 /// Fetching and writing are separate phases on purpose: see [`apply`] for why
 /// the write must re-read `sync_enabled` rather than trust the value that
@@ -169,21 +197,32 @@ pub async fn sync_calendar(
     if dropped_for_window {
         tracing::info!(calendar_id, "synced window changed; full fetch rather than incremental");
     }
-    let mut token = if dropped_for_window { None } else { stored_token };
-    let mut did_full_resync = dropped_for_window;
+    // A discarded token like the one above, so it is a full resync too, sweep
+    // included: these calendars never get any other kind.
+    let known_dead = stored_token.as_deref().is_some_and(|t| was_reissued(google_id, t));
+    let discarded = dropped_for_window || known_dead;
+    let mut token = if discarded { None } else { stored_token };
+    let mut did_full_resync = discarded;
+    let mut rejected: Option<String> = None;
 
     loop {
         match drain(client, calendar_id, google_id, &cal_tz,
                     token.clone(), window_start_ms, window_end_ms).await
         {
             Ok((next, changes)) => {
+                // No token at all counts as the same one: `apply` keeps the
+                // stored token then, and that is the one just rejected.
+                if let Some(dead) = rejected.filter(|t| next.as_ref().is_none_or(|n| n == t)) {
+                    tracing::info!(calendar_id, "the server reissued the sync token it rejected; full fetches until it changes");
+                    remember_reissued(google_id, dead);
+                }
                 return apply(pool, calendar_id, changes, next.as_deref(),
                              window_start_ms, window_end_ms, token.is_some(), did_full_resync).await;
             }
             Err(ApiError::SyncTokenInvalid) if token.is_some() => {
                 tracing::warn!(calendar_id, "sync token rejected, falling back to full resync");
                 did_full_resync = true;
-                token = None;
+                rejected = token.take();
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -601,6 +640,80 @@ mod tests {
             "SELECT sync_token FROM sync_state WHERE calendar_id = 1")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(tok.as_deref(), Some("tok-fresh"));
+    }
+
+    /// A calendar whose window is already the one being synced, so its stored
+    /// token really is sent: an older window drops the token unasked.
+    async fn pool_with_token(token: &str) -> sqlx::SqlitePool {
+        let pool = seeded_pool().await;
+        sqlx::query(
+            "INSERT INTO sync_state (calendar_id, sync_token, window_start, window_end)
+             VALUES (1, ?1, 0, 9999999999999)")
+            .bind(token)
+            .execute(&pool).await.unwrap();
+        pool
+    }
+
+    /// Google's holiday calendars answer a token with 410 and then hand the
+    /// same one back (found live, 2026-12-28), so every sync spent a request
+    /// and a warning on learning it again. The `expect` counts are the test:
+    /// the dead token goes out once, and a new token is used as soon as there
+    /// is one.
+    #[tokio::test]
+    async fn a_reissued_token_is_sent_once_and_a_new_one_is_used_again() {
+        let server = MockServer::start().await;
+        let events = || Mock::given(method("GET")).and(path("/calendars/primary/events"));
+        events().and(query_param("syncToken", "tok-reissued"))
+            .respond_with(ResponseTemplate::new(410))
+            .expect(1).mount(&server).await;
+        events().and(query_param_is_missing("syncToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(one_event_body("tok-reissued")))
+            .up_to_n_times(2).expect(2).mount(&server).await;
+        events().and(query_param_is_missing("syncToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(one_event_body("tok-live")))
+            .expect(1).mount(&server).await;
+        events().and(query_param("syncToken", "tok-live"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "items": [], "nextSyncToken": "tok-live" })))
+            .expect(1).mount(&server).await;
+
+        let pool = pool_with_token("tok-reissued").await;
+        let client = CalendarClient::new(server.uri(), "at-1");
+        let sync = || sync_calendar(&pool, &client, 1, "primary", 0, 9_999_999_999_999);
+
+        assert!(sync().await.unwrap().did_full_resync, "rejected, then fetched whole");
+
+        // Deleted upstream since. Only the sweep can notice, on a calendar
+        // that never gets an incremental answer.
+        omacal_store::upsert_event(&pool, &stored("ghost", 3_000_000, 3_100_000)).await.unwrap();
+        let second = sync().await.unwrap();
+        assert!(second.did_full_resync, "fetched whole without asking");
+        assert_eq!(second.deleted, 1, "the ghost was not swept");
+
+        assert!(sync().await.unwrap().did_full_resync, "this one brings the new token");
+        assert!(!sync().await.unwrap().did_full_resync, "the new token was not used");
+    }
+
+    /// The same dead end by another road: a full fetch that names no token
+    /// leaves the rejected one stored, because `apply` never writes NULL over
+    /// a token.
+    #[tokio::test]
+    async fn a_rejected_token_nothing_replaces_is_sent_once() {
+        let server = MockServer::start().await;
+        let events = || Mock::given(method("GET")).and(path("/calendars/primary/events"));
+        events().and(query_param("syncToken", "tok-unreplaced"))
+            .respond_with(ResponseTemplate::new(410))
+            .expect(1).mount(&server).await;
+        events().and(query_param_is_missing("syncToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "items": [] })))
+            .expect(2).mount(&server).await;
+
+        let pool = pool_with_token("tok-unreplaced").await;
+        let client = CalendarClient::new(server.uri(), "at-1");
+        for _ in 0..2 {
+            let out = sync_calendar(&pool, &client, 1, "primary", 0, 9_999_999_999_999).await.unwrap();
+            assert!(out.did_full_resync);
+        }
     }
 
     /// The other half of a full resync, and the half that was missing
