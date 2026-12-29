@@ -1161,6 +1161,25 @@ mod tests {
     }
 
     #[test]
+    fn an_event_with_only_an_exdate_is_returned_by_occurrences() {
+        // 2026-08-03 09:00 Europe/Sofia (EEST, +3) == 06:00Z.
+        const START: i64 = MON + 6 * 3_600_000;
+        const END: i64 = START + 3_600_000;
+        let mut event = ev("exdate-only", START, END, false);
+        event.start_tz = "Europe/Sofia".into();
+        event.end_tz = "Europe/Sofia".into();
+        event.recurrence = Some("EXDATE;TZID=Europe/Sofia:20260804T090000".into());
+
+        assert_eq!(
+            occurrences(&event, MON - DAY, MON + 2 * DAY),
+            vec![Interval { start_ms: START, end_ms: END }]
+        );
+
+        event.recurrence = Some("EXDATE;TZID=Europe/Sofia:20260803T090000".into());
+        assert!(occurrences(&event, MON - DAY, MON + 2 * DAY).is_empty());
+    }
+
+    #[test]
     fn displayed_events_serialize_calendar_identity_for_hover_labels() {
         let mut source = ev("planning", MON + 9 * 3_600_000, MON + 10 * 3_600_000, false);
         source.calendar_id = 42;
