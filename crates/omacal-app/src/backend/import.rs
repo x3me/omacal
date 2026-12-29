@@ -343,6 +343,152 @@ fn next_day(date: &str) -> Option<String> {
     Some(d.tomorrow().ok()?.to_string())
 }
 
+/// What an import did, once it had done it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub imported: usize,
+    /// Planned but refused, with the reason — the same list the preview
+    /// showed, repeated here so the result stands on its own.
+    pub skipped: Vec<Planned>,
+    /// Planned, attempted, and turned down by the server. Named one by one:
+    /// a count would leave the user guessing which of their events is
+    /// missing.
+    pub failed: Vec<Planned>,
+}
+
+/// The identifiers the target calendar already holds.
+///
+/// On a CalDAV calendar these are the events' UIDs (`omacal-sync`'s `caldav`
+/// module stores `ev.uid` as the provider identifier), and an import writes
+/// each event under the file's own UID (`run_file` hands it to the create),
+/// so importing the same file twice is a no-op there. That second half was
+/// missing until #180: the create minted a fresh UUID, and a re-import
+/// duplicated everything. On a Google calendar the column
+/// holds Google's own event id instead, which an `.ics` file does not carry,
+/// so a re-import cannot be recognised and will create the events again.
+/// That is a real limit and the reason this returns what it can see rather
+/// than claiming to answer the question in general.
+async fn existing_uids(pool: &sqlx::SqlitePool, calendar_id: i64) -> Vec<String> {
+    sqlx::query("SELECT google_id FROM events WHERE calendar_id = ?1")
+        .bind(calendar_id)
+        .fetch_all(pool)
+        .await
+        .map(|rows| rows.iter().map(|r| r.get::<String, _>("google_id")).collect())
+        .unwrap_or_default()
+}
+
+/// Reads `path` and says what importing it into `calendar_id` would do.
+pub(crate) async fn plan_file(
+    state: &crate::AppState,
+    calendar_id: i64,
+    path: &std::path::Path,
+) -> Result<Vec<Planned>, String> {
+    let src = read_ics(path)?;
+    let tz = calendar_zone(state, calendar_id).await?;
+    plan(&src, &tz, &existing_uids(&state.pool, calendar_id).await)
+        .ok_or_else(|| NOT_A_CALENDAR.to_string())
+}
+
+/// Imports `path` into `calendar_id`, and reports what happened.
+///
+/// The plan is taken again here rather than passed in from the preview:
+/// what gets written is decided by the file as it is now, and the report
+/// says what that was. Every create goes through `events::create_event_body`
+/// — the window's own path — with `send_updates` of `none`, which together
+/// with the absent guest list is the second of the two locks on an import
+/// mailing anybody.
+pub(crate) async fn run_file(
+    state: &crate::AppState,
+    calendar_id: i64,
+    path: &std::path::Path,
+) -> Result<Report, String> {
+    let src = read_ics(path)?;
+    let tz = calendar_zone(state, calendar_id).await?;
+    let uids = existing_uids(&state.pool, calendar_id).await;
+    let planned = plan(&src, &tz, &uids).ok_or_else(|| NOT_A_CALENDAR.to_string())?;
+
+    // Keyed by summary and start, which is what a `Planned::Import` carries;
+    // the events are re-read from the file so the full fields are to hand.
+    let root = ics::parse(&src).ok_or_else(|| NOT_A_CALENDAR.to_string())?;
+    let events = ics::events_in(&root);
+
+    let mut report = Report { imported: 0, skipped: Vec::new(), failed: Vec::new() };
+    for (i, p) in planned.into_iter().enumerate() {
+        let Planned::Import { .. } = p else {
+            report.skipped.push(p);
+            continue;
+        };
+        let Some(ev) = events.get(i) else {
+            report.failed.push(p);
+            continue;
+        };
+        let Some(input) = input_for(ev, &tz) else {
+            report.failed.push(p);
+            continue;
+        };
+        match crate::events::create_event_body(state, calendar_id, input, "none", Some(&ev.uid)).await {
+            Ok(_) => report.imported += 1,
+            Err(e) => {
+                tracing::warn!(%e, summary = p.summary(), "import: one event refused");
+                report.failed.push(p);
+            }
+        }
+    }
+    Ok(report)
+}
+
+pub const NOT_A_CALENDAR: &str = "that file is not an iCalendar file";
+pub const NO_SUCH_CALENDAR: &str = "that calendar is not here any more";
+/// A guard, not a judgement about real files: an `.ics` is text, and a
+/// hundred megabytes of it is a mistake rather than a calendar.
+const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(crate) fn read_ics(path: &std::path::Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|_| "that file could not be read".to_string())?;
+    if meta.len() > MAX_BYTES {
+        return Err("that file is too large to import".into());
+    }
+    std::fs::read_to_string(path).map_err(|_| "that file could not be read".to_string())
+}
+
+async fn calendar_zone(state: &crate::AppState, calendar_id: i64) -> Result<String, String> {
+    omacal_store::calendar_for_write(&state.pool, calendar_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|(_, _, _, tz)| tz)
+        .ok_or_else(|| NO_SUCH_CALENDAR.to_string())
+}
+
+/// The form's "Import .ics…" (#180): the platform's file chooser, filtered to
+/// calendar files, and the path picked, or `None` when it was dismissed. Only
+/// the path comes back: what to do with the file is the same panel a drop
+/// opens ([`plan_ics_import`], then [`run_ics_import`]), so a picked file and
+/// a dropped one cannot be imported two different ways. On Linux the chooser
+/// is the desktop's portal picker when there is one (#182,
+/// `gtk_use_portal`).
+pub(crate) async fn pick_ics_file(cx: &mut gpui::AsyncApp) -> Result<Option<String>, String> {
+    crate::desktop::file_dialog::pick_ics_file(cx).await
+}
+
+/// What dropping a file on the window asks: what would this do?
+pub(crate) async fn plan_ics_import(
+    state: &crate::AppState,
+    calendar_id: i64,
+    path: String,
+) -> Result<Vec<Planned>, String> {
+    plan_file(state, calendar_id, std::path::Path::new(&path)).await
+}
+
+/// And what confirming it does.
+pub(crate) async fn run_ics_import(
+    state: &crate::AppState,
+    calendar_id: i64,
+    path: String,
+) -> Result<Report, String> {
+    run_file(state, calendar_id, std::path::Path::new(&path)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,150 +847,4 @@ mod tests {
         assert!(plan("this is not a calendar", "UTC", &[]).is_none());
         assert_eq!(plan(&ics_with(""), "UTC", &[]).unwrap(), vec![]);
     }
-}
-
-/// What an import did, once it had done it.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Report {
-    pub imported: usize,
-    /// Planned but refused, with the reason — the same list the preview
-    /// showed, repeated here so the result stands on its own.
-    pub skipped: Vec<Planned>,
-    /// Planned, attempted, and turned down by the server. Named one by one:
-    /// a count would leave the user guessing which of their events is
-    /// missing.
-    pub failed: Vec<Planned>,
-}
-
-/// The identifiers the target calendar already holds.
-///
-/// On a CalDAV calendar these are the events' UIDs (`omacal-sync`'s `caldav`
-/// module stores `ev.uid` as the provider identifier), and an import writes
-/// each event under the file's own UID (`run_file` hands it to the create),
-/// so importing the same file twice is a no-op there. That second half was
-/// missing until #180: the create minted a fresh UUID, and a re-import
-/// duplicated everything. On a Google calendar the column
-/// holds Google's own event id instead, which an `.ics` file does not carry,
-/// so a re-import cannot be recognised and will create the events again.
-/// That is a real limit and the reason this returns what it can see rather
-/// than claiming to answer the question in general.
-async fn existing_uids(pool: &sqlx::SqlitePool, calendar_id: i64) -> Vec<String> {
-    sqlx::query("SELECT google_id FROM events WHERE calendar_id = ?1")
-        .bind(calendar_id)
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.iter().map(|r| r.get::<String, _>("google_id")).collect())
-        .unwrap_or_default()
-}
-
-/// Reads `path` and says what importing it into `calendar_id` would do.
-pub(crate) async fn plan_file(
-    state: &crate::AppState,
-    calendar_id: i64,
-    path: &std::path::Path,
-) -> Result<Vec<Planned>, String> {
-    let src = read_ics(path)?;
-    let tz = calendar_zone(state, calendar_id).await?;
-    plan(&src, &tz, &existing_uids(&state.pool, calendar_id).await)
-        .ok_or_else(|| NOT_A_CALENDAR.to_string())
-}
-
-/// Imports `path` into `calendar_id`, and reports what happened.
-///
-/// The plan is taken again here rather than passed in from the preview:
-/// what gets written is decided by the file as it is now, and the report
-/// says what that was. Every create goes through `events::create_event_body`
-/// — the window's own path — with `send_updates` of `none`, which together
-/// with the absent guest list is the second of the two locks on an import
-/// mailing anybody.
-pub(crate) async fn run_file(
-    state: &crate::AppState,
-    calendar_id: i64,
-    path: &std::path::Path,
-) -> Result<Report, String> {
-    let src = read_ics(path)?;
-    let tz = calendar_zone(state, calendar_id).await?;
-    let uids = existing_uids(&state.pool, calendar_id).await;
-    let planned = plan(&src, &tz, &uids).ok_or_else(|| NOT_A_CALENDAR.to_string())?;
-
-    // Keyed by summary and start, which is what a `Planned::Import` carries;
-    // the events are re-read from the file so the full fields are to hand.
-    let root = ics::parse(&src).ok_or_else(|| NOT_A_CALENDAR.to_string())?;
-    let events = ics::events_in(&root);
-
-    let mut report = Report { imported: 0, skipped: Vec::new(), failed: Vec::new() };
-    for (i, p) in planned.into_iter().enumerate() {
-        let Planned::Import { .. } = p else {
-            report.skipped.push(p);
-            continue;
-        };
-        let Some(ev) = events.get(i) else {
-            report.failed.push(p);
-            continue;
-        };
-        let Some(input) = input_for(ev, &tz) else {
-            report.failed.push(p);
-            continue;
-        };
-        match crate::events::create_event_body(state, calendar_id, input, "none", Some(&ev.uid)).await {
-            Ok(_) => report.imported += 1,
-            Err(e) => {
-                tracing::warn!(%e, summary = p.summary(), "import: one event refused");
-                report.failed.push(p);
-            }
-        }
-    }
-    Ok(report)
-}
-
-pub const NOT_A_CALENDAR: &str = "that file is not an iCalendar file";
-pub const NO_SUCH_CALENDAR: &str = "that calendar is not here any more";
-/// A guard, not a judgement about real files: an `.ics` is text, and a
-/// hundred megabytes of it is a mistake rather than a calendar.
-const MAX_BYTES: u64 = 32 * 1024 * 1024;
-
-pub(crate) fn read_ics(path: &std::path::Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|_| "that file could not be read".to_string())?;
-    if meta.len() > MAX_BYTES {
-        return Err("that file is too large to import".into());
-    }
-    std::fs::read_to_string(path).map_err(|_| "that file could not be read".to_string())
-}
-
-async fn calendar_zone(state: &crate::AppState, calendar_id: i64) -> Result<String, String> {
-    omacal_store::calendar_for_write(&state.pool, calendar_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .map(|(_, _, _, tz)| tz)
-        .ok_or_else(|| NO_SUCH_CALENDAR.to_string())
-}
-
-/// The form's "Import .ics…" (#180): the platform's file chooser, filtered to
-/// calendar files, and the path picked, or `None` when it was dismissed. Only
-/// the path comes back: what to do with the file is the same panel a drop
-/// opens ([`plan_ics_import`], then [`run_ics_import`]), so a picked file and
-/// a dropped one cannot be imported two different ways. On Linux the chooser
-/// is the desktop's portal picker when there is one (#182,
-/// `gtk_use_portal`).
-pub(crate) async fn pick_ics_file(cx: &mut gpui::AsyncApp) -> Result<Option<String>, String> {
-    crate::desktop::file_dialog::pick_ics_file(cx).await
-}
-
-/// What dropping a file on the window asks: what would this do?
-pub(crate) async fn plan_ics_import(
-    state: &crate::AppState,
-    calendar_id: i64,
-    path: String,
-) -> Result<Vec<Planned>, String> {
-    plan_file(state, calendar_id, std::path::Path::new(&path)).await
-}
-
-/// And what confirming it does.
-pub(crate) async fn run_ics_import(
-    state: &crate::AppState,
-    calendar_id: i64,
-    path: String,
-) -> Result<Report, String> {
-    run_file(state, calendar_id, std::path::Path::new(&path)).await
 }

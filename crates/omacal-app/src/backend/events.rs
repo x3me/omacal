@@ -3073,6 +3073,62 @@ async fn truncate_series(
     Ok(())
 }
 
+/// One row of the guest field's autocomplete (2026-08-23): a person from
+/// the user's own meeting history, serialized as the UI reads it. The
+/// corpus is `omacal_store::known_guests`'s — no People API, no new OAuth
+/// scope; see that function's comment for the reasoning.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct KnownGuestRow {
+    pub email: String,
+    pub display_name: Option<String>,
+    pub met: i64,
+}
+
+/// The people the field offers: **everyone met with first, then the address
+/// book** (#126).
+///
+/// The order is the answer to "who am I likely to be inviting": somebody on
+/// last week's meeting outranks a name in a contacts app, and the history
+/// half carries its own ranking already. Contacts fill in the rest — the
+/// colleague never met with, whose address nobody remembers — which is
+/// exactly what @xmha97 asked the CardDAV support for. An address in both
+/// halves appears once, as the history's entry, because that one knows how
+/// often they have met.
+pub(crate) async fn known_guests(
+    state: &crate::AppState,
+) -> Result<Vec<KnownGuestRow>, String> {
+    guest_suggestions(&state.pool).await
+}
+
+/// [`known_guests`] against a pool, so a test can seed one and ask.
+pub(crate) async fn guest_suggestions(
+    pool: &sqlx::SqlitePool,
+) -> Result<Vec<KnownGuestRow>, String> {
+    let met = omacal_store::known_guests(pool)
+        .await
+        .map_err(|e| crate::errors::user_facing(&e))?;
+    let mut seen: std::collections::HashSet<String> = met.iter().map(|g| g.email.clone()).collect();
+    let mut out: Vec<KnownGuestRow> = met
+        .into_iter()
+        .map(|g| KnownGuestRow { email: g.email, display_name: g.display_name, met: g.met })
+        .collect();
+    // A contacts read that fails is no reason to lose the history half: the
+    // field still works, with fewer names in it.
+    match omacal_store::known_contacts(pool).await {
+        Ok(contacts) => {
+            for c in contacts {
+                if seen.insert(c.email.clone()) {
+                    // `met: 0` is the truth — no meeting carries them — and
+                    // it is what sorts them below everyone who does.
+                    out.push(KnownGuestRow { email: c.email, display_name: c.display_name, met: 0 });
+                }
+            }
+        }
+        Err(e) => tracing::warn!(%e, "contacts left out of the guest suggestions"),
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10514,61 +10570,4 @@ mod tests {
                 .unwrap();
         assert_eq!(moved, vec![destination, destination], "the exception stayed behind");
     }
-}
-
-
-/// One row of the guest field's autocomplete (2026-08-23): a person from
-/// the user's own meeting history, serialized as the UI reads it. The
-/// corpus is `omacal_store::known_guests`'s — no People API, no new OAuth
-/// scope; see that function's comment for the reasoning.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub(crate) struct KnownGuestRow {
-    pub email: String,
-    pub display_name: Option<String>,
-    pub met: i64,
-}
-
-/// The people the field offers: **everyone met with first, then the address
-/// book** (#126).
-///
-/// The order is the answer to "who am I likely to be inviting": somebody on
-/// last week's meeting outranks a name in a contacts app, and the history
-/// half carries its own ranking already. Contacts fill in the rest — the
-/// colleague never met with, whose address nobody remembers — which is
-/// exactly what @xmha97 asked the CardDAV support for. An address in both
-/// halves appears once, as the history's entry, because that one knows how
-/// often they have met.
-pub(crate) async fn known_guests(
-    state: &crate::AppState,
-) -> Result<Vec<KnownGuestRow>, String> {
-    guest_suggestions(&state.pool).await
-}
-
-/// [`known_guests`] against a pool, so a test can seed one and ask.
-pub(crate) async fn guest_suggestions(
-    pool: &sqlx::SqlitePool,
-) -> Result<Vec<KnownGuestRow>, String> {
-    let met = omacal_store::known_guests(pool)
-        .await
-        .map_err(|e| crate::errors::user_facing(&e))?;
-    let mut seen: std::collections::HashSet<String> = met.iter().map(|g| g.email.clone()).collect();
-    let mut out: Vec<KnownGuestRow> = met
-        .into_iter()
-        .map(|g| KnownGuestRow { email: g.email, display_name: g.display_name, met: g.met })
-        .collect();
-    // A contacts read that fails is no reason to lose the history half: the
-    // field still works, with fewer names in it.
-    match omacal_store::known_contacts(pool).await {
-        Ok(contacts) => {
-            for c in contacts {
-                if seen.insert(c.email.clone()) {
-                    // `met: 0` is the truth — no meeting carries them — and
-                    // it is what sorts them below everyone who does.
-                    out.push(KnownGuestRow { email: c.email, display_name: c.display_name, met: 0 });
-                }
-            }
-        }
-        Err(e) => tracing::warn!(%e, "contacts left out of the guest suggestions"),
-    }
-    Ok(out)
 }
