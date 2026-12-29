@@ -1426,7 +1426,11 @@
 <style>
   .scrim { position: fixed; inset: 0; background: none; border: 0; cursor: default; z-index: 40; }
 
+  /* `scroll-padding-top` is the strip's height plus a little air: without it
+     Shift+Tab up a scrolled form parks the field it lands on under the strip.
+     WebKit reveals a text field's caret rather than its box, hence the 8px. */
   .pop { position: fixed; z-index: 41; width: 348px; max-height: 80vh; overflow-y: auto;
+         scroll-padding-top: 26px;
          background: var(--surface); border: 1px solid var(--hairline);
          border-radius: 10px; padding: 0; box-shadow: 0 8px 28px rgba(0, 0, 0, .45);
          font-size: 12px; color: var(--text); }

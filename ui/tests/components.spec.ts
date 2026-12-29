@@ -6856,6 +6856,47 @@ test.describe('EventForm', () => {
       expect(Math.abs(movedBox.x - (popBox.x + 160))).toBeLessThanOrEqual(2);
     });
 
+    test('moving back through a scrolled form never leaves a field under the grip strip', async ({ page }) => {
+      // Short enough that the form scrolls, so Shift+Tab has to bring each
+      // field back into view from above — the side the sticky strip covers.
+      await page.setViewportSize({ width: 1280, height: 420 });
+      await openSettled(page, 'create');
+      const pop = page.locator('.pop');
+      await pop.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      await pop.locator('textarea').last().focus();
+
+      /** Where the focused field sits against the strip; `null` once focus has
+       *  left the panel. */
+      const focused = () => pop.evaluate((el) => {
+        const a = document.activeElement as HTMLElement | null;
+        if (!a || !el.contains(a)) return null;
+        const strip = el.querySelector('.dragbar')!.getBoundingClientRect();
+        return {
+          what: a.getAttribute('aria-label') ?? a.textContent?.trim().slice(0, 30) ?? a.tagName,
+          under: strip.bottom - a.getBoundingClientRect().top,
+          scrollTop: el.scrollTop,
+        };
+      });
+
+      const covered: string[] = [];
+      let scrolledUp = 0;
+      let last = await pop.evaluate((el) => el.scrollTop);
+      for (let i = 0; i < 40; i++) {
+        await page.keyboard.press('Shift+Tab');
+        // WebKit scrolls a frame or more after it moves focus, so one reading
+        // can catch the field before it has been brought back into view.
+        await expect.poll(async () => (await focused())?.under ?? 0, { timeout: 1500 })
+          .toBeLessThanOrEqual(0.5).catch(() => {});
+        const at = await focused();
+        if (!at) break;
+        if (at.scrollTop < last) scrolledUp++;
+        last = at.scrollTop;
+        if (at.under > 0.5) covered.push(`${at.what} by ${at.under.toFixed(1)}px`);
+      }
+      expect(scrolledUp, 'the form had to scroll back up').toBeGreaterThan(0);
+      expect(covered).toEqual([]);
+    });
+
     test('dragging keeps the whole panel inside the window with an 8px margin', async ({ page }) => {
       await page.setViewportSize({ width: 1280, height: 720 });
       await openSettled(page, 'create');
