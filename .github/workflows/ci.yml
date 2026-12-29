@@ -5,11 +5,6 @@
 #   - `cargo fmt --check`: this codebase does not follow rustfmt (~790 hunks
 #     of hand-set comment and literal layout), and a gate nobody intends to
 #     satisfy is noise. Match the style around you instead.
-#   - Screenshot comparisons (`--ignore-snapshots`): the committed goldens are
-#     rendered on one Arch machine, and Ubuntu's font stack draws them a few
-#     pixels differently. Behavioural assertions all still run; pixel review
-#     happens on the machine that owns the baselines, and the baselines are
-#     Linux-only by policy (playwright.config.ts skips them elsewhere).
 
 name: ci
 
@@ -21,10 +16,11 @@ on:
 
 jobs:
   rust:
-    runs-on: ubuntu-22.04
-    # The suite runs in ~6 minutes; a hang once burned 48 (2026-08-14, the
-    # cargo-test step, cancelled logs lost). The bound turns the next hang
-    # into a fast, named failure instead of an hour of runner smoke.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -35,47 +31,15 @@ jobs:
         with:
           workspaces: ". -> target"
       - name: Linux system dependencies
+        if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+            libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+            libfreetype-dev libwayland-dev libxcb1-dev libssl-dev pkg-config \
+            build-essential curl wget file
       # -D warnings because the tree is clippy-clean today, and the only way
       # it stays that way is a red build for the first warning.
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
-
-  ui:
-    # One runner per engine. The two projects share nothing at run time,
-    # and a runner that installs one browser and runs one project finishes
-    # in about half the time of one that does both; the checks before the
-    # suite are cheap enough to repeat. fail-fast is off so a failure in one
-    # engine still shows what the other did.
-    strategy:
-      fail-fast: false
-      matrix:
-        engine: [webkit, chromium]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - run: npm --prefix ui ci
-      - run: npm --prefix ui run check
-      - name: Install Playwright ${{ matrix.engine }}
-        run: cd ui && npx playwright install --with-deps ${{ matrix.engine }}
-      # One spec is skipped by name, its debt on record rather than hidden
-      # in a green run: "a standalone view gets the same box the app gives
-      # it" — its APP_CHROME_PX constant bakes a macOS font metric and reads
-      # 1px off under Linux font rendering. When that constant is fixed,
-      # delete the filter so it gates again. (The create_event specs used to
-      # be here too; their cause — a form that grew past the viewport after
-      # placement — was found and fixed on 2026-08-14.)
-      - name: UI suite (${{ matrix.engine }})
-        run: |
-          cd ui && npx playwright test --project=${{ matrix.engine }} --ignore-snapshots \
-            --grep-invert "a standalone view gets the same box the app gives it"
+      - run: cargo test -p omacal --features test-support --no-fail-fast

@@ -5,29 +5,26 @@
 > latest release, credentials included: no Google Cloud project, no config
 > file. Everything below is for building and running from source.
 
-Omarchy is Arch-based and uses WebKitGTK rather than macOS's WKWebView. The app
-has been built and run there; the week grid, theming and live theme reload are
-all verified on real hardware.
+Omarchy is Arch-based and runs OmaCal natively via GPUI (Vulkan/OpenGL on
+Wayland and X11), with live Omarchy theme and font reloading, `ksni`
+StatusNotifierItem tray integration, and the `omacal.upcoming` bar widget.
 
 ## Prerequisites
 
-    sudo pacman -S --needed base-devel curl wget file openssl \
-      webkit2gtk-4.1 librsvg libappindicator-gtk3 nodejs npm
+    sudo pacman -S --needed base-devel curl wget file openssl pkgconf \
+      libxkbcommon libxkbcommon-x11 fontconfig freetype2 hicolor-icon-theme xdg-utils
 
-Plus **Rust** (stable, via [rustup](https://rustup.rs)) and the Tauri CLI:
-
-    cargo install tauri-cli --version "^2"
+Plus **Rust** (stable, via [rustup](https://rustup.rs)).
 
 ## Look at it first, without any credentials
 
-    npm --prefix ui install
-    OMACAL_SEED_DEMO=1 cargo tauri dev
+    OMACAL_SEED_DEMO=1 cargo run -p omacal
 
 Demo mode writes to a **separate database** (`omacal-demo.db`) and never calls
 Google, so it cannot touch or invent real calendar data. The header shows a
 `DEMO DATA` badge while it is active, and every write command refuses.
 
-This is also the right way to check a build: it exercises WebKitGTK rendering and
+This is also the right way to check a build: it exercises GPUI rendering and
 all five views without needing an account.
 
 ## The bar widget (Omarchy 4)
@@ -221,43 +218,12 @@ sign-in.
 
 | Command | What it does |
 | --- | --- |
-| `cargo tauri dev` | Run against your real calendar |
-| `OMACAL_SEED_DEMO=1 cargo tauri dev` | Run against synthetic demo data |
-| `cargo test --workspace` | Rust suite |
-| `npm --prefix ui run test:ui` | UI suite (WebKit + Chromium) |
-| `npm --prefix ui run check` | TypeScript and Svelte type checking |
-| `cargo tauri build` | Build a release binary |
-
-## The UI suite on Arch
-
-`npm --prefix ui run test:ui` needs Playwright's own browsers, and on Arch
-two things stand between you and them. Without the browsers **the suite does
-not fail — it reports the ~260 node-side tests as passed and lists the ~880
-browser tests as failures above the summary**, which a piped `tail` happily
-truncates into what looks like a green run. Check the exit code, not the last
-line.
-
-First, the download refuses because Arch is not a supported host:
-
-    PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true npx --prefix ui playwright install
-
-Chromium then runs as-is. WebKit is an Ubuntu 24.04 build and wants five
-libraries under Ubuntu's sonames — ICU 74, `libxml2.so.2` and the flite
-voices — which Arch does not ship. No `sudo` required: the bundle already
-carries a `sys/lib` for exactly this, so extract the three noble debs
-(`libicu74`, `libxml2`, `libflite1`) and copy their `*.so.*` into **both**
-
-    ~/.cache/ms-playwright/webkit-*/minibrowser-gtk/sys/lib/
-    ~/.cache/ms-playwright/webkit-*/minibrowser-wpe/sys/lib/
-
-— headed runs use the GTK bundle, headless the WPE one, and a reinstall of
-the browsers wipes both (the suite then fails loudly on launch, which is the
-signal to redo this).
-
-One known failure remains on Linux: `a standalone view gets the same box the
-app gives it` is off by 1px on both engines, because `APP_CHROME_PX` was
-measured against macOS font metrics. It is an environment constant going
-stale, not a layout regression.
+| `cargo run -p omacal` | Run against your real calendar |
+| `OMACAL_SEED_DEMO=1 cargo run -p omacal` | Run against synthetic demo data |
+| `cargo test --workspace --no-fail-fast` | Rust unit and backend suites |
+| `cargo test -p omacal --features test-support --no-fail-fast` | GPUI UI interaction suite |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Lint workspace with warnings denied |
+| `./scripts/package-linux.sh --all` | Build release binary, AppImage, `.deb`, and `.rpm` |
 
 ## Troubleshooting
 
@@ -269,23 +235,6 @@ step was skipped. The message names the exact path it looked for.
 
 **Sign-in stops working after about a week** — the OAuth app is still in
 *Testing*. Publish it to Production and sign in again.
-
-**Blank window** — check `npm --prefix ui run build` succeeds, then rerun.
-
-**The window is blank, or empties on a click, with an Nvidia card**: omacal
-turns WebKit's DMA-BUF renderer off on Nvidia, and leaves it on under Wayland
-from WebKitGTK 2.54.3, where it works and turning it off is what empties the
-window. `omacal.log` says which it chose. If it chose wrong for your machine,
-quit omacal from the tray and start it with the other choice, `0` for on or
-`1` for off, and tell us which one worked:
-`WEBKIT_DISABLE_DMABUF_RENDERER=0 omacal`.
-
-**Dropdown menus and checkboxes are light on a dark theme** (AppImage,
-before v0.20.0) — the AppImage's launch hook exported `GTK_THEME=Adwaita:light`,
-which makes GTK ignore the dark hint omacal sets. omacal now drops that
-variable at startup and keeps the widget theme on Adwaita in the variant the
-palette asks for. If you export `APPIMAGE_GTK_THEME` yourself, that still
-wins, as the hook intends.
 
 **The theme does not follow `omarchy-theme-set`** — check
 `~/.local/state/omarchy/current/theme` (Omarchy 4) or

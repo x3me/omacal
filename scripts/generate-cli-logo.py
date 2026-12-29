@@ -3,7 +3,7 @@
 
 Draws the OmaCal mark and the block-letter wordmark straight onto a pixel
 grid sized for a terminal, and writes it as truecolor half-block ANSI art to
-src-tauri/src/cli_logo.ans, which cli.rs embeds at compile time.
+crates/omacal-app/src/backend/cli_logo.ans, which cli.rs embeds at compile time.
 
     python3 scripts/generate-cli-logo.py
 
@@ -22,7 +22,7 @@ or `▄` when one is, in the pixel's own colour as the foreground.
 PERIWINKLE = (141, 169, 240)
 ORANGE = (249, 115, 22)
 PAD = "  "  # left margin, so the logo does not hug the terminal edge
-OUT = "src-tauri/src/cli_logo.ans"
+OUT = "crates/omacal-app/src/backend/cli_logo.ans"
 
 # ---- the mark, 30 px wide × 20 px tall (10 text rows) -------------------
 # Proportions from the icon (bars of 48 on a 512 tile, the middle one

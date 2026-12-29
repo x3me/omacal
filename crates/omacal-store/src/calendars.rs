@@ -1270,10 +1270,13 @@ mod cascade_tests {
         assert_eq!(add("new").await, gone, "the id is given out again, which is the hazard");
         let settings: Vec<(String, String)> =
             sqlx::query_as("SELECT key, value FROM settings ORDER BY key").fetch_all(&pool).await.unwrap();
-        assert_eq!(settings, [
-            (CALENDAR_GROUPS_KEY.to_string(), format!(r#"[{{"calendarIds":[{kept}],"name":"Both"}}]"#)),
-            ("week_view_days".to_string(), gone.to_string()),
-        ]);
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings[0].0, CALENDAR_GROUPS_KEY);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&settings[0].1).unwrap(),
+            serde_json::json!([{"name": "Both", "calendarIds": [kept]}]),
+        );
+        assert_eq!(settings[1], ("week_view_days".to_string(), gone.to_string()));
     }
 
     /// Groups this did not write are not ours to rewrite: no group naming the

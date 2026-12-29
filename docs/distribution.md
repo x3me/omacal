@@ -34,13 +34,13 @@ says "omacal" — which still cannot touch anyone's data without that person
 clicking Approve, and the secret can be rotated in the Cloud Console at any
 time (a new build picks it up).
 
-**Design (implemented 2026-08-14 — `load_config_from` in `src-tauri/src/lib.rs`,
-precedence pinned by four tests proven against two mutations):**
+**Design (`load_config_from` in `crates/omacal-app/src/lib.rs`,
+precedence pinned by tests):**
 
 - Compile-time `option_env!("OMACAL_CLIENT_ID")` / `OMACAL_CLIENT_SECRET`,
   baked only when the release build sets them:
 
-      OMACAL_CLIENT_ID=… OMACAL_CLIENT_SECRET=… cargo tauri build
+      OMACAL_CLIENT_ID=… OMACAL_CLIENT_SECRET=… cargo build --release -p omacal
 
 - **Precedence: `config.toml` wins when present**; the embedded pair is the
   fallback; only when neither exists does today's "no config at …" error
@@ -49,14 +49,6 @@ precedence pinned by four tests proven against two mutations):**
 - The pair is **never committed**. In CI it arrives as a GitHub Actions
   secret at release-build time. It is extractable from binaries regardless —
   keeping it out of source dodges scrapers and keeps rotation meaningful.
-
-**The webview runs under a Content Security Policy** (`app.security.csp` in
-`tauri.conf.json`, since 2026-09-06): the bundled scripts and styles, no
-remote loads, and the IPC origins the backend answers on. Inline styles stay
-allowed because Svelte positions events with them. The UI suite runs under
-the same policy (`ui/tests/harness/index.html`, held to the config by
-`ui/tests/csp.spec.ts`), so a change that would need loosening it fails a
-test before it blanks a window.
 
 ## 2. The Google consent screen, per audience
 
@@ -93,33 +85,27 @@ minutes; the `config.toml` escape hatch is also the documented courtesy exit
 
 ### Linux
 
-- `cargo tauri build` produces `.deb`, `.rpm` and an **AppImage** (the
-  bundler tooling downloads on first use). The AppImage is the
+- `./scripts/package-linux.sh --all` builds the release binary and produces `.deb`
+  (`cargo-deb`), `.rpm` (`cargo-generate-rpm`), and an **AppImage**
+  (`linuxdeploy` + `appimagetool` with `.zsync`). The AppImage is the
   hand-someone-one-file answer: download, `chmod +x`, run — Arch, Ubuntu,
-  Fedora alike. `--no-bundle` (what this machine uses day-to-day) skips all
-  of this and emits only the bare binary.
+  Fedora alike. `cargo build --release -p omacal` emits only the bare binary.
 - Every release builds the Linux set twice, x86_64 and ARM64, each natively
   on its own GitHub runner (`ubuntu-22.04` and `ubuntu-22.04-arm`). The ARM
   build is what Omarchy on an Apple Silicon Mac (Asahi) runs. Those kernels
   use 16K memory pages, where most ARM64 Linux uses 4K, so an ARM image is
   proven on an M-series machine, not only on the runner that built it. The
-  bundler names the two `omacal_<v>_amd64.*` and `omacal_<v>_aarch64.AppImage`
-  / `_arm64.deb` / `.aarch64.rpm`; the installer picks the AppImage by
-  `uname -m`, and `latest.json` carries `linux-x86_64` and `linux-aarch64`.
-- The AppImage bundles the build host's ICU, whose time zone data is frozen
-  at the host's (Ubuntu 22.04: ICU 70, tzdata 2021a3), and the webview's
-  JavaScript takes local-time offsets from it — so a zone that changed its
-  rules since, `Asia/Tehran` after 2022, drew an hour off (issue #41). The
-  bundle therefore ships ICU's own time zone update files as a resource
-  (`src-tauri/icu-tz/`, refreshed with its `update.sh`) and the app points
-  ICU at them at startup (`src-tauri/src/icu_tz.rs`). Refresh that directory
-  when a tzdata release matters to a user; the deb and rpm read the system's
-  ICU and only fall back to the bundled set through the same variable.
-- The icon's source is `src-tauri/icons/icon.svg`; every raster beside it,
-  the favicon and the CLI logo are generated from it (the file's header
-  says how). Linux bundles install the SVG as the scalable hicolor icon and
-  a 512px raster besides the usual sizes (issue #39), the Flatpak manifest
-  copies both, and the macOS `.icns` carries every size to 1024px.
+  packaging script names the two `omacal_<v>_amd64.*` and
+  `omacal_<v>_aarch64.AppImage` / `_arm64.deb` / `.aarch64.rpm`; the installer
+  picks the AppImage by `uname -m`, and `latest.json` carries `linux-x86_64`
+  and `linux-aarch64`.
+- Time zone handling uses pure-Rust `jiff` compiled into `omacal`, so the
+  AppImage does not depend on host ICU timezone tables.
+- The icon's source is `crates/omacal-app/icons/icon.svg`; every raster beside
+  it and the CLI logo are generated from it. Linux bundles install the SVG as
+  the scalable hicolor icon and a 512px raster besides the usual sizes (issue
+  #39), the Flatpak manifest copies both, and the macOS `.icns` carries every
+  size to 1024px.
 - The released AppImage carries **AppImage update information** and ships a
   `.zsync` beside it, added by the repack step in `release.yml` (issue #27):
   `appimagetool -u "gh-releases-zsync|x3me|omacal|latest|omacal_*_amd64.AppImage.zsync"`
@@ -146,12 +132,9 @@ minutes; the `config.toml` escape hatch is also the documented courtesy exit
 
 ### macOS
 
-- Local builds need a Mac — no realistic cross-compile for Tauri — but
-  **GitHub Actions macOS runners lift that constraint for releases**: the
-  release workflow builds, signs and notarizes the `.dmg` in CI with
-  secrets. A Mac session owes the UI suite nothing: the visual baselines are
-  Linux-only by policy, and `playwright.config.ts` skips the screenshot
-  assertions on any other platform.
+- Local builds need a Mac, and **GitHub Actions macOS runners lift that
+  constraint for releases**: `./scripts/package-macos.sh --dmg` builds, signs,
+  and notarizes `OmaCal.app` and the `.dmg` in CI with repository secrets.
 - **Unsigned**: Gatekeeper blocks on first open; right-click → Open works and
   is acceptable for a handful of testers, and nobody else.
 - **Real distribution needs an Apple Developer account** ($99/yr): Developer
@@ -181,9 +164,11 @@ minutes; the `config.toml` escape hatch is also the documented courtesy exit
   enough.
 - **README** with a normal-person quickstart (install → launch → connect);
   the existing `docs/` already carry the deep guides.
-- **CI on every PR**: `cargo test --workspace` + the Playwright suite on a
-  Linux/macOS matrix — both suites already exist, this is transcription. A
-  tag-triggered release workflow (`tauri-action` does most of it) builds all
+- **CI on every PR**: `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace --no-fail-fast`, and
+  `cargo test -p omacal --features test-support --no-fail-fast` on a
+  Linux/macOS matrix. A tag-triggered release workflow runs
+  `scripts/package-linux.sh` and `scripts/package-macos.sh` to build all
   artifacts with the credentials injected from repository secrets.
 - **SECURITY.md** with a company contact (`security@` the company domain),
   CONTRIBUTING.md stating the DCO and how to run both suites, issue

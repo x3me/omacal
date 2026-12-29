@@ -1,10 +1,4 @@
 /target
-/src-tauri/target
-/ui/node_modules
-/ui/dist
-/ui/test-results
-/ui/playwright-report
-/ui/blob-report
 .superpowers/
 .DS_Store
 test-results/
