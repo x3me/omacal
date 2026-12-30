@@ -206,8 +206,6 @@ pub struct WeekGrid {
     pan_settling: bool,
     pan_align_start: Option<f64>,
     pan_lull_gen: u64,
-    pan_lanes: Vec<Lane>,
-    pan_hidden: Vec<usize>,
     pan_epoch: Instant,
     pan_tail_at: f64,
     pan_tail_sign: f64,
@@ -268,8 +266,6 @@ impl WeekGrid {
             pan_settling: false,
             pan_align_start: None,
             pan_lull_gen: 0,
-            pan_lanes: Vec::new(),
-            pan_hidden: Vec::new(),
             pan_epoch: Instant::now(),
             pan_tail_at: 0.0,
             pan_tail_sign: 0.0,
@@ -621,32 +617,6 @@ impl WeekGrid {
             return;
         }
 
-        if !self.pan_active {
-            if let Some(week) = self.store.read(cx).effective_week() {
-                let s = self.store.read(cx);
-                let (filtered, vis_start, vis_count, _) = self.filtered_and_visible(
-                    &week,
-                    s.view == crate::ui::logic::views::View::Day,
-                    s.hide_weekends,
-                    Some(if s.view == crate::ui::logic::views::View::Day {
-                        s.anchor_ms
-                    } else {
-                        s.panned_week_start_ms()
-                    }),
-                    Some(visible),
-                    &s.tz(),
-                );
-                let band_rows = if self.band_expanded {
-                    usize::MAX
-                } else {
-                    BAND_ROWS
-                };
-                let (lanes, hidden) =
-                    pack_band_lanes(&filtered.all_day, vis_start, vis_count, true, band_rows);
-                self.pan_lanes = lanes;
-                self.pan_hidden = hidden;
-            }
-        }
         self.pan_active = true;
 
         let mut days = (dx * PAN_GAIN) / self.pan_col_width;
@@ -1430,15 +1400,24 @@ impl Render for WeekGrid {
             window,
         );
 
-        let rendered_lanes: &[Lane] = if self.pan_active {
-            &self.pan_lanes
-        } else {
-            &visible_week.all_day
-        };
-        let rendered_hidden: &[usize] = if self.pan_active {
-            &self.pan_hidden
-        } else {
-            &visible_week.overflow
+        // Lane indices and columns belong to the current buffered week, which
+        // can change as whole days are committed during a swipe.
+        let pan_band = self.pan_active.then(|| {
+            pack_band_lanes(
+                &filtered_week.all_day,
+                vis_start,
+                visible,
+                true,
+                if self.band_expanded {
+                    usize::MAX
+                } else {
+                    BAND_ROWS
+                },
+            )
+        });
+        let (rendered_lanes, rendered_hidden): (&[Lane], &[usize]) = match &pan_band {
+            Some((lanes, hidden)) => (lanes, hidden),
+            None => (&visible_week.all_day, &visible_week.overflow),
         };
 
         let gutter_width_px = if second_tz.is_some() { 104.0 } else { 44.0 };

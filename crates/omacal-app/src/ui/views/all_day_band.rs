@@ -116,13 +116,28 @@ pub fn render_all_day_band(props: AllDayBandProps<'_>) -> AnyElement {
                 })
         });
 
-        let start_col = f32::from(lane.start_col);
-        let span = f32::from(lane.end_col.saturating_sub(lane.start_col) + 1);
+        // Clip in fractional track columns so the label stays on screen
+        // even when the event starts before the moving viewport.
+        let viewport = if props.sliding {
+            (props.vis as f64 - props.pan) as f32
+        } else {
+            0.0
+        };
+        let start = f32::from(lane.start_col);
+        let end = f32::from(lane.end_col) + 1.0;
+        let start_col = start.max(viewport);
+        let end_col = end.min(viewport + visible);
+        let span = end_col - start_col;
+        if span <= 0.0 {
+            continue;
+        }
+        let cont_left = lane.cont_left || start < start_col;
+        let cont_right = lane.cont_right || end > end_col;
         let left_pct = (start_col / cols) * 100.0;
         let width_pct = (span / cols) * 100.0;
         let top_px = f32::from(lane.lane) * LANE_ROW_H;
 
-        let label = if lane.cont_left {
+        let label = if cont_left {
             format!("‹ {}", ev.title)
         } else {
             ev.title.clone()
@@ -157,19 +172,11 @@ pub fn render_all_day_band(props: AllDayBandProps<'_>) -> AnyElement {
             .cursor_pointer()
             .flex()
             .items_center()
-            .pl(px(if free {
-                4.0 + t.event_spine_width
-            } else {
-                7.0
-            }))
+            .pl(px(if free { 4.0 + t.event_spine_width } else { 7.0 }))
             .pr(px(if private { 19.0 } else { 7.0 }))
-            .when(!lane.cont_left && !lane.cont_right, |el| el.rounded(radii.chip))
-            .when(lane.cont_left && !lane.cont_right, |el| {
-                el.rounded_r(radii.chip)
-            })
-            .when(!lane.cont_left && lane.cont_right, |el| {
-                el.rounded_l(radii.chip)
-            })
+            .when(!cont_left && !cont_right, |el| el.rounded(radii.chip))
+            .when(cont_left && !cont_right, |el| el.rounded_r(radii.chip))
+            .when(!cont_left && cont_right, |el| el.rounded_l(radii.chip))
             .when(pending, |el| {
                 el.opacity(0.62)
                     .border_1()
@@ -215,7 +222,7 @@ pub fn render_all_day_band(props: AllDayBandProps<'_>) -> AnyElement {
                             .w(px(1.0))
                             .bg(Hsla::from(cal_rgba)),
                     )
-            } else if lane.cont_left {
+            } else if cont_left {
                 div()
                     .absolute()
                     .top_0()
