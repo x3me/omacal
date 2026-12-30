@@ -360,8 +360,20 @@ pub fn velocity_of(samples: &[PanSample], window_ms: f64) -> f64 {
     days / span
 }
 
-pub const FLING_TAU_MS: f64 = 400.0;
-pub const FLING_MIN_V: f64 = 0.0015;
+pub fn velocity_of_at(samples: &[PanSample], now_ms: f64, window_ms: f64) -> f64 {
+    let Some(last) = samples.last() else {
+        return 0.0;
+    };
+    if now_ms - last.t > VELOCITY_STALE_MS {
+        return 0.0;
+    }
+    velocity_of(samples, window_ms)
+}
+
+pub const VELOCITY_STALE_MS: f64 = 60.0;
+pub const FLING_TAU_MS: f64 = 160.0;
+pub const FLING_MIN_V: f64 = 0.004;
+pub const FLICK_MIN_PX_PER_MS: f64 = 0.65;
 pub const PAGE_FLICK_PX_PER_MS: f64 = 0.25;
 pub const STRONG_SWIPE_PX_PER_MS: f64 = 2.0;
 pub const STRONG_SWIPE_MIN_PX: f64 = 40.0;
@@ -818,5 +830,40 @@ mod tests {
         assert_eq!(acc4.locked_until, 200.0 + PAGE_IDLE_MS);
         acc = reset_accumulator(acc2);
         assert_eq!(acc.acc, 0.0);
+
+        // Stale velocity (after lull) returns 0 and snaps back under 0.5
+        let samples = [
+            PanSample { t: 0.0, days: 0.0 },
+            PanSample { t: 50.0, days: 0.2 },
+        ];
+        assert!(velocity_of_at(&samples, 60.0, 100.0) > 0.0);
+        assert_eq!(velocity_of_at(&samples, 170.0, 100.0), 0.0);
+        let opts = SettleOpts {
+            page: 7.0,
+            pager: false,
+            min_v: FLING_MIN_V,
+            strong_v: None,
+            strong_x: None,
+            tau: None,
+            align: None,
+        };
+        assert_eq!(settle_target(0.25, 0.0, opts), 0.0);
+        assert_eq!(settle_target(0.25, 0.002, opts), 0.0);
+        assert_eq!(settle_target(0.55, 0.0, opts), 1.0);
+        assert_eq!(settle_target(-0.4, 0.0, opts), 0.0);
+        assert_eq!(settle_target(-0.6, 0.0, opts), -1.0);
+        // Year pager snaps back under 0.5 year and advances at >= 0.5 year
+        let year_opts = SettleOpts {
+            page: 1.0,
+            pager: true,
+            min_v: FLING_MIN_V,
+            strong_v: None,
+            strong_x: None,
+            tau: None,
+            align: None,
+        };
+        assert_eq!(settle_target(-0.3, 0.0, year_opts), 0.0);
+        assert_eq!(settle_target(-0.6, 0.0, year_opts), -1.0);
+        assert_eq!(settle_target(-0.1, -0.01, year_opts), -1.0);
     }
 }

@@ -155,7 +155,7 @@ fn keyboard_days_for(s: &CalendarStore) -> Vec<ListDay> {
             all_days_from_week(&sliced)
         }
         View::Month => s
-            .effective_month()
+            .effective_visible_month()
             .map(|m| all_days_from_month(&m))
             .unwrap_or_default(),
         View::Year | View::BigYear => Vec::new(),
@@ -394,6 +394,7 @@ impl OmacalApp {
                     }
                 }
                 View::Month => {
+                    s.month_top_ms = None;
                     let z = zoned_at(s.anchor_ms, &tz);
                     let total = i32::from(z.year()) * 12 + (i32::from(z.month()) - 1) + i32::from(dir);
                     let ny = total.div_euclid(12) as i16;
@@ -2594,8 +2595,7 @@ mod gpui_view_tests {
         let expected_month_aug3 = vcx.read(|cx| {
             store
                 .read(cx)
-                .month
-                .as_ref()
+                .effective_visible_month()
                 .expect("month loaded")
                 .rows[1]
                 .cells[0]

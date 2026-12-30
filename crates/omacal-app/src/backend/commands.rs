@@ -594,11 +594,26 @@ pub fn assemble_month_combining(
     week_start: crate::settings::WeekStart,
     combine: bool,
 ) -> MonthPayload {
+    let grid_start_ms = month_grid_start_ms(year, month, tz, week_start);
+    assemble_month_rows_combining(events, grid_start_ms, 6, year, month, tz, week_start, combine)
+}
+
+pub fn assemble_month_rows_combining(
+    events: &[StoredEvent],
+    grid_start_ms: i64,
+    num_rows: usize,
+    year: i32,
+    month: u32,
+    tz: &str,
+    _week_start: crate::settings::WeekStart,
+    combine: bool,
+) -> MonthPayload {
     use jiff::civil::date;
 
-    let grid_start_ms = month_grid_start_ms(year, month, tz, week_start);
-    let bounds = n_day_boundaries(grid_start_ms, 42, tz);
-    // All 42 at once, then sliced per row — the same relationship `row_bounds`
+    let num_rows = num_rows.max(1);
+    let total_days = num_rows * 7;
+    let bounds = n_day_boundaries(grid_start_ms, total_days, tz);
+    // All days at once, then sliced per row — the same relationship `row_bounds`
     // has with `bounds`, and a row's seven column dates are its own seven.
     let grid_dates = column_dates(&bounds, tz);
 
@@ -613,7 +628,7 @@ pub fn assemble_month_combining(
         bar_events: Vec<UiEvent>,
         segments: Vec<Segment>,
     }
-    let mut row_work: Vec<RowWork> = (0..6)
+    let mut row_work: Vec<RowWork> = (0..num_rows)
         .map(|_| RowWork {
             day_events: vec![Vec::new(); 7],
             bar_events: Vec::new(),
@@ -621,7 +636,7 @@ pub fn assemble_month_combining(
         })
         .collect();
 
-    let grid_end_ms = bounds[42];
+    let grid_end_ms = bounds[total_days];
     for src in events {
         // A cancelled exception exists only to record that an
         // occurrence was deleted; see `assemble_days`.

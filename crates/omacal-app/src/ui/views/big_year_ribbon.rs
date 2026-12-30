@@ -86,7 +86,7 @@ impl Render for BigYearRibbon {
         let reserved_lanes: usize = if vp_h >= 924.0 { 3 } else { 2 };
         let radii = t.event_radii();
         let fill_alpha = (1.0 - t.event_transparency / 100.0) as f32;
-        let weekend_bg = with_alpha(t.muted, 0.08);
+        let weekend_bg = t.weekend_tint;
 
         let rows_el = ribbon.rows.iter().enumerate().map(|(ri, row)| {
             let max_lane = row

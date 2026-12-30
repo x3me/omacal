@@ -42,6 +42,7 @@ pub struct AllDayBandProps<'a> {
     pub expanded: bool,
     pub gutter_width_px: f32,
     pub day_starts: &'a [i64],
+    pub weekend_cols: &'a [bool],
     pub keyboard_cursor: Option<KeyboardCursor>,
     pub pending_queue: &'a PendingQueueState,
     pub tokens: &'a ThemeTokens,
@@ -349,6 +350,19 @@ pub fn render_all_day_band(props: AllDayBandProps<'_>) -> AnyElement {
                         .w(relative(track_width_pct / 100.0))
                         .ml(relative(track_ml_pct / 100.0))
                         .h(px(rows_height))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .flex_row()
+                                .children(props.weekend_cols.iter().map(|&is_wknd| {
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .when(is_wknd, |el| el.bg(Hsla::from(t.weekend_tint)))
+                                })),
+                        )
                         .children(chips)
                         .when(has_more_row, |el| {
                             el.child(

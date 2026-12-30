@@ -358,20 +358,39 @@ pub async fn get_month(
     let tz = display_tz(&state.pool);
     let week_start = settings::read_settings(&state.pool).await.week_start;
     let grid_start_ms = commands::month_grid_start_ms(year, month, &tz, week_start);
+    get_month_window(state, grid_start_ms, 6, year, month).await
+}
+
+pub async fn get_month_window(
+    state: &AppState,
+    grid_start_ms: i64,
+    num_rows: usize,
+    focus_year: i32,
+    focus_month: u32,
+) -> Result<commands::MonthPayload, String> {
+    let tz = display_tz(&state.pool);
+    let week_start = settings::read_settings(&state.pool).await.week_start;
+    let num_rows = num_rows.max(1);
     const DAY: i64 = 24 * 3_600_000;
     let events = omacal_store::events_in_window(
         &state.pool,
         grid_start_ms - DAY,
-        grid_start_ms + 43 * DAY,
+        grid_start_ms + (num_rows as i64 * 7 + 1) * DAY,
     )
     .await
     .map_err(|e| e.to_string())?;
     let events = settings::shown_events(&state.pool, events).await;
-    Ok(if settings::combine_identical_events(&state.pool).await {
-        commands::assemble_month_combining(&events, year, month, &tz, week_start, true)
-    } else {
-        commands::assemble_month(&events, year, month, &tz, week_start)
-    })
+    let combine = settings::combine_identical_events(&state.pool).await;
+    Ok(commands::assemble_month_rows_combining(
+        &events,
+        grid_start_ms,
+        num_rows,
+        focus_year,
+        focus_month,
+        &tz,
+        week_start,
+        combine,
+    ))
 }
 
 pub async fn get_year(

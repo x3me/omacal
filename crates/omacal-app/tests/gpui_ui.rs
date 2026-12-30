@@ -926,6 +926,29 @@ fn trackpad_horizontal_scroll_advances_forward_on_negative_dx(cx: &mut gpui::Tes
         "expected negative delta.x (swipe left) to advance calendar forward, got pan_before={pan_before} pan_after={pan_after}"
     );
 
+    // Small horizontal nudge (< 0.5 day) followed by TouchPhase::Ended must snap back to same day.
+    let pan_mid = vcx.read(|cx| store.read(cx).week_pan_days);
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: body_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(-20.0), px(0.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: body_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Ended,
+        source: gpui::ScrollSource::Pointer,
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| store.read(cx).week_pan_days),
+        pan_mid,
+        "expected sub-half-day horizontal scroll to snap back without advancing day"
+    );
+
     teardown_rt(vcx, &rt);
 }
 

@@ -94,6 +94,7 @@ pub struct ThemeTokens {
     pub hairline: Rgba,
     pub hour_rule: Rgba,
     pub today_tint: Rgba,
+    pub weekend_tint: Rgba,
 
     pub ink_on_light: Rgba,
     pub ink_on_dark: Rgba,
@@ -263,6 +264,11 @@ impl ThemeTokens {
             0.0
         };
         let calendar_canvas = with_alpha(bg, (1.0 - effective_bg_tr / 100.0) as f32);
+        let weekend_tint = if is_dark {
+            with_alpha(color_mix_srgb(text, bg, 8.0), calendar_canvas.a)
+        } else {
+            with_alpha(color_mix_srgb(text, bg, 5.0), calendar_canvas.a)
+        };
 
         let (
             event_tint_pct,
@@ -322,6 +328,7 @@ impl ThemeTokens {
             hairline,
             hour_rule,
             today_tint,
+            weekend_tint,
             ink_on_light,
             ink_on_dark,
             error: rgba_from_u8(0xe2, 0x56, 0x4a, 1.0),

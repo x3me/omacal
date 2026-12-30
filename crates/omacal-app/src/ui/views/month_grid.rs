@@ -6,7 +6,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, px, relative, App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
     Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
+    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
@@ -19,7 +19,9 @@ use crate::ui::logic::format::{weather_date_key_in, zoned_at};
 use crate::ui::logic::keyboardnav::cursor_names_event;
 use crate::ui::logic::taskchips::task_chips_in;
 use crate::ui::logic::weekwindow::{
-    can_scroll_edge, rotate_weekdays, row_week_in, wheel_page, PageAccumulator,
+    is_weekend_column, momentum_tail, pan_commit, rotate_weekdays, row_week_in, settle_target,
+    spring_at, spring_plan, velocity_of_at, PanSample, SettleOpts, FLICK_MIN_PX_PER_MS,
+    FLING_MIN_V,
 };
 use crate::ui::state::CalendarStore;
 use crate::ui::theme_gpui::{color_mix_srgb, parse_hex_rgba, with_alpha};
@@ -30,14 +32,25 @@ use super::{
 };
 
 const BAR_ROW_H: f32 = 17.0;
+const MONTH_PAN_LULL_MS: u64 = 120;
+const MONTH_MIN_ROW_H: f64 = 76.0;
 
 pub struct MonthGrid {
     store: Entity<CalendarStore>,
     focus_handle: FocusHandle,
-    scroll: ScrollHandle,
     scroll_bounds: Rc<Cell<Bounds<Pixels>>>,
     right_press: super::RightPressCell,
-    page_acc: PageAccumulator,
+    pan_rows: f64,
+    pan_active: bool,
+    pan_handed: i64,
+    pan_row_h: f64,
+    pan_samples: Vec<PanSample>,
+    pan_settling: bool,
+    pan_lull_gen: u64,
+    pan_tail_at: f64,
+    pan_tail_sign: f64,
+    pan_tail_abs: f64,
+    pan_touch_active: bool,
     epoch: Instant,
     _sub: Subscription,
 }
@@ -48,62 +61,236 @@ impl MonthGrid {
         Self {
             store,
             focus_handle: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
             scroll_bounds: Rc::new(Cell::new(Bounds::default())),
             right_press: Rc::new(Cell::new(None)),
-            page_acc: PageAccumulator::default(),
+            pan_rows: 0.0,
+            pan_active: false,
+            pan_handed: 0,
+            pan_row_h: 0.0,
+            pan_samples: Vec::new(),
+            pan_settling: false,
+            pan_lull_gen: 0,
+            pan_tail_at: 0.0,
+            pan_tail_sign: 0.0,
+            pan_tail_abs: 0.0,
+            pan_touch_active: false,
             epoch: Instant::now(),
             _sub: sub,
         }
     }
 
-    fn handle_wheel(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn needs_month_reload(store: &CalendarStore) -> bool {
+        let Some(m) = store.month.as_ref() else {
+            return true;
+        };
+        if m.rows.len() <= 6 {
+            return true;
+        }
+        let top_ms = store.month_visible_start_ms();
+        let Some(pos) = m
+            .rows
+            .iter()
+            .position(|r| r.cells.first().is_some_and(|c| c.start_ms == top_ms))
+        else {
+            return true;
+        };
+        pos < 2 || pos + 6 + 2 > m.rows.len()
+    }
+
+    fn settle_pan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pan_lull_gen += 1;
+        if self.pan_row_h <= 0.0 {
+            self.pan_rows = 0.0;
+            self.pan_active = false;
+            self.pan_handed = 0;
+            self.pan_settling = false;
+            cx.notify();
+            return;
+        }
+        let x = self.pan_handed as f64 + self.pan_rows;
+        let t_ms = self.epoch.elapsed().as_secs_f64() * 1000.0;
+        let v = velocity_of_at(&self.pan_samples, t_ms, 100.0);
+        self.pan_samples.clear();
+        self.pan_tail_at = t_ms;
+
+        let target = settle_target(
+            x,
+            v,
+            SettleOpts {
+                page: 6.0,
+                pager: false,
+                min_v: (FLICK_MIN_PX_PER_MS / self.pan_row_h).max(FLING_MIN_V),
+                strong_v: None,
+                strong_x: None,
+                tau: None,
+                align: None,
+            },
+        );
+        let plan = spring_plan(x, target, v);
+        let started = Instant::now();
+        self.pan_settling = true;
+        let gen = self.pan_lull_gen;
+        let entity = cx.entity();
+        schedule_month_pan_step(entity, plan, started, gen, window);
+    }
+
+    fn handle_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.touch_phase == gpui::TouchPhase::Started {
+            self.pan_touch_active = true;
+        } else if ev.touch_phase == gpui::TouchPhase::Ended {
+            self.pan_touch_active = false;
+        }
         if self.store.read(cx).has_overlays() {
             return;
         }
-        let dy = match ev.delta {
-            ScrollDelta::Pixels(p) => -(f32::from(p.y) as f64),
-            ScrollDelta::Lines(l) => -(f64::from(l.y) * 24.0),
+        let (dx, dy) = match ev.delta {
+            ScrollDelta::Pixels(p) => (f32::from(p.x) as f64, f32::from(p.y) as f64),
+            ScrollDelta::Lines(l) => (f64::from(l.x) * 24.0, f64::from(l.y) * 24.0),
         };
-        if dy.abs() < 0.5 {
-            return;
-        }
-        let scroll_top = (-f32::from(self.scroll.offset().y) as f64).max(0.0);
-        let max_off = f32::from(self.scroll.max_offset().y) as f64;
-        let client_h = f32::from(self.scroll_bounds.get().size.height) as f64;
-        let scroll_h = client_h + max_off.max(0.0);
-        if can_scroll_edge(scroll_top, scroll_h, client_h, dy > 0.0) {
-            self.page_acc.acc = 0.0;
-            return;
-        }
-        let now_ms = self.epoch.elapsed().as_secs_f64() * 1000.0;
-        let (next_acc, dir) = wheel_page(self.page_acc, dy, now_ms);
-        self.page_acc = next_acc;
-        if dir != 0 {
-            self.step_month(dir, cx);
-            cx.stop_propagation();
-        }
-    }
+        let vertical = dy.abs() >= dx.abs() && dy.abs() > 0.0;
+        let tracking = self.pan_active && !self.pan_settling;
+        let t_ms = self.epoch.elapsed().as_secs_f64() * 1000.0;
 
-    fn step_month(&self, dir: i8, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            let tz = s.tz();
-            let z = zoned_at(s.anchor_ms, &tz);
-            let total = i32::from(z.year()) * 12 + (i32::from(z.month()) - 1) + i32::from(dir);
-            let ny = total.div_euclid(12) as i16;
-            let nm = (total.rem_euclid(12) + 1) as i8;
-            if let Ok(first) = jiff::civil::Date::new(ny, nm, 1) {
-                let nd = z.day().min(first.days_in_month());
-                if let Ok(d) = jiff::civil::Date::new(ny, nm, nd) {
-                    if let Ok(nz) = d.at(0, 0, 0, 0).to_zoned(tz) {
-                        s.anchor_ms = nz.timestamp().as_millisecond();
-                    }
+        if self.pan_settling {
+            if ev.touch_phase != gpui::TouchPhase::Started
+                && (ev.touch_phase == gpui::TouchPhase::Ended
+                    || momentum_tail(self.pan_tail_sign, self.pan_tail_abs, self.pan_tail_at, dy, t_ms))
+            {
+                self.pan_tail_at = t_ms;
+                if dy != 0.0 {
+                    self.pan_tail_abs = dy.abs();
                 }
+                cx.stop_propagation();
+                return;
             }
-            s.load_active_view(cx);
+        }
+        if !vertical && !tracking {
+            return;
+        }
+        cx.stop_propagation();
+
+        if ev.touch_phase == gpui::TouchPhase::Ended && tracking {
+            self.pan_tail_at = t_ms;
+            if dy != 0.0 {
+                self.pan_tail_sign = dy.signum();
+                self.pan_tail_abs = dy.abs();
+            }
+            self.settle_pan(window, cx);
+            return;
+        }
+
+        if !tracking {
+            let vp_h = f32::from(self.scroll_bounds.get().size.height) as f64;
+            self.pan_row_h = (vp_h / 6.0).max(MONTH_MIN_ROW_H);
+            self.pan_settling = false;
+            self.pan_handed = 0;
+            self.pan_samples.clear();
+        }
+        if self.pan_row_h <= 1.0 {
+            return;
+        }
+
+        self.pan_active = true;
+        let delta_rows = dy / self.pan_row_h;
+        self.pan_tail_at = t_ms;
+        if dy != 0.0 {
+            self.pan_tail_sign = dy.signum();
+            self.pan_tail_abs = dy.abs();
+        }
+        self.pan_samples.push(PanSample {
+            t: t_ms,
+            days: delta_rows,
+        });
+        if self.pan_samples.len() > 12 {
+            self.pan_samples.remove(0);
+        }
+
+        self.pan_rows += delta_rows;
+        let (shift, rest) = pan_commit(self.pan_rows);
+        if shift != 0 {
+            self.pan_rows = rest;
+            self.pan_handed -= shift;
+            self.store.update(cx, |s, cx| {
+                s.pan_month_weeks(shift);
+                if Self::needs_month_reload(s) {
+                    s.load_active_view(cx);
+                }
+                cx.notify();
+            });
+        }
+
+        self.pan_lull_gen += 1;
+        if !self.pan_touch_active {
+            let gen = self.pan_lull_gen;
+            let entity = cx.entity();
+            cx.spawn_in(window, async move |_this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(MONTH_PAN_LULL_MS))
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    entity.update(cx, |grid, cx| {
+                        if grid.pan_active
+                            && !grid.pan_settling
+                            && !grid.pan_touch_active
+                            && grid.pan_lull_gen == gen
+                        {
+                            grid.settle_pan(window, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+}
+
+fn schedule_month_pan_step(
+    entity: Entity<MonthGrid>,
+    plan: crate::ui::logic::weekwindow::SpringPlan,
+    started: Instant,
+    gen: u64,
+    window: &mut Window,
+) {
+    window.on_next_frame(move |window, cx| {
+        let mut keep_going = false;
+        entity.update(cx, |grid, cx| {
+            if !grid.pan_settling || grid.pan_lull_gen != gen {
+                return;
+            }
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let s = spring_at(plan, elapsed_ms);
+            let (shift, rest) = pan_commit(s.x - grid.pan_handed as f64);
+            if shift != 0 {
+                grid.pan_handed -= shift;
+                grid.store.update(cx, |st, cx| {
+                    st.pan_month_weeks(shift);
+                    if MonthGrid::needs_month_reload(st) {
+                        st.load_active_view(cx);
+                    }
+                    cx.notify();
+                });
+            }
+            grid.pan_rows = rest;
+            if s.done {
+                grid.pan_rows = 0.0;
+                grid.pan_handed = 0;
+                grid.pan_settling = false;
+                grid.pan_active = false;
+                grid.store.update(cx, |st, cx| {
+                    if MonthGrid::needs_month_reload(st) {
+                        st.load_active_view(cx);
+                    }
+                });
+            } else {
+                keep_going = true;
+            }
             cx.notify();
         });
-    }
+        if keep_going {
+            schedule_month_pan_step(entity, plan, started, gen, window);
+        }
+    });
 }
 
 impl Focusable for MonthGrid {
@@ -115,7 +302,17 @@ impl Focusable for MonthGrid {
 impl Render for MonthGrid {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now_ms = crate::now_ms();
-        let (t, month_opt, week_start, show_week_numbers, tz, kbd_cursor, week_tasks) = {
+        let (
+            t,
+            month_opt,
+            week_start,
+            show_week_numbers,
+            tz,
+            kbd_cursor,
+            week_tasks,
+            visible_top_ms,
+            anchor_ms,
+        ) = {
             let s = self.store.read(cx);
             let tz = s.tz();
             (
@@ -130,6 +327,8 @@ impl Render for MonthGrid {
                     None
                 },
                 task_chips_in(&s.tasks, now_ms, &s.task_lists, &tz),
+                s.month_visible_start_ms(),
+                s.anchor_ms,
             )
         };
 
@@ -158,6 +357,39 @@ impl Render for MonthGrid {
         } else {
             color_mix_srgb(t.today_tint, t.bg, 90.0)
         };
+        let weekend_bg = t.weekend_tint;
+        let anchor_z = zoned_at(anchor_ms, &tz);
+        let (active_year, active_month) = (anchor_z.year(), anchor_z.month());
+
+        let vis_start = month
+            .rows
+            .iter()
+            .position(|r| r.cells.first().is_some_and(|c| c.start_ms == visible_top_ms))
+            .unwrap_or_else(|| {
+                if month.rows.len() > 6 {
+                    month.rows.len().saturating_sub(6) / 2
+                } else {
+                    0
+                }
+            });
+        let rendered_rows: &[crate::backend::commands::MonthRow] = if self.pan_active {
+            &month.rows
+        } else {
+            let end = (vis_start + 6).min(month.rows.len());
+            &month.rows[vis_start..end]
+        };
+        let vp_h = f32::from(self.scroll_bounds.get().size.height) as f64;
+        let row_h = if self.pan_row_h > 1.0 && self.pan_active {
+            self.pan_row_h
+        } else {
+            (vp_h / 6.0).max(MONTH_MIN_ROW_H)
+        };
+        let track_mt_px = if self.pan_active {
+            ((self.pan_rows - vis_start as f64) * row_h) as f32
+        } else {
+            0.0
+        };
+        let pan_active = self.pan_active;
 
         let head = div()
             .w_full()
@@ -165,18 +397,23 @@ impl Render for MonthGrid {
             .flex_row()
             .pb(px(6.0))
             .when(show_week_numbers, |el| el.child(div().w(px(28.0)).flex_none()))
-            .children(dow_labels.into_iter().map(|lbl| {
+            .children(dow_labels.into_iter().enumerate().map(|(ci, lbl)| {
+                let is_wknd = is_weekend_column(ci, week_start);
                 div()
                     .flex_1()
                     .text_center()
                     .text_size(t.scale.px(11.0))
-                    .text_color(Hsla::from(t.muted))
+                    .text_color(Hsla::from(if is_wknd {
+                        with_alpha(t.muted, 0.72)
+                    } else {
+                        with_alpha(t.text, 0.8)
+                    }))
                     .child(lbl)
             }));
 
         let scroll_cap = self.scroll_bounds.clone();
 
-        let rows_el = month.rows.iter().enumerate().map(|(ri, row)| {
+        let rows_el = rendered_rows.iter().enumerate().map(|(ri, row)| {
             let week_num = (show_week_numbers && !row.cells.is_empty())
                 .then(|| row_week_in(row.cells[0].start_ms, &tz));
 
@@ -199,6 +436,23 @@ impl Render for MonthGrid {
                     .w_full()
                     .h(px(bars_h))
                     .py(px(2.0))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_row()
+                            .children((0..7).map(|ci| {
+                                let is_wknd = is_weekend_column(ci, week_start);
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .when(ci > 0, |el| {
+                                        el.border_l_1().border_color(Hsla::from(t.hairline))
+                                    })
+                                    .when(is_wknd, |el| el.bg(Hsla::from(weekend_bg)))
+                            })),
+                    )
                     .children(row.bars.iter().enumerate().filter_map(|(bi, lane)| {
                         let ev = row.bar_events.get(lane.idx)?;
                         let cal_rgba = parse_hex_rgba(&ev.color, t.accent);
@@ -454,8 +708,11 @@ impl Render for MonthGrid {
 
             let cells_el = row.cells.iter().enumerate().map(|(ci, cell)| {
                 let is_today = cell.start_ms == today_start;
+                let is_wknd = is_weekend_column(ci, week_start);
                 let is_kbd_day = kbd_cursor.is_some_and(|c| c.day_start_ms == cell.start_ms);
-                let day_num = zoned_at(cell.start_ms, &tz).day();
+                let cell_z = zoned_at(cell.start_ms, &tz);
+                let in_month = cell_z.year() == active_year && cell_z.month() == active_month;
+                let day_num = cell_z.day();
                 let date_key = weather_date_key_in(cell.start_ms, &tz);
 
                 let mut day_tasks = week_tasks.row.get(&date_key).cloned().unwrap_or_default();
@@ -482,6 +739,7 @@ impl Render for MonthGrid {
                     .flex_col()
                     .gap(px(1.0))
                     .when(ci > 0, |el| el.border_l_1().border_color(Hsla::from(t.hairline)))
+                    .when(is_wknd && !is_today, |el| el.bg(Hsla::from(weekend_bg)))
                     .when(is_today, |el| el.bg(Hsla::from(today_bg)).rounded(px(6.0)))
                     .when(is_kbd_day, |el| {
                         el.border_1()
@@ -509,10 +767,10 @@ impl Render for MonthGrid {
                                     .text_color(Hsla::from(t.on_accent))
                                     .font_weight(FontWeight::SEMIBOLD)
                             })
-                            .when(!is_today && cell.in_month, |el| {
+                            .when(!is_today && in_month, |el| {
                                 el.text_color(Hsla::from(t.text))
                             })
-                            .when(!is_today && !cell.in_month, |el| {
+                            .when(!is_today && !in_month, |el| {
                                 el.text_color(Hsla::from(t.muted)).opacity(0.6)
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -740,8 +998,8 @@ impl Render for MonthGrid {
             });
 
             div()
-                .flex_1()
-                .min_h(px(76.0))
+                .when(pan_active, |el| el.h(px(row_h as f32)).flex_none())
+                .when(!pan_active, |el| el.flex_1().min_h(px(76.0)))
                 .w_full()
                 .flex()
                 .flex_row()
@@ -784,8 +1042,7 @@ impl Render for MonthGrid {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
+                    .overflow_hidden()
                     .child(
                         div().absolute().inset_0().child(canvas(
                             move |b, _, _| scroll_cap.set(b),
@@ -795,7 +1052,8 @@ impl Render for MonthGrid {
                     .child(
                         div()
                             .w_full()
-                            .min_h_full()
+                            .when(!pan_active, |el| el.h_full())
+                            .when(pan_active, |el| el.mt(px(track_mt_px)))
                             .flex()
                             .flex_col()
                             .children(rows_el),

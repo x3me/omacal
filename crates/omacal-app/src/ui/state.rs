@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::Context;
@@ -369,6 +370,7 @@ pub struct CalendarStore {
     pub view: View,
     pub anchor_ms: i64,
     pub week_pan_days: i64,
+    pub month_top_ms: Option<i64>,
     pub year_num: i32,
     pub big_year_num: i32,
     pub reveal_now_request: u64,
@@ -402,6 +404,7 @@ pub struct CalendarStore {
     pub week: Option<WeekPayload>,
     pub month: Option<MonthPayload>,
     pub year: Option<YearPayload>,
+    pub year_cache: HashMap<i32, YearPayload>,
     pub big_year: Option<BigYearPayload>,
     pub tasks: Vec<TaskVm>,
     pub task_lists: Vec<TaskListVm>,
@@ -458,7 +461,7 @@ pub struct CalendarStore {
 pub(crate) enum ViewLoadPayload {
     Week(WeekPayload),
     Month(MonthPayload),
-    Year(YearPayload),
+    YearWindow { center: i32, years: Vec<YearPayload> },
     BigYear(BigYearPayload),
 }
 
@@ -483,6 +486,7 @@ impl CalendarStore {
             view: View::Week,
             anchor_ms: today_start,
             week_pan_days: 0,
+            month_top_ms: None,
             year_num: now_year,
             big_year_num: now_year,
             reveal_now_request: 0,
@@ -512,6 +516,7 @@ impl CalendarStore {
             week: None,
             month: None,
             year: None,
+            year_cache: HashMap::new(),
             big_year: None,
             tasks: Vec::new(),
             task_lists: Vec::new(),
@@ -601,6 +606,43 @@ impl CalendarStore {
         }
     }
 
+    pub fn month_visible_start_ms(&self) -> i64 {
+        if let Some(top) = self.month_top_ms {
+            return top;
+        }
+        let tz = self.tz();
+        let z = super::logic::format::zoned_at(self.anchor_ms, &tz);
+        let first_ms = jiff::civil::Date::new(z.year(), z.month(), 1)
+            .ok()
+            .and_then(|d| d.at(0, 0, 0, 0).to_zoned(tz.clone()).ok())
+            .map_or(self.anchor_ms, |t| t.timestamp().as_millisecond());
+        start_of_week_in(first_ms, self.week_start, &tz)
+    }
+
+    pub fn pan_month_weeks(&mut self, weeks: i64) {
+        if weeks == 0 {
+            return;
+        }
+        let tz = self.tz();
+        let cur_top = self.month_visible_start_ms();
+        let next_top = step_days_in(cur_top, weeks * 7, false, &tz);
+        self.month_top_ms = Some(next_top);
+        // Day 20 of the 42-day visible window always lands in the majority month.
+        self.anchor_ms = step_days_in(next_top, 20, false, &tz);
+    }
+
+    pub fn pan_year(&mut self, delta: i32) -> bool {
+        let next = (self.year_num + delta).clamp(YEAR_MIN, YEAR_MAX);
+        if next == self.year_num {
+            return false;
+        }
+        self.year_num = next;
+        if let Some(cached) = self.year_cache.get(&next).cloned() {
+            self.year = Some(cached);
+        }
+        true
+    }
+
     pub fn effective_month(&self) -> Option<MonthPayload> {
         let m = self.month.as_ref()?;
         let changes = self.pending_queue.changes();
@@ -609,6 +651,22 @@ impl CalendarStore {
         } else {
             Some(overlay_month_in(m, &changes, &self.tz()))
         }
+    }
+
+    pub fn effective_visible_month(&self) -> Option<MonthPayload> {
+        let mut m = self.effective_month()?;
+        if m.rows.len() <= 6 {
+            return Some(m);
+        }
+        let top_ms = self.month_visible_start_ms();
+        let start = m
+            .rows
+            .iter()
+            .position(|r| r.cells.first().is_some_and(|c| c.start_ms == top_ms))
+            .unwrap_or_else(|| m.rows.len().saturating_sub(6) / 2);
+        let end = (start + 6).min(m.rows.len());
+        m.rows = m.rows[start..end].to_vec();
+        Some(m)
     }
 
     pub fn effective_big_year(&self) -> Option<BigYearPayload> {
@@ -627,6 +685,9 @@ impl CalendarStore {
             self.year_num = (super::logic::format::zoned_at(self.anchor_ms, &tz).year() as i32)
                 .clamp(YEAR_MIN, YEAR_MAX);
         }
+        if next == View::Month && self.view != View::Month {
+            self.month_top_ms = None;
+        }
         self.view = next;
         self.view_load_seq = self.view_load_seq.wrapping_add(1);
     }
@@ -638,6 +699,7 @@ impl CalendarStore {
         self.tracked_today_ms = today;
         self.anchor_ms = today;
         self.week_pan_days = 0;
+        self.month_top_ms = None;
         self.year_num = (super::logic::format::zoned_at(today, &tz).year() as i32)
             .clamp(YEAR_MIN, YEAR_MAX);
         self.big_year_num = self.year_num;
@@ -918,6 +980,7 @@ impl CalendarStore {
         let view = self.view;
         let anchor_ms = self.anchor_ms;
         let panned_week_start_ms = self.panned_week_start_ms();
+        let month_visible_start_ms = self.month_visible_start_ms();
         let week_starts_today = self.week_starts_today;
         let week_view_days = self.week_view_days;
         let year_num = self.year_num;
@@ -948,14 +1011,38 @@ impl CalendarStore {
                             }
                         }
                         View::Month => {
+                            const MONTH_PAD_WEEKS: i64 = 6;
                             let z = super::logic::format::zoned_at(anchor_ms, &tz);
-                            crate::get_month(&state, z.year() as i32, z.month() as u32)
-                                .await
-                                .map(ViewLoadPayload::Month)
-                        }
-                        View::Year => crate::get_year(&state, year_num)
+                            let fetch_start =
+                                step_days_in(month_visible_start_ms, -MONTH_PAD_WEEKS * 7, false, &tz);
+                            let total_rows = 6 + (MONTH_PAD_WEEKS as usize) * 2;
+                            crate::get_month_window(
+                                &state,
+                                fetch_start,
+                                total_rows,
+                                z.year() as i32,
+                                z.month() as u32,
+                            )
                             .await
-                            .map(ViewLoadPayload::Year),
+                            .map(ViewLoadPayload::Month)
+                        }
+                        View::Year => {
+                            let mut targets = Vec::with_capacity(3);
+                            for offset in [-1, 0, 1] {
+                                let y = (year_num + offset).clamp(YEAR_MIN, YEAR_MAX);
+                                if !targets.contains(&y) {
+                                    targets.push(y);
+                                }
+                            }
+                            let mut years = Vec::with_capacity(targets.len());
+                            for y in targets {
+                                years.push(crate::get_year(&state, y).await?);
+                            }
+                            Ok(ViewLoadPayload::YearWindow {
+                                center: year_num,
+                                years,
+                            })
+                        }
                         View::BigYear => crate::get_big_year(&state, big_year_num)
                             .await
                             .map(ViewLoadPayload::BigYear),
@@ -995,8 +1082,12 @@ impl CalendarStore {
                 self.pending_queue.reconcile(cp_pending);
                 self.pending_responses.reconcile(cp_resp);
             }
-            Ok(ViewLoadPayload::Year(y)) => {
-                self.year = Some(y);
+            Ok(ViewLoadPayload::YearWindow { center, years }) => {
+                for y in years {
+                    self.year_cache.insert(y.year, y);
+                }
+                self.year_cache.retain(|&y, _| (y - center).abs() <= 3);
+                self.year = self.year_cache.get(&center).cloned();
                 self.error = None;
             }
             Ok(ViewLoadPayload::BigYear(by)) => {

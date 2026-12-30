@@ -126,7 +126,7 @@ impl Filmstrip {
                 days_from_week(&sliced)
             }
             View::Month => s
-                .effective_month()
+                .effective_visible_month()
                 .map(|m| days_from_month(&m))
                 .unwrap_or_default(),
             View::Year | View::BigYear => Vec::new(),

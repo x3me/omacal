@@ -35,10 +35,11 @@ use crate::ui::logic::format::{
 use crate::ui::logic::keyboardnav::cursor_names_event;
 use crate::ui::logic::taskchips::{task_chips_in, TaskChip};
 use crate::ui::logic::weekwindow::{
-    decay_step, filter_weekends_in, momentum_begun, pack_band_lanes, page_target, pan_commit,
-    resist, settle_target, skip_weekend_start_in, slice_week, spring_at, spring_plan,
-    velocity_of, visible_index, DecayRun, PanSample, SettleOpts, BAND_ROWS, FLING_MIN_V,
-    NO_DECAY, RESIST_PX_PER_MS, STRONG_SWIPE_MIN_PX, STRONG_SWIPE_PX_PER_MS,
+    decay_step, filter_weekends_in, momentum_begun, momentum_tail, pack_band_lanes, page_target,
+    pan_commit, resist, settle_target, skip_weekend_start_in, slice_week, spring_at, spring_plan,
+    velocity_of, velocity_of_at, visible_index, DecayRun, PanSample, SettleOpts, BAND_ROWS,
+    FLICK_MIN_PX_PER_MS, FLING_MIN_V, NO_DECAY, RESIST_PX_PER_MS, STRONG_SWIPE_MIN_PX,
+    STRONG_SWIPE_PX_PER_MS,
 };
 use crate::ui::state::CalendarStore;
 use crate::ui::theme_gpui::{color_mix_srgb, parse_hex_rgba, with_alpha};
@@ -208,6 +209,10 @@ pub struct WeekGrid {
     pan_lanes: Vec<Lane>,
     pan_hidden: Vec<usize>,
     pan_epoch: Instant,
+    pan_tail_at: f64,
+    pan_tail_sign: f64,
+    pan_tail_abs: f64,
+    pan_touch_active: bool,
 
     bench_paint_slot: Option<Rc<Cell<(u64, Instant)>>>,
 
@@ -266,6 +271,10 @@ impl WeekGrid {
             pan_lanes: Vec::new(),
             pan_hidden: Vec::new(),
             pan_epoch: Instant::now(),
+            pan_tail_at: 0.0,
+            pan_tail_sign: 0.0,
+            pan_tail_abs: 0.0,
+            pan_touch_active: false,
             bench_paint_slot: None,
             _sub: sub,
         }
@@ -491,12 +500,14 @@ impl WeekGrid {
             return;
         }
         let x = self.pan_handed as f64 + self.pan_days;
-        let now_v = velocity_of(&self.pan_samples, 100.0);
+        let t_ms = self.pan_epoch.elapsed().as_secs_f64() * 1000.0;
+        let now_v = velocity_of_at(&self.pan_samples, t_ms, 100.0);
         let v = match lift_v {
             Some(lv) if lv.abs() > now_v.abs() => now_v.signum() * lv.abs(),
             _ => now_v,
         };
         self.pan_samples.clear();
+        self.pan_tail_at = t_ms;
 
         let per_px = PAN_GAIN / self.pan_col_width;
         let target = settle_target(
@@ -505,7 +516,7 @@ impl WeekGrid {
             SettleOpts {
                 page: visible.max(1) as f64,
                 pager: false,
-                min_v: FLING_MIN_V,
+                min_v: (FLICK_MIN_PX_PER_MS * per_px).max(FLING_MIN_V),
                 strong_v: Some(STRONG_SWIPE_PX_PER_MS * per_px),
                 strong_x: Some(STRONG_SWIPE_MIN_PX * per_px),
                 tau: None,
@@ -521,6 +532,11 @@ impl WeekGrid {
     }
 
     fn handle_pan_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.touch_phase == gpui::TouchPhase::Started {
+            self.pan_touch_active = true;
+        } else if ev.touch_phase == gpui::TouchPhase::Ended {
+            self.pan_touch_active = false;
+        }
         if ev.modifiers.secondary(cx) {
             return;
         }
@@ -530,6 +546,20 @@ impl WeekGrid {
         };
         let sideways = dx.abs() > dy.abs();
         let tracking = self.pan_active && !self.pan_settling;
+        let t_ms = self.pan_epoch.elapsed().as_secs_f64() * 1000.0;
+        if self.pan_settling {
+            if ev.touch_phase != gpui::TouchPhase::Started
+                && (ev.touch_phase == gpui::TouchPhase::Ended
+                    || momentum_tail(self.pan_tail_sign, self.pan_tail_abs, self.pan_tail_at, dx, t_ms))
+            {
+                self.pan_tail_at = t_ms;
+                if dx != 0.0 {
+                    self.pan_tail_abs = dx.abs();
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !sideways && !tracking {
             return;
         }
@@ -553,6 +583,16 @@ impl WeekGrid {
             (visible, align, is_day)
         };
         let _ = is_day;
+
+        if ev.touch_phase == gpui::TouchPhase::Ended && tracking {
+            self.pan_tail_at = t_ms;
+            if dx != 0.0 {
+                self.pan_tail_sign = dx.signum();
+                self.pan_tail_abs = dx.abs();
+            }
+            self.settle_pan(visible, None, window, cx);
+            return;
+        }
 
         if !tracking {
             let col_w = self
@@ -610,7 +650,11 @@ impl WeekGrid {
         self.pan_active = true;
 
         let mut days = (dx * PAN_GAIN) / self.pan_col_width;
-        let t_ms = self.pan_epoch.elapsed().as_secs_f64() * 1000.0;
+        self.pan_tail_at = t_ms;
+        if dx != 0.0 {
+            self.pan_tail_sign = dx.signum();
+            self.pan_tail_abs = dx.abs();
+        }
         self.pan_samples.push(PanSample { t: t_ms, days });
         if self.pan_samples.len() > 12 {
             self.pan_samples.remove(0);
@@ -645,27 +689,33 @@ impl WeekGrid {
         let per_px = PAN_GAIN / self.pan_col_width;
         let strong = self.pan_run_peak_v >= STRONG_SWIPE_PX_PER_MS * per_px
             && (self.pan_handed as f64 + self.pan_days).abs() >= STRONG_SWIPE_MIN_PX * per_px;
-        if momentum_begun(self.pan_decay) && strong {
+        if !self.pan_touch_active && momentum_begun(self.pan_decay) && strong {
             self.settle_pan(visible, Some(self.pan_run_peak_v), window, cx);
             return;
         }
 
         self.pan_lull_gen += 1;
-        let gen = self.pan_lull_gen;
-        let entity = cx.entity();
-        cx.spawn_in(window, async move |_this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(PAN_LULL_MS))
-                .await;
-            let _ = cx.update(|window, cx| {
-                entity.update(cx, |grid, cx| {
-                    if grid.pan_active && !grid.pan_settling && grid.pan_lull_gen == gen {
-                        grid.settle_pan(visible, None, window, cx);
-                    }
+        if !self.pan_touch_active {
+            let gen = self.pan_lull_gen;
+            let entity = cx.entity();
+            cx.spawn_in(window, async move |_this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(PAN_LULL_MS))
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    entity.update(cx, |grid, cx| {
+                        if grid.pan_active
+                            && !grid.pan_settling
+                            && !grid.pan_touch_active
+                            && grid.pan_lull_gen == gen
+                        {
+                            grid.settle_pan(visible, None, window, cx);
+                        }
+                    });
                 });
-            });
-        })
-        .detach();
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -1603,6 +1653,10 @@ impl Render for WeekGrid {
                                 };
                                 let day_num = z.day();
                                 let is_today = d.start_ms == today_start;
+                                let is_weekend = matches!(
+                                    z.weekday(),
+                                    jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday
+                                );
                                 let is_kbd = kbd_cursor.is_some_and(|c| c.day_start_ms == d.start_ms);
                                 let date_key = weather_date_key_in(d.start_ms, &tz);
                                 let wx = wx_map.get(&date_key).cloned();
@@ -1649,8 +1703,14 @@ impl Render for WeekGrid {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                             })
                                             .when(!is_today && !is_kbd, |el| {
-                                                el.text_color(Hsla::from(t.text))
-                                                    .font_weight(FontWeight::MEDIUM)
+                                                el.text_color(Hsla::from(
+                                                    if !is_day_view && is_weekend {
+                                                        t.muted
+                                                    } else {
+                                                        t.text
+                                                    },
+                                                ))
+                                                .font_weight(FontWeight::MEDIUM)
                                             })
                                             .child(SharedString::from(format!("{day_num}"))),
                                     )
@@ -1988,6 +2048,17 @@ impl Render for WeekGrid {
 
         // --- All-Day Band ---
         let day_starts: Vec<i64> = rendered_days.iter().map(|d| d.start_ms).collect();
+        let weekend_cols: Vec<bool> = rendered_days
+            .iter()
+            .map(|d| {
+                !is_day_view
+                    && d.start_ms != today_start
+                    && matches!(
+                        zoned_at(d.start_ms, &tz).weekday(),
+                        jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday
+                    )
+            })
+            .collect();
         let store_band_open = self.store.clone();
         let store_band_edit = self.store.clone();
         let entity_band_expand = cx.entity();
@@ -2035,6 +2106,7 @@ impl Render for WeekGrid {
             expanded: self.band_expanded,
             gutter_width_px,
             day_starts: &day_starts,
+            weekend_cols: &weekend_cols,
             keyboard_cursor: kbd_cursor,
             pending_queue: &self.store.read(cx).pending_queue,
             tokens: &t,
@@ -2657,6 +2729,10 @@ impl Render for WeekGrid {
             let tz_click = tz.clone();
             let tz_rup = tz.clone();
 
+            let is_weekend = matches!(
+                zoned_at(day.start_ms, &tz).weekday(),
+                jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday
+            );
             let now_top_px = is_today.then(|| {
                 let frac = ((now_ms - day.start_ms) as f64 / day_span_ms).clamp(0.0, 1.0);
                 (frac * f64::from(col_h)) as f32
@@ -2675,6 +2751,9 @@ impl Render for WeekGrid {
                         .w_full()
                         .h(px(col_h))
                         .top(px(col_top))
+                        .when(!is_day_view && is_weekend && !is_today, |el| {
+                            el.bg(Hsla::from(t.weekend_tint))
+                        })
                         .when(is_today, |el| {
                             el.bg(Hsla::from(t.today_tint)).rounded(px(6.0))
                         })
