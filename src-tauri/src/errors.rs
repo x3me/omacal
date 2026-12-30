@@ -450,9 +450,29 @@ mod tests {
             .with_writer(move || sink.clone())
             .with_max_level(tracing::Level::WARN)
             .finish();
+        // While only one subscriber is alive, `tracing` asks the thread that
+        // reaches a line first whether anyone wants it, and keeps the answer.
+        // With two it asks every subscriber, whichever thread gets there.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         tracing::subscriber::with_default(subscriber, body);
         let out = buf.lock().expect("log sink poisoned").clone();
         String::from_utf8(out).expect("log output is utf-8")
+    }
+
+    /// Tests share one process, and `tracing` remembers for each log line
+    /// whether anyone listens. A line first reached from another thread was
+    /// remembered as "nobody", so [`logged`] came back empty: now and then the
+    /// test below failed that way.
+    #[test]
+    fn a_line_another_thread_reached_first_is_still_captured() {
+        fn line() {
+            tracing::warn!("a line two tests share");
+        }
+        let log = logged(|| {
+            std::thread::spawn(line).join().unwrap();
+            line();
+        });
+        assert_eq!(log.matches("a line two tests share").count(), 1, "log was: {log}");
     }
 
     /// **[`OPAQUE`] sends the user to the log, so the log must have the
