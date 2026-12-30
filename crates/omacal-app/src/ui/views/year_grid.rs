@@ -416,9 +416,7 @@ impl YearGrid {
                                             .text_color(Hsla::from(t.on_accent))
                                             .font_weight(FontWeight::SEMIBOLD)
                                     })
-                                    .when(!is_today, |el| {
-                                        el.hover(|s| s.bg(Hsla::from(t.surface)))
-                                    })
+                                    .when(!is_today, |el| el.hover(|s| s.bg(Hsla::from(t.surface))))
                                     .on_click(move |_, _, cx| {
                                         handle_day_pick(&store_pick, d_ms, cx);
                                     })
@@ -614,7 +612,12 @@ impl Render for YearGrid {
                     continue;
                 }
                 let payload = if offset == 0 {
-                    Some(year_cache.get(&target_y).cloned().unwrap_or_else(|| year.clone()))
+                    Some(
+                        year_cache
+                            .get(&target_y)
+                            .cloned()
+                            .unwrap_or_else(|| year.clone()),
+                    )
                 } else {
                     year_cache.get(&target_y).cloned()
                 };

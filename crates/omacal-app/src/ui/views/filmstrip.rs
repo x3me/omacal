@@ -16,8 +16,8 @@ use crate::ui::logic::drag::{began_drag, Rect, DRAG_THRESHOLD_PX};
 use crate::ui::logic::eventform::{is_free, is_private, is_unsaved};
 use crate::ui::logic::filmstrip::{days_from_month, days_from_week, ListDay};
 use crate::ui::logic::format::{
-    format_clock_in, format_temp, short_month, short_weekday, weather_by_date,
-    weather_date_key_in, weather_freshness, zoned_at,
+    format_clock_in, format_temp, short_month, short_weekday, weather_by_date, weather_date_key_in,
+    weather_freshness, zoned_at,
 };
 use crate::ui::logic::keyboardnav::cursor_names_event;
 use crate::ui::logic::location::{location_label, meeting_url};
@@ -267,7 +267,12 @@ impl Render for Filmstrip {
                             .text_color(Hsla::from(t.accent))
                             .child(SharedString::from(lbl)),
                     )
-                    .child(div().flex_1().border_t_2().border_color(Hsla::from(t.accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .border_t_2()
+                            .border_color(Hsla::from(t.accent)),
+                    )
             };
 
             let mut list_items = Vec::new();
@@ -286,9 +291,13 @@ impl Render for Filmstrip {
                 let combined = ev.copies.len() > 1;
                 let unsaved = is_unsaved(&ev);
                 let pending = unsaved
-                    || self.store.read(cx).pending_queue.is_pending(ev.id, ev.start_ms);
-                let kbd_ev = kbd_cursor
-                    .is_some_and(|cur| cursor_names_event(cur, day.start_ms, &ev));
+                    || self
+                        .store
+                        .read(cx)
+                        .pending_queue
+                        .is_pending(ev.id, ev.start_ms);
+                let kbd_ev =
+                    kbd_cursor.is_some_and(|cur| cursor_names_event(cur, day.start_ms, &ev));
 
                 let when_str = if ev.is_all_day {
                     "All day".to_string()
@@ -312,8 +321,7 @@ impl Render for Filmstrip {
                             .or_else(|| meeting_url(ev.location.as_deref()))
                     })
                     .flatten();
-                let copy_colors: Vec<String> =
-                    ev.copies.iter().map(|c| c.color.clone()).collect();
+                let copy_colors: Vec<String> = ev.copies.iter().map(|c| c.color.clone()).collect();
 
                 let bounds_cell = Rc::new(Cell::new(Bounds::default()));
                 let bounds_cap = bounds_cell.clone();
@@ -351,10 +359,12 @@ impl Render for Filmstrip {
                     .when(kbd_ev, |el| {
                         el.border_2().border_color(Hsla::from(t.accent))
                     })
-                    .child(div().absolute().inset_0().child(canvas(
-                        move |b, _, _| bounds_cap.set(b),
-                        |_, _, _, _| {},
-                    )))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(canvas(move |b, _, _| bounds_cap.set(b), |_, _, _, _| {})),
+                    )
                     // Spine (2px solid, or hollow 1px + 1px for Free)
                     .child(if free {
                         div()
@@ -556,7 +566,9 @@ impl Render for Filmstrip {
                 .w_full()
                 .pt(px(6.0))
                 .pb(px(8.0))
-                .when(di > 0, |el| el.border_t_1().border_color(Hsla::from(t.hairline)))
+                .when(di > 0, |el| {
+                    el.border_t_1().border_color(Hsla::from(t.hairline))
+                })
                 .when(is_kbd_day, |el| {
                     el.pl(px(6.0))
                         .border_l_2()
@@ -625,10 +637,10 @@ impl Render for Filmstrip {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(
-                div().absolute().inset_0().child(canvas(
-                    move |b, _, _| scroll_cap.set(b),
-                    |_, _, _, _| {},
-                )),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(canvas(move |b, _, _| scroll_cap.set(b), |_, _, _, _| {})),
             )
             .child(div().w_full().flex().flex_col().children(sections))
             .into_any_element()

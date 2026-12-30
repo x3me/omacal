@@ -15,7 +15,9 @@ use crate::backend::combined::EventCopy;
 use crate::backend::commands::UiEvent;
 use crate::backend::settings::TimeFormat;
 use crate::ui::components::LockGlyph;
-use crate::ui::logic::drag::{began_drag, has_resize_edges, Rect, DRAG_THRESHOLD_PX, RESIZE_EDGE_PX};
+use crate::ui::logic::drag::{
+    began_drag, has_resize_edges, Rect, DRAG_THRESHOLD_PX, RESIZE_EDGE_PX,
+};
 use crate::ui::logic::eventform::{is_free, is_private, is_unsaved, ColorSegment};
 use crate::ui::logic::format::{format_clock_in, second_clock_in};
 use crate::ui::logic::location::location_label;
@@ -182,8 +184,7 @@ pub fn render_event_block(props: EventBlockProps<'_>) -> AnyElement {
         placed.top * props.col_height_px + 1.0
     };
     let height_px = if let Some(p) = props.preview {
-        ((f64::from(placed.height) + p.height_delta_pct / 100.0) as f32 * props.col_height_px
-            - 2.0)
+        ((f64::from(placed.height) + p.height_delta_pct / 100.0) as f32 * props.col_height_px - 2.0)
             .max(4.0)
     } else {
         (placed.height * props.col_height_px - 2.0).max(4.0)
@@ -331,9 +332,7 @@ pub fn render_event_block(props: EventBlockProps<'_>) -> AnyElement {
 
     let mut card = div()
         .id(props.id.clone())
-        .when_some(props.debug_tag.clone(), |el, tag| {
-            el.debug_selector(|| tag)
-        })
+        .when_some(props.debug_tag.clone(), |el, tag| el.debug_selector(|| tag))
         .relative()
         .size_full()
         .overflow_hidden()
@@ -377,19 +376,15 @@ pub fn render_event_block(props: EventBlockProps<'_>) -> AnyElement {
                 inset: false,
             }])
         })
-        .when(!is_preview && (!active_hover || pending) && !props.create_mode, |el| {
-            el.cursor_pointer()
-        })
-        // Capture real window bounds for PopoverAnchor & resize edge hit-testing
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .child(canvas(
-                    move |bounds, _w, _cx| bounds_capture.set(bounds),
-                    |_, _, _, _| {},
-                )),
+        .when(
+            !is_preview && (!active_hover || pending) && !props.create_mode,
+            |el| el.cursor_pointer(),
         )
+        // Capture real window bounds for PopoverAnchor & resize edge hit-testing
+        .child(div().absolute().inset_0().child(canvas(
+            move |bounds, _w, _cx| bounds_capture.set(bounds),
+            |_, _, _, _| {},
+        )))
         // Left spine: solid (`event_spine_width`) or hollow double stroke (`free`)
         .when(!show_copies, |el| {
             if free {
@@ -612,10 +607,13 @@ pub fn render_event_block(props: EventBlockProps<'_>) -> AnyElement {
                 );
                 cb_open(ev_open.clone(), rect, window, cx);
             })
-            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _window, cx| {
-                cx.stop_propagation();
-                right_press_down.set(Some(ev.position));
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                move |ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    right_press_down.set(Some(ev.position));
+                },
+            )
             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, window, cx| {
                 cx.stop_propagation();
                 let start = right_press_up.take();

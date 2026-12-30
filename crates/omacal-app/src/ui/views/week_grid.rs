@@ -6,9 +6,9 @@ use std::time::Instant;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, px, relative, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use jiff::tz::TimeZone;
 use omacal_core::{Lane, Placed};
@@ -28,7 +28,7 @@ use crate::ui::logic::eventform::{
 };
 use crate::ui::logic::filmstrip::NOW_VIEWPORT_FRACTION;
 use crate::ui::logic::format::{
-    format_clock_in, format_temp, gutter_label, offerable_calendar_id, calendar_color,
+    calendar_color, format_clock_in, format_temp, gutter_label, offerable_calendar_id,
     weather_by_date, weather_date_key_in, weather_freshness, zone_abbrev, zone_gutter_label,
     zoned_at,
 };
@@ -49,9 +49,9 @@ use super::event_block::{
     render_event_block, EventBlockCallbacks, EventBlockProps, EventDragPreview,
 };
 use super::{
-    active_form_ghost, handle_day_pick, local_day_start_ms, move_occurrence,
-    open_new_all_day_over, open_new_event_at, open_occurrence, open_weather_popover,
-    rect_from_bounds_or, update_form_draft_span,
+    active_form_ghost, handle_day_pick, local_day_start_ms, move_occurrence, open_new_all_day_over,
+    open_new_event_at, open_occurrence, open_weather_popover, rect_from_bounds_or,
+    update_form_draft_span,
 };
 
 const TASK_ROW_CAP: usize = 3;
@@ -288,7 +288,8 @@ impl WeekGrid {
         } else {
             cur_y
         };
-        self.body_scroll.set_offset(gpui::point(px(0.0), px(next_y)));
+        self.body_scroll
+            .set_offset(gpui::point(px(0.0), px(next_y)));
         cx.notify();
         (next_y, max_down)
     }
@@ -411,7 +412,8 @@ impl WeekGrid {
         } else if !hide_weekends || is_day_view {
             visible_days.unwrap_or(filtered.days.len())
         } else {
-            let raw_vis = visible_index(&week.days, eff_start.unwrap_or(fallback_start)).unwrap_or(0);
+            let raw_vis =
+                visible_index(&week.days, eff_start.unwrap_or(fallback_start)).unwrap_or(0);
             let raw_cnt = visible_days.unwrap_or(week.days.len());
             week.days
                 .iter()
@@ -471,7 +473,13 @@ impl WeekGrid {
         }
     }
 
-    fn slot_at(&self, day: &DayColumn, click_y: Pixels, col_bounds: Bounds<Pixels>, tz: &TimeZone) -> i64 {
+    fn slot_at(
+        &self,
+        day: &DayColumn,
+        click_y: Pixels,
+        col_bounds: Bounds<Pixels>,
+        tz: &TimeZone,
+    ) -> i64 {
         let top = f32::from(col_bounds.origin.y) as f64;
         let h = (f32::from(col_bounds.size.height) as f64).max(1.0);
         let frac = (((f32::from(click_y) as f64) - top) / h).clamp(0.0, 1.0);
@@ -485,7 +493,13 @@ impl WeekGrid {
             .map_or(ms, |t| t.timestamp().as_millisecond())
     }
 
-    fn settle_pan(&mut self, visible: usize, lift_v: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
+    fn settle_pan(
+        &mut self,
+        visible: usize,
+        lift_v: Option<f64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pan_lull_gen += 1;
         if self.pan_col_width <= 0.0 {
             self.pan_days = 0.0;
@@ -546,7 +560,13 @@ impl WeekGrid {
         if self.pan_settling {
             if ev.touch_phase != gpui::TouchPhase::Started
                 && (ev.touch_phase == gpui::TouchPhase::Ended
-                    || momentum_tail(self.pan_tail_sign, self.pan_tail_abs, self.pan_tail_at, dx, t_ms))
+                    || momentum_tail(
+                        self.pan_tail_sign,
+                        self.pan_tail_abs,
+                        self.pan_tail_at,
+                        dx,
+                        t_ms,
+                    ))
             {
                 self.pan_tail_at = t_ms;
                 if dx != 0.0 {
@@ -717,10 +737,13 @@ impl WeekGrid {
         if (drawn_px - self.applied_hour_px).abs() > 1e-3 {
             if body_h > 0.0 {
                 let current_top = (-f32::from(self.body_scroll.offset().y) as f64).max(0.0);
-                let anchor_y = self
-                    .zoom_anchor_y
-                    .unwrap_or(if visible_hours.fit { 0.0 } else { body_h / 2.0 });
-                let next_top = scroll_top_keeping(current_top, anchor_y, self.applied_hour_px, drawn_px);
+                let anchor_y = self.zoom_anchor_y.unwrap_or(if visible_hours.fit {
+                    0.0
+                } else {
+                    body_h / 2.0
+                });
+                let next_top =
+                    scroll_top_keeping(current_top, anchor_y, self.applied_hour_px, drawn_px);
                 self.body_scroll
                     .set_offset(gpui::point(px(0.0), px(-(next_top as f32))));
             }
@@ -811,18 +834,10 @@ impl WeekGrid {
                 cols_moved(dx, d.col_width)
             };
             let landed = match d.edge {
-                Some(edge) => {
-                    span_for_resize_in(d.origin, edge, dy_frac, d.day_ms, SNAP_MS, tz)
+                Some(edge) => span_for_resize_in(d.origin, edge, dy_frac, d.day_ms, SNAP_MS, tz),
+                None => {
+                    span_for_move_in(d.origin, dy_frac, d.day_ms, d.day_count, cols, SNAP_MS, tz)
                 }
-                None => span_for_move_in(
-                    d.origin,
-                    dy_frac,
-                    d.day_ms,
-                    d.day_count,
-                    cols,
-                    SNAP_MS,
-                    tz,
-                ),
             };
             let vertical = match d.edge {
                 Some(_) => landed,
@@ -833,8 +848,7 @@ impl WeekGrid {
             let day_f = d.day_ms.max(1) as f64;
             d.preview = Some(EventDragPreview {
                 top_delta_pct: ((vertical.start_ms - d.origin.start_ms) as f64 / day_f) * 100.0,
-                height_delta_pct: (((vertical.end_ms - vertical.start_ms) as f64 - was_ms)
-                    / day_f)
+                height_delta_pct: (((vertical.end_ms - vertical.start_ms) as f64 - was_ms) / day_f)
                     * 100.0,
                 dx_px: (cols as f64 * d.col_width) as f32,
             });
@@ -901,9 +915,7 @@ impl WeekGrid {
                 cols_moved(dx, dd.col_width)
             };
             let landed = match dd.edge {
-                Some(edge) => {
-                    span_for_resize_in(dd.origin, edge, dy_frac, dd.day_ms, SNAP_MS, tz)
-                }
+                Some(edge) => span_for_resize_in(dd.origin, edge, dy_frac, dd.day_ms, SNAP_MS, tz),
                 None => span_for_move_in(
                     dd.origin,
                     dy_frac,
@@ -960,10 +972,8 @@ impl WeekGrid {
                 span_for_move_in(origin, dy_frac, pd.day_ms, pd.day_count, cols, SNAP_MS, tz)
                     .start_ms;
             let vert =
-                span_for_move_in(origin, dy_frac, pd.day_ms, pd.day_count, 0, SNAP_MS, tz)
-                    .start_ms;
-            pd.top_delta_pct =
-                ((vert - pd.chip.due_ms) as f64 / pd.day_ms.max(1) as f64) * 100.0;
+                span_for_move_in(origin, dy_frac, pd.day_ms, pd.day_count, 0, SNAP_MS, tz).start_ms;
+            pd.top_delta_pct = ((vert - pd.chip.due_ms) as f64 / pd.day_ms.max(1) as f64) * 100.0;
             pd.dx_px = (cols as f64 * pd.col_width) as f32;
             cx.notify();
             return;
@@ -978,8 +988,12 @@ impl WeekGrid {
                     if bounds.contains(&ev.position) {
                         let w = (f32::from(bounds.size.width) as f64).max(1.0);
                         let h = (f32::from(bounds.size.height) as f64).max(1.0);
-                        let x = ((f32::from(ev.position.x) as f64) - f32::from(bounds.origin.x) as f64) / w;
-                        let y = ((f32::from(ev.position.y) as f64) - f32::from(bounds.origin.y) as f64) / h;
+                        let x = ((f32::from(ev.position.x) as f64)
+                            - f32::from(bounds.origin.x) as f64)
+                            / w;
+                        let y = ((f32::from(ev.position.y) as f64)
+                            - f32::from(bounds.origin.y) as f64)
+                            / h;
                         let current_idx = self.hovered_occurrence.and_then(|(hd, hid, hstart)| {
                             (hd == day.start_ms)
                                 .then(|| {
@@ -997,17 +1011,15 @@ impl WeekGrid {
                                     && y < f64::from(p.top + p.height) - 1.0 / h
                             })
                             .collect();
-                        let current_p = current_idx
-                            .and_then(|ci| under.iter().copied().find(|p| p.idx == ci));
+                        let current_p =
+                            current_idx.and_then(|ci| under.iter().copied().find(|p| p.idx == ci));
                         let candidate = under.iter().copied().find(|p| {
                             let cols = f64::from(p.columns.max(1));
                             let c = f64::from(p.column);
                             x >= c / cols && x < (c + 1.0) / cols
                         });
                         let keep_shared = current_p.is_some_and(|cur| {
-                            day.events
-                                .get(cur.idx)
-                                .is_some_and(|e| e.copies.len() > 1)
+                            day.events.get(cur.idx).is_some_and(|e| e.copies.len() > 1)
                                 && candidate.is_some_and(|cand| !contains_placement(cur, cand))
                         });
                         let chosen = if keep_shared {
@@ -1158,7 +1170,15 @@ impl WeekGrid {
             .tasks
             .iter()
             .find(|t| t.id == id)
-            .map(|t| (t.id, t.summary.clone(), t.notes.clone(), t.calendar_id, t.priority));
+            .map(|t| {
+                (
+                    t.id,
+                    t.summary.clone(),
+                    t.notes.clone(),
+                    t.calendar_id,
+                    t.priority,
+                )
+            });
         let Some((tid, summary, notes, calendar_id, priority)) = task else {
             return;
         };
@@ -1266,10 +1286,7 @@ impl Render for WeekGrid {
             } else {
                 None
             };
-            let pr = (0..1)
-                .map(|_| &s.pending_responses)
-                .next()
-                .unwrap();
+            let pr = (0..1).map(|_| &s.pending_responses).next().unwrap();
             let _ = pr;
             (
                 s.tokens.clone(),
@@ -1298,7 +1315,9 @@ impl Render for WeekGrid {
                     if let Some(w) = s.effective_week() {
                         for d in &w.days {
                             for e in &d.events {
-                                if let Some(ans) = s.pending_responses.pending_response(e.id, e.start_ms) {
+                                if let Some(ans) =
+                                    s.pending_responses.pending_response(e.id, e.start_ms)
+                                {
                                     map.insert((e.id, e.start_ms), ans.as_str().to_string());
                                 }
                             }
@@ -1472,7 +1491,10 @@ impl Render for WeekGrid {
         // Compute day layouts (events + timed task pins via `lay_out_day`)
         let mut day_layouts: HashMap<i64, (Vec<Placed>, Vec<PinItem>)> = HashMap::new();
         for day in &rendered_days {
-            let chips = day_pin_tasks.get(&day.start_ms).cloned().unwrap_or_default();
+            let chips = day_pin_tasks
+                .get(&day.start_ms)
+                .cloned()
+                .unwrap_or_default();
             if chips.is_empty() {
                 day_layouts.insert(day.start_ms, (day.placed.clone(), Vec::new()));
                 continue;
@@ -1485,7 +1507,8 @@ impl Render for WeekGrid {
             } else {
                 SNAP_MS
             };
-            let last_ms = day.start_ms + ((crop_start + crop_span) * day_ms).round() as i64 - pin_ms;
+            let last_ms =
+                day.start_ms + ((crop_start + crop_span) * day_ms).round() as i64 - pin_ms;
             let mut spans: Vec<Interval> = day
                 .events
                 .iter()
@@ -1543,7 +1566,8 @@ impl Render for WeekGrid {
                     for (ci, color) in cols.into_iter().enumerate() {
                         segments.push(ColorSegment {
                             color,
-                            left: (f32::from(p.column) + ci as f32 / n) / f32::from(p.columns.max(1)),
+                            left: (f32::from(p.column) + ci as f32 / n)
+                                / f32::from(p.columns.max(1)),
                             width: 1.0 / (f32::from(p.columns.max(1)) * n),
                         });
                     }
@@ -1609,158 +1633,154 @@ impl Render for WeekGrid {
                     }),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w(relative(track_width_pct / 100.0))
-                            .ml(relative(track_ml_pct / 100.0))
-                            .flex()
-                            .flex_row()
-                            .children(rendered_days.iter().enumerate().map(|(di, d)| {
-                                let z = zoned_at(d.start_ms, &tz);
-                                let dow = match z.weekday() {
-                                    jiff::civil::Weekday::Sunday => "SUN",
-                                    jiff::civil::Weekday::Monday => "MON",
-                                    jiff::civil::Weekday::Tuesday => "TUE",
-                                    jiff::civil::Weekday::Wednesday => "WED",
-                                    jiff::civil::Weekday::Thursday => "THU",
-                                    jiff::civil::Weekday::Friday => "FRI",
-                                    jiff::civil::Weekday::Saturday => "SAT",
-                                };
-                                let day_num = z.day();
-                                let is_today = d.start_ms == today_start;
-                                let is_weekend = matches!(
-                                    z.weekday(),
-                                    jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday
-                                );
-                                let is_kbd = kbd_cursor.is_some_and(|c| c.day_start_ms == d.start_ms);
-                                let date_key = weather_date_key_in(d.start_ms, &tz);
-                                let wx = wx_map.get(&date_key).cloned();
-                                let store_wx = self.store.clone();
-                                let wx_bounds = Rc::new(Cell::new(Bounds::default()));
-                                let wx_capture = wx_bounds.clone();
-                                let wx_click_bounds = wx_bounds.clone();
-                                let day_ms = d.start_ms;
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    div()
+                        .w(relative(track_width_pct / 100.0))
+                        .ml(relative(track_ml_pct / 100.0))
+                        .flex()
+                        .flex_row()
+                        .children(rendered_days.iter().enumerate().map(|(di, d)| {
+                            let z = zoned_at(d.start_ms, &tz);
+                            let dow = match z.weekday() {
+                                jiff::civil::Weekday::Sunday => "SUN",
+                                jiff::civil::Weekday::Monday => "MON",
+                                jiff::civil::Weekday::Tuesday => "TUE",
+                                jiff::civil::Weekday::Wednesday => "WED",
+                                jiff::civil::Weekday::Thursday => "THU",
+                                jiff::civil::Weekday::Friday => "FRI",
+                                jiff::civil::Weekday::Saturday => "SAT",
+                            };
+                            let day_num = z.day();
+                            let is_today = d.start_ms == today_start;
+                            let is_weekend = matches!(
+                                z.weekday(),
+                                jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday
+                            );
+                            let is_kbd = kbd_cursor.is_some_and(|c| c.day_start_ms == d.start_ms);
+                            let date_key = weather_date_key_in(d.start_ms, &tz);
+                            let wx = wx_map.get(&date_key).cloned();
+                            let store_wx = self.store.clone();
+                            let wx_bounds = Rc::new(Cell::new(Bounds::default()));
+                            let wx_capture = wx_bounds.clone();
+                            let wx_click_bounds = wx_bounds.clone();
+                            let day_ms = d.start_ms;
 
-                                div()
-                                    .id(("week-day-head", di))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .flex()
-                                            .justify_end()
-                                            .text_size(t.scale.px(11.0))
-                                            .text_color(Hsla::from(t.muted))
-                                            .child(dow),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(t.scale.px(15.0))
-                                            .when(is_today, |el| {
-                                                el.w(px(23.0))
-                                                    .h(px(23.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(Hsla::from(t.accent_fill))
-                                                    .text_color(Hsla::from(t.on_accent))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                            })
-                                            .when(!is_today && is_kbd, |el| {
-                                                el.text_color(Hsla::from(t.accent))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                            })
-                                            .when(!is_today && !is_kbd, |el| {
-                                                el.text_color(Hsla::from(
-                                                    if !is_day_view && is_weekend {
-                                                        t.muted
-                                                    } else {
-                                                        t.text
-                                                    },
-                                                ))
+                            div()
+                                .id(("week-day-head", di))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .justify_end()
+                                        .text_size(t.scale.px(11.0))
+                                        .text_color(Hsla::from(t.muted))
+                                        .child(dow),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.scale.px(15.0))
+                                        .when(is_today, |el| {
+                                            el.w(px(23.0))
+                                                .h(px(23.0))
+                                                .rounded(px(999.0))
+                                                .bg(Hsla::from(t.accent_fill))
+                                                .text_color(Hsla::from(t.on_accent))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .when(!is_today && is_kbd, |el| {
+                                            el.text_color(Hsla::from(t.accent))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .when(!is_today && !is_kbd, |el| {
+                                            el.text_color(Hsla::from(
+                                                if !is_day_view && is_weekend {
+                                                    t.muted
+                                                } else {
+                                                    t.text
+                                                },
+                                            ))
+                                            .font_weight(FontWeight::MEDIUM)
+                                        })
+                                        .child(SharedString::from(format!("{day_num}"))),
+                                )
+                                .child(div().flex_1().flex().justify_start().when_some(
+                                    wx,
+                                    |el, wx_day| {
+                                        let temp_label =
+                                            format!("{}°", format_temp(wx_day.tmax, temp_unit));
+                                        el.child(
+                                            div()
+                                                .id(("wx-btn", di))
+                                                .debug_selector(move || format!("wx-btn-{di}"))
+                                                .relative()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .cursor_pointer()
+                                                .text_size(t.scale.px(14.0))
                                                 .font_weight(FontWeight::MEDIUM)
-                                            })
-                                            .child(SharedString::from(format!("{day_num}"))),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .flex()
-                                            .justify_start()
-                                            .when_some(wx, |el, wx_day| {
-                                                let temp_label = format!(
-                                                    "{}°",
-                                                    format_temp(wx_day.tmax, temp_unit)
-                                                );
-                                                el.child(
-                                                    div()
-                                                        .id(("wx-btn", di))
-                                                        .debug_selector(move || format!("wx-btn-{di}"))
-                                                        .relative()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(3.0))
-                                                        .cursor_pointer()
-                                                        .text_size(t.scale.px(14.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(Hsla::from(t.muted))
-                                                        .when(weather_stale, |el| el.opacity(0.45))
-                                                        .hover(|s| s.text_color(Hsla::from(t.text)))
-                                                        .child(
-                                                            div().absolute().inset_0().child(canvas(
-                                                                move |b, _, _| wx_capture.set(b),
-                                                                |_, _, _, _| {},
-                                                            )),
-                                                        )
-                                                        .child(
-                                                            WeatherGlyph::new(&wx_day.bucket, t.muted)
-                                                                .size_px(14.0),
-                                                        )
-                                                        .child(SharedString::from(temp_label))
-                                                        .on_click(move |ev, _, cx| {
-                                                            cx.stop_propagation();
-                                                            let rect = rect_from_bounds_or(
-                                                                wx_click_bounds.get(),
-                                                                Rect {
-                                                                    top: f32::from(ev.position().y) as f64,
-                                                                    left: f32::from(ev.position().x) as f64,
-                                                                    width: 36.0,
-                                                                    height: 20.0,
-                                                                },
-                                                            );
-                                                            open_weather_popover(
-                                                                &store_wx, day_ms, rect, cx,
-                                                            );
-                                                        }),
+                                                .text_color(Hsla::from(t.muted))
+                                                .when(weather_stale, |el| el.opacity(0.45))
+                                                .hover(|s| s.text_color(Hsla::from(t.text)))
+                                                .child(div().absolute().inset_0().child(canvas(
+                                                    move |b, _, _| wx_capture.set(b),
+                                                    |_, _, _, _| {},
+                                                )))
+                                                .child(
+                                                    WeatherGlyph::new(&wx_day.bucket, t.muted)
+                                                        .size_px(14.0),
                                                 )
-                                            }),
-                                    )
-                            })),
-                    ),
+                                                .child(SharedString::from(temp_label))
+                                                .on_click(move |ev, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let rect = rect_from_bounds_or(
+                                                        wx_click_bounds.get(),
+                                                        Rect {
+                                                            top: f32::from(ev.position().y) as f64,
+                                                            left: f32::from(ev.position().x) as f64,
+                                                            width: 36.0,
+                                                            height: 20.0,
+                                                        },
+                                                    );
+                                                    open_weather_popover(
+                                                        &store_wx, day_ms, rect, cx,
+                                                    );
+                                                }),
+                                        )
+                                    },
+                                ))
+                        })),
+                ),
             );
 
         // --- Tasks row ---
-        let task_drop_ms: Option<i64> = self.task_drag.as_ref().filter(|td| td.moving).and_then(|td| {
-            let starts: Vec<i64> = rendered_days.iter().map(|d| d.start_ms).collect();
-            let i = starts.iter().position(|&ms| ms == td.from_ms)?;
-            let j = (i as i64 + td.cols).clamp(0, starts.len().saturating_sub(1) as i64) as usize;
-            Some(starts[j])
-        });
+        let task_drop_ms: Option<i64> =
+            self.task_drag
+                .as_ref()
+                .filter(|td| td.moving)
+                .and_then(|td| {
+                    let starts: Vec<i64> = rendered_days.iter().map(|d| d.start_ms).collect();
+                    let i = starts.iter().position(|&ms| ms == td.from_ms)?;
+                    let j = (i as i64 + td.cols).clamp(0, starts.len().saturating_sub(1) as i64)
+                        as usize;
+                    Some(starts[j])
+                });
         let tasks_row_expanded = rendered_days.iter().any(|d| {
             let k = weather_date_key_in(d.start_ms, &tz);
             self.tasks_open_days.contains(&k)
-                && day_row_tasks.get(&d.start_ms).is_some_and(|v| v.len() > TASK_ROW_CAP)
+                && day_row_tasks
+                    .get(&d.start_ms)
+                    .is_some_and(|v| v.len() > TASK_ROW_CAP)
         });
 
         let tasks_row = if any_row_tasks {
@@ -2108,7 +2128,8 @@ impl Render for WeekGrid {
                     let top_px = (Self::hour_frac(gd, h, &tz) * f64::from(gutter_col_h)) as f32;
                     let mut items = Vec::new();
                     if let Some(ref stz) = second_tz {
-                        let lbl2 = zone_gutter_label(Self::hour_ms(gd.start_ms, h, &tz), stz, time_format);
+                        let lbl2 =
+                            zone_gutter_label(Self::hour_ms(gd.start_ms, h, &tz), stz, time_format);
                         items.push(
                             div()
                                 .absolute()
@@ -2204,66 +2225,58 @@ impl Render for WeekGrid {
 
             // Live form preview ghost for this day
             let form_ghost_el = form_preview.as_ref().and_then(|fp| {
-                let (top_pct, height_pct, cl, cr, ghost_rgba, grabbable, start_ms, end_ms) = match fp {
-                    FormGhost::AllDay {
-                        first_date,
-                        last_date,
-                        color,
-                    } => {
-                        let frac = self.swept_all_day_frac?;
-                        let d_str = date_of_in(day.start_ms, &tz);
-                        if d_str.as_str() < first_date.as_str()
-                            || d_str.as_str() > last_date.as_str()
-                        {
-                            return None;
+                let (top_pct, height_pct, cl, cr, ghost_rgba, grabbable, start_ms, end_ms) =
+                    match fp {
+                        FormGhost::AllDay {
+                            first_date,
+                            last_date,
+                            color,
+                        } => {
+                            let frac = self.swept_all_day_frac?;
+                            let d_str = date_of_in(day.start_ms, &tz);
+                            if d_str.as_str() < first_date.as_str()
+                                || d_str.as_str() > last_date.as_str()
+                            {
+                                return None;
+                            }
+                            let ghost_rgba = color
+                                .as_deref()
+                                .map(|hex| parse_hex_rgba(hex, t.accent))
+                                .unwrap_or(t.accent);
+                            let h_pct = (ALL_DAY_GHOST_MS as f64 / day_span_ms) * 100.0;
+                            let t_pct = (frac * 100.0).clamp(0.0, 100.0 - h_pct);
+                            (
+                                t_pct,
+                                h_pct,
+                                d_str.as_str() > first_date.as_str(),
+                                d_str.as_str() < last_date.as_str(),
+                                ghost_rgba,
+                                false,
+                                day.start_ms,
+                                day.end_ms,
+                            )
                         }
-                        let ghost_rgba = color
-                            .as_deref()
-                            .map(|hex| parse_hex_rgba(hex, t.accent))
-                            .unwrap_or(t.accent);
-                        let h_pct = (ALL_DAY_GHOST_MS as f64 / day_span_ms) * 100.0;
-                        let t_pct = (frac * 100.0).clamp(0.0, 100.0 - h_pct);
-                        (
-                            t_pct,
-                            h_pct,
-                            d_str.as_str() > first_date.as_str(),
-                            d_str.as_str() < last_date.as_str(),
-                            ghost_rgba,
-                            false,
-                            day.start_ms,
-                            day.end_ms,
-                        )
-                    }
-                    FormGhost::Timed {
-                        start_ms,
-                        end_ms,
-                        color,
-                    } => {
-                        let start_v = *start_ms;
-                        let end_v = *end_ms;
-                        let s = start_v.max(day.start_ms);
-                        let e = end_v.min(day.end_ms);
-                        if e <= s {
-                            return None;
+                        FormGhost::Timed {
+                            start_ms,
+                            end_ms,
+                            color,
+                        } => {
+                            let start_v = *start_ms;
+                            let end_v = *end_ms;
+                            let s = start_v.max(day.start_ms);
+                            let e = end_v.min(day.end_ms);
+                            if e <= s {
+                                return None;
+                            }
+                            let ghost_rgba = color
+                                .as_deref()
+                                .map(|hex| parse_hex_rgba(hex, t.accent))
+                                .unwrap_or(t.accent);
+                            let t_pct = ((s - day.start_ms) as f64 / day_span_ms) * 100.0;
+                            let h_pct = ((e - s) as f64 / day_span_ms) * 100.0;
+                            (t_pct, h_pct, false, false, ghost_rgba, true, start_v, end_v)
                         }
-                        let ghost_rgba = color
-                            .as_deref()
-                            .map(|hex| parse_hex_rgba(hex, t.accent))
-                            .unwrap_or(t.accent);
-                        let t_pct = ((s - day.start_ms) as f64 / day_span_ms) * 100.0;
-                        let h_pct = ((e - s) as f64 / day_span_ms) * 100.0;
-                        (
-                            t_pct,
-                            h_pct,
-                            false,
-                            false,
-                            ghost_rgba,
-                            true,
-                            start_v,
-                            end_v,
-                        )
-                    }
-                };
+                    };
                 let g_top = (top_pct / 100.0) as f32 * col_h;
                 let g_h = ((height_pct / 100.0) as f32 * col_h).max(4.0);
                 let has_grips = grabbable && has_resize_edges(f64::from(g_h), RESIZE_EDGE_PX);
@@ -2292,19 +2305,24 @@ impl Render for WeekGrid {
                         .when(cl && !cr, |el| el.rounded_r(radii.card))
                         .when(!cl && cr, |el| el.rounded_l(radii.card))
                         .child(
-                            div().absolute().inset_0().child(canvas(
-                                move |b, _, _| ghost_cap.set(b),
-                                |_, _, _, _| {},
-                            )),
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .child(canvas(move |b, _, _| ghost_cap.set(b), |_, _, _, _| {})),
                         )
                         .when(grabbable, |el| {
                             el.cursor_grab().on_mouse_down(
                                 MouseButton::Left,
                                 move |ev: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    let cb = col_map_g.borrow().get(&d_ms_g).copied().unwrap_or_default();
+                                    let cb = col_map_g
+                                        .borrow()
+                                        .get(&d_ms_g)
+                                        .copied()
+                                        .unwrap_or_default();
                                     let gb = ghost_bounds.get();
-                                    let offset_y = (f32::from(ev.position.y) - f32::from(gb.origin.y)) as f64;
+                                    let offset_y =
+                                        (f32::from(ev.position.y) - f32::from(gb.origin.y)) as f64;
                                     let gh = f32::from(gb.size.height) as f64;
                                     entity_g.update(cx, |g, _| {
                                         g.draft_drag = Some(DraftDrag {
@@ -2395,9 +2413,13 @@ impl Render for WeekGrid {
                         .map(|sp| (sp.start_ms, sp.end_ms))
                 });
                 let is_pending = is_unsaved(ev)
-                    || self.store.read(cx).pending_queue.is_pending(ev.id, ev.start_ms);
-                let kbd_sel = kbd_cursor
-                    .is_some_and(|cur| cursor_names_event(cur, day.start_ms, ev));
+                    || self
+                        .store
+                        .read(cx)
+                        .pending_queue
+                        .is_pending(ev.id, ev.start_ms);
+                let kbd_sel =
+                    kbd_cursor.is_some_and(|cur| cursor_names_event(cur, day.start_ms, ev));
 
                 let store_open = self.store.clone();
                 let store_edit = self.store.clone();
@@ -2464,9 +2486,9 @@ impl Render for WeekGrid {
                         let col_w = (f32::from(cb.size.width) as f64).max(1.0);
                         entity_grab.update(cx, |g, _cx| {
                             if g.alt_held {
-                                let from_frac = ((f32::from(pos.y) - f32::from(cb.origin.y)) as f64
-                                    / col_h)
-                                    .clamp(0.0, 1.0);
+                                let from_frac =
+                                    ((f32::from(pos.y) - f32::from(cb.origin.y)) as f64 / col_h)
+                                        .clamp(0.0, 1.0);
                                 g.sweep = Some(SweepState {
                                     day_start_ms: d_ms_grab,
                                     day_index: d_idx_grab,
@@ -2673,8 +2695,12 @@ impl Render for WeekGrid {
                                                         chip: chip_pd.clone(),
                                                         origin_x: f32::from(ev.position.x) as f64,
                                                         origin_y: f32::from(ev.position.y) as f64,
-                                                        col_height: (f32::from(cb.size.height) as f64).max(1.0),
-                                                        col_width: (f32::from(cb.size.width) as f64).max(1.0),
+                                                        col_height: (f32::from(cb.size.height)
+                                                            as f64)
+                                                            .max(1.0),
+                                                        col_width: (f32::from(cb.size.width)
+                                                            as f64)
+                                                            .max(1.0),
                                                         day_ms: d_span_pd,
                                                         day_count: d_cnt_pd,
                                                         moving: false,
@@ -2742,14 +2768,12 @@ impl Render for WeekGrid {
                                 .rounded(px(6.0))
                         })
                         .when(create_mode, |el| el.cursor_crosshair())
-                        .child(
-                            div().absolute().inset_0().child(canvas(
-                                move |b, _, _| {
-                                    col_map_cap.borrow_mut().insert(d_ms_col, b);
-                                },
-                                |_, _, _, _| {},
-                            )),
-                        )
+                        .child(div().absolute().inset_0().child(canvas(
+                            move |b, _, _| {
+                                col_map_cap.borrow_mut().insert(d_ms_col, b);
+                            },
+                            |_, _, _, _| {},
+                        )))
                         // Empty column press -> arm sweep
                         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
                             let cb = col_map_sweep
@@ -2759,9 +2783,9 @@ impl Render for WeekGrid {
                                 .unwrap_or_default();
                             let ch = (f32::from(cb.size.height) as f64).max(1.0);
                             let cw = (f32::from(cb.size.width) as f64).max(1.0);
-                            let from_frac = ((f32::from(ev.position.y) - f32::from(cb.origin.y)) as f64
-                                / ch)
-                                .clamp(0.0, 1.0);
+                            let from_frac =
+                                ((f32::from(ev.position.y) - f32::from(cb.origin.y)) as f64 / ch)
+                                    .clamp(0.0, 1.0);
                             entity_col.update(cx, |g, _| {
                                 g.sweep = Some(SweepState {
                                     day_start_ms: d_ms_col,
@@ -2830,7 +2854,8 @@ impl Render for WeekGrid {
                                     let h = (f32::from(cb.size.height) as f64).max(1.0);
                                     let frac = (((f32::from(ev.position.y) as f64) - top) / h)
                                         .clamp(0.0, 1.0);
-                                    let span = (day_for_rup.end_ms - day_for_rup.start_ms).max(1) as f64;
+                                    let span =
+                                        (day_for_rup.end_ms - day_for_rup.start_ms).max(1) as f64;
                                     let ms = day_for_rup.start_ms + (frac * span).round() as i64;
                                     let z = zoned_at(ms, &tz_rup);
                                     let snapped_min = if z.minute() < 30 { 0 } else { 30 };
@@ -2844,7 +2869,8 @@ impl Render for WeekGrid {
                         })
                         // Hour rules
                         .children(hours.iter().map(|&h| {
-                            let top_px = (Self::hour_frac(&day_for_down, h, &tz) * f64::from(col_h)) as f32;
+                            let top_px =
+                                (Self::hour_frac(&day_for_down, h, &tz) * f64::from(col_h)) as f32;
                             div()
                                 .absolute()
                                 .top(px(top_px))
@@ -2999,12 +3025,10 @@ impl Render for WeekGrid {
                     .pt(px(8.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.body_scroll)
-                    .child(
-                        div().absolute().inset_0().child(canvas(
-                            move |b, _, _| body_bounds_capture.set(b),
-                            |_, _, _, _| {},
-                        )),
-                    )
+                    .child(div().absolute().inset_0().child(canvas(
+                        move |b, _, _| body_bounds_capture.set(b),
+                        |_, _, _, _| {},
+                    )))
                     .child(
                         div()
                             .w_full()
@@ -3022,36 +3046,32 @@ impl Render for WeekGrid {
                                             .w_full()
                                             .h(px(gutter_col_h))
                                             .top(px(gutter_top_px))
-                                            .when_some(ruler_labels, |el, labels| el.children(labels)),
+                                            .when_some(ruler_labels, |el, labels| {
+                                                el.children(labels)
+                                            }),
                                     ),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .w(relative(track_width_pct / 100.0))
-                                            .ml(relative(track_ml_pct / 100.0))
-                                            .flex()
-                                            .flex_row()
-                                            .children(cols_elements),
-                                    ),
+                                div().flex_1().min_w_0().overflow_hidden().child(
+                                    div()
+                                        .w(relative(track_width_pct / 100.0))
+                                        .ml(relative(track_ml_pct / 100.0))
+                                        .flex()
+                                        .flex_row()
+                                        .children(cols_elements),
+                                ),
                             ),
                     ),
             )
             .when_some(sweep_feedback_el, |el, sf| el.child(sf))
             .when_some(self.bench_paint_slot.clone(), |el, slot| {
-                el.child(
-                    div().absolute().size_0().child(canvas(
-                        |_, _, _| {},
-                        move |_, _, _, _| {
-                            let prev = slot.get().0;
-                            slot.set((prev + 1, Instant::now()));
-                        },
-                    )),
-                )
+                el.child(div().absolute().size_0().child(canvas(
+                    |_, _, _| {},
+                    move |_, _, _, _| {
+                        let prev = slot.get().0;
+                        slot.set((prev + 1, Instant::now()));
+                    },
+                )))
             })
             .into_any_element()
     }

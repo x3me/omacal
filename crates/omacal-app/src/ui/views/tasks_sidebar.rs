@@ -18,10 +18,9 @@ use crate::ui::components::{
 use crate::ui::logic::drag::began_drag;
 use crate::ui::logic::taskdates::{
     clamp_tasks_width, date_input_value_in, done_label_in, done_today_in, due_from_inputs_in,
-    due_label_in, is_overdue_in, priority_label, priority_option, quick_due_in,
-    sorted_task_refs, time_input_value_in, today_start_ms_in, when_of_in, QuickDueKind,
-    PRIORITY_CHOICES, STATUS_CHOICES, TASKS_WIDTH_DEFAULT, TASKS_WIDTH_MAX, TASKS_WIDTH_MIN,
-    WHEN_ORDER,
+    due_label_in, is_overdue_in, priority_label, priority_option, quick_due_in, sorted_task_refs,
+    time_input_value_in, today_start_ms_in, when_of_in, QuickDueKind, PRIORITY_CHOICES,
+    STATUS_CHOICES, TASKS_WIDTH_DEFAULT, TASKS_WIDTH_MAX, TASKS_WIDTH_MIN, WHEN_ORDER,
 };
 use crate::ui::state::CalendarStore;
 use crate::ui::theme_gpui::{parse_hex_rgba, with_alpha};
@@ -210,7 +209,10 @@ impl TasksSidebar {
             filter_list_id: None,
             new_title_input,
             add_list_select,
-            last_list_sig: lists.iter().map(|l| (l.calendar_id, l.name.clone())).collect(),
+            last_list_sig: lists
+                .iter()
+                .map(|l| (l.calendar_id, l.name.clone()))
+                .collect(),
             editor: None,
             new_line: None,
             list_naming: None,
@@ -295,15 +297,13 @@ impl TasksSidebar {
 
         let weak_earlier = cx.weak_entity();
         self.earlier_input = cx.new(|cx| {
-            TextInput::new("", "Search done tasks…", &t, cx).on_change(
-                move |q, _window, cx| {
-                    let q = q.to_string();
-                    let _ = weak_earlier.update(cx, |this, cx| {
-                        this.earlier_query = q;
-                        this.load_earlier(30, 0, cx);
-                    });
-                },
-            )
+            TextInput::new("", "Search done tasks…", &t, cx).on_change(move |q, _window, cx| {
+                let q = q.to_string();
+                let _ = weak_earlier.update(cx, |this, cx| {
+                    this.earlier_query = q;
+                    this.load_earlier(30, 0, cx);
+                });
+            })
         });
     }
 
@@ -312,7 +312,10 @@ impl TasksSidebar {
             let s = store.read(cx);
             (
                 s.tokens.clone(),
-                s.task_lists.iter().map(clone_task_list_vm).collect::<Vec<_>>(),
+                s.task_lists
+                    .iter()
+                    .map(clone_task_list_vm)
+                    .collect::<Vec<_>>(),
                 s.tasks.iter().map(clone_task_vm).collect::<Vec<_>>(),
                 s.focus_task_id,
                 crate::now_ms(),
@@ -353,8 +356,7 @@ impl TasksSidebar {
             if let Some(after) = tasks.iter().find(|t| t.id == tid) {
                 if !after.completed && after.due_ms.is_some() && after.due_ms != prev_due {
                     let due = due_label_in(after, now_ms, time_fmt, date_fmt, &tz);
-                    self.moved_note =
-                        Some(format!("“{summary}” is done. Next one: {due}."));
+                    self.moved_note = Some(format!("“{summary}” is done. Next one: {due}."));
                 }
             }
         }
@@ -455,7 +457,13 @@ impl TasksSidebar {
         cx.notify();
     }
 
-    fn start_rename_list(&mut self, id: i64, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_rename_list(
+        &mut self,
+        id: i64,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.confirm_delete = ConfirmDelete::None;
         let t = self.store.read(cx).tokens.clone();
         let weak_save = cx.weak_entity();
@@ -534,7 +542,10 @@ impl TasksSidebar {
             let s = self.store.read(cx);
             (
                 s.tokens.clone(),
-                s.task_lists.iter().map(clone_task_list_vm).collect::<Vec<_>>(),
+                s.task_lists
+                    .iter()
+                    .map(clone_task_list_vm)
+                    .collect::<Vec<_>>(),
                 s.week_start,
                 s.time_format,
                 s.tz(),
@@ -566,17 +577,17 @@ impl TasksSidebar {
                 },
             );
         }
-        let list_select = cx.new(|cx| {
-            Select::new(list_opts, task.calendar_id, &t, cx).min_width(140.0)
-        });
+        let list_select =
+            cx.new(|cx| Select::new(list_opts, task.calendar_id, &t, cx).min_width(140.0));
 
-        let date_field = cx.new(|cx| DateField::new(date_str.clone(), week_start, tz.clone(), &t, cx));
+        let date_field =
+            cx.new(|cx| DateField::new(date_str.clone(), week_start, tz.clone(), &t, cx));
         let is_today = date_str.is_empty() || date_str == date_input_value_in(crate::now_ms(), &tz);
         let weak_date = date_field.downgrade();
         let tz_for_time = tz.clone();
         let time_field = cx.new(|cx| {
-            let mut tf = TimeField::new(time_str, "hh:mm", time_fmt, tz.clone(), &t, cx)
-                .on_change(move |v, _w, cx| {
+            let mut tf = TimeField::new(time_str, "hh:mm", time_fmt, tz.clone(), &t, cx).on_change(
+                move |v, _w, cx| {
                     if !v.is_empty() {
                         let _ = weak_date.update(cx, |df, cx| {
                             if df.value().trim().is_empty() {
@@ -587,7 +598,8 @@ impl TasksSidebar {
                             }
                         });
                     }
-                });
+                },
+            );
             tf.set_date_context((!date_str.is_empty()).then_some(date_str), is_today, cx);
             tf
         });
@@ -600,7 +612,8 @@ impl TasksSidebar {
             })
             .collect();
         let prio_val = priority_option(task.priority);
-        let priority_select = cx.new(|cx| Select::new(prio_opts, prio_val, &t, cx).min_width(120.0));
+        let priority_select =
+            cx.new(|cx| Select::new(prio_opts, prio_val, &t, cx).min_width(120.0));
 
         let status_opts: Vec<SelectOption<String>> = STATUS_CHOICES
             .iter()
@@ -609,9 +622,8 @@ impl TasksSidebar {
                 label: SharedString::from(name),
             })
             .collect();
-        let status_select = cx.new(|cx| {
-            Select::new(status_opts, task.status.clone(), &t, cx).min_width(120.0)
-        });
+        let status_select =
+            cx.new(|cx| Select::new(status_opts, task.status.clone(), &t, cx).min_width(120.0));
 
         let notes_area = cx.new(|cx| {
             TextArea::new(task.notes.clone().unwrap_or_default(), "Notes", &t, cx)
@@ -899,7 +911,10 @@ impl Render for TasksSidebar {
             (
                 s.tokens.clone(),
                 s.tasks.iter().map(clone_task_vm).collect::<Vec<_>>(),
-                s.task_lists.iter().map(clone_task_list_vm).collect::<Vec<_>>(),
+                s.task_lists
+                    .iter()
+                    .map(clone_task_list_vm)
+                    .collect::<Vec<_>>(),
                 s.task_sort,
                 s.week_start,
                 s.time_format,

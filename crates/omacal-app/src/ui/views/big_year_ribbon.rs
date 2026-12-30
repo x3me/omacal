@@ -122,7 +122,9 @@ impl Render for BigYearRibbon {
                     .flex_col()
                     .items_center()
                     .justify_start()
-                    .when(ci > 0, |el| el.border_l_1().border_color(Hsla::from(t.hairline)))
+                    .when(ci > 0, |el| {
+                        el.border_l_1().border_color(Hsla::from(t.hairline))
+                    })
                     .when(is_wknd, |el| el.bg(Hsla::from(weekend_bg)))
                     .when(d.unsynced, |el| {
                         el.bg(Hsla::from(with_alpha(t.hairline, 0.7)))
@@ -149,7 +151,11 @@ impl Render for BigYearRibbon {
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(Hsla::from(if d.in_year { t.text } else { t.muted }))
+                                    .text_color(Hsla::from(if d.in_year {
+                                        t.text
+                                    } else {
+                                        t.muted
+                                    }))
                                     .child(SharedString::from(format!("{}", z.day()))),
                             ),
                     )
@@ -167,7 +173,11 @@ impl Render for BigYearRibbon {
                 let lit = self.hover_occurrence == Some((ev.id, ev.start_ms))
                     || open_occ == Some((ev.id, ev.start_ms));
                 let pending = is_unsaved(ev)
-                    || self.store.read(cx).pending_queue.is_pending(ev.id, ev.start_ms);
+                    || self
+                        .store
+                        .read(cx)
+                        .pending_queue
+                        .is_pending(ev.id, ev.start_ms);
 
                 let fill_base = if lit {
                     color_mix_srgb(
@@ -365,7 +375,9 @@ impl Render for BigYearRibbon {
                 .flex_1()
                 .min_h(px(row_min_h))
                 .w_full()
-                .when(ri > 0, |el| el.border_t_1().border_color(Hsla::from(t.hairline)))
+                .when(ri > 0, |el| {
+                    el.border_t_1().border_color(Hsla::from(t.hairline))
+                })
                 .child(div().size_full().flex().flex_row().children(day_cells))
                 .children(pills_el)
                 .when(has_more, |el| {

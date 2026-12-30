@@ -42,7 +42,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{div, px, relative, AnyElement, App, Bounds, Entity, Hsla, IntoElement, ParentElement, Pixels, Point, Styled};
+use gpui::{
+    div, px, relative, AnyElement, App, Bounds, Entity, Hsla, IntoElement, ParentElement, Pixels,
+    Point, Styled,
+};
 
 pub type RightPressCell = Rc<Cell<Option<(i64, i64, Point<Pixels>)>>>;
 use jiff::tz::TimeZone;
@@ -53,15 +56,14 @@ use crate::backend::settings::Setting;
 use crate::ui::components::bounds_to_rect;
 use crate::ui::logic::drag::Rect;
 use crate::ui::logic::eventform::{
-    blank_all_day_value_in, blank_value_at_in, blank_value_in, date_of_in, is_unsaved,
-    time_of_in, value_from_detail_in, ColorSegment, Occurrence, PendingChange, Scope, SendUpdates,
+    blank_all_day_value_in, blank_value_at_in, blank_value_in, date_of_in, is_unsaved, time_of_in,
+    value_from_detail_in, ColorSegment, Occurrence, PendingChange, Scope, SendUpdates,
 };
 use crate::ui::logic::format::{offerable_calendar_id, zoned_at};
 use crate::ui::logic::keyboardnav::day_cursor;
 use crate::ui::logic::views::View;
 use crate::ui::state::{
-    CalendarStore, FormRequest, OverlayLayer, PendingMoveConfirm, PopoverState,
-    WeatherPopoverState,
+    CalendarStore, FormRequest, OverlayLayer, PendingMoveConfirm, PopoverState, WeatherPopoverState,
 };
 use crate::ui::theme_gpui::parse_hex_rgba;
 
@@ -149,50 +151,48 @@ pub fn open_occurrence(
         let res = backend
             .run(move |state| async move { crate::events::event_detail(&state, id).await })
             .await;
-        let _ = store_weak.update(cx, |s, cx| {
-            match res {
-                Ok(detail) => {
-                    let detail = Arc::new(detail);
-                    if then_edit && detail.can_edit {
-                        if s.pending_queue.is_pending(detail.id, start_ms) {
-                            return;
-                        }
-                        let tz = s.tz();
-                        if let Ok(val) = value_from_detail_in(&detail, start_ms, end_ms, &tz) {
-                            let initial = val.clone();
-                            s.overlays.retain(|o| {
-                                !matches!(
-                                    o,
-                                    OverlayLayer::EventPopover(_) | OverlayLayer::EventForm(_)
-                                )
-                            });
-                            s.push_overlay(OverlayLayer::EventForm(FormRequest {
-                                value: val,
-                                initial,
-                                editing: Some(Occurrence {
-                                    detail,
-                                    start_ms,
-                                    end_ms,
-                                }),
-                            }));
-                        }
-                    } else {
-                        s.overlays
-                            .retain(|o| !matches!(o, OverlayLayer::EventPopover(_)));
-                        s.push_overlay(OverlayLayer::EventPopover(PopoverState {
-                            detail,
-                            start_ms,
-                            end_ms,
-                            anchor,
-                            copies,
+        let _ = store_weak.update(cx, |s, cx| match res {
+            Ok(detail) => {
+                let detail = Arc::new(detail);
+                if then_edit && detail.can_edit {
+                    if s.pending_queue.is_pending(detail.id, start_ms) {
+                        return;
+                    }
+                    let tz = s.tz();
+                    if let Ok(val) = value_from_detail_in(&detail, start_ms, end_ms, &tz) {
+                        let initial = val.clone();
+                        s.overlays.retain(|o| {
+                            !matches!(
+                                o,
+                                OverlayLayer::EventPopover(_) | OverlayLayer::EventForm(_)
+                            )
+                        });
+                        s.push_overlay(OverlayLayer::EventForm(FormRequest {
+                            value: val,
+                            initial,
+                            editing: Some(Occurrence {
+                                detail,
+                                start_ms,
+                                end_ms,
+                            }),
                         }));
                     }
-                    cx.notify();
+                } else {
+                    s.overlays
+                        .retain(|o| !matches!(o, OverlayLayer::EventPopover(_)));
+                    s.push_overlay(OverlayLayer::EventPopover(PopoverState {
+                        detail,
+                        start_ms,
+                        end_ms,
+                        anchor,
+                        copies,
+                    }));
                 }
-                Err(e) => {
-                    s.error = Some(format!("Could not open event · {e}"));
-                    cx.notify();
-                }
+                cx.notify();
+            }
+            Err(e) => {
+                s.error = Some(format!("Could not open event · {e}"));
+                cx.notify();
             }
         });
     })
@@ -427,8 +427,9 @@ pub fn active_form_ghost(store: &CalendarStore) -> Option<crate::ui::logic::even
         OverlayLayer::EventForm(r) => Some(r),
         _ => None,
     })?;
-    let cal_color = crate::ui::logic::format::calendar_color(req.value.calendar_id, &store.calendars)
-        .map(str::to_string);
+    let cal_color =
+        crate::ui::logic::format::calendar_color(req.value.calendar_id, &store.calendars)
+            .map(str::to_string);
     crate::ui::logic::eventform::preview_ghost_in(&req.value, cal_color, &store.tz())
 }
 

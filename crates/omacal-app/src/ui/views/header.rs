@@ -121,15 +121,9 @@ pub fn render_header(
         }
     });
 
-    let connected = snap
-        .status
-        .as_ref()
-        .is_some_and(|s| !s.accounts.is_empty());
+    let connected = snap.status.as_ref().is_some_and(|s| !s.accounts.is_empty());
     let demo = snap.status.as_ref().is_some_and(|s| s.demo);
-    let overlay_titlebar = snap
-        .status
-        .as_ref()
-        .is_some_and(|s| s.overlay_titlebar);
+    let overlay_titlebar = snap.status.as_ref().is_some_and(|s| s.overlay_titlebar);
     let self_update = snap.status.as_ref().is_some_and(|s| s.self_update);
     let reauth = snap
         .status
@@ -181,11 +175,7 @@ pub fn render_header(
     let group_label = if has_groups_btn {
         if let Some(idx) = active_group_index(&snap.calendar_groups, &snap.calendars) {
             snap.calendar_groups[idx].name.clone()
-        } else if snap
-            .calendars
-            .iter()
-            .all(|c| !c.sync_enabled || c.selected)
-        {
+        } else if snap.calendars.iter().all(|c| !c.sync_enabled || c.selected) {
             "All calendars".to_string()
         } else {
             "Custom".to_string()

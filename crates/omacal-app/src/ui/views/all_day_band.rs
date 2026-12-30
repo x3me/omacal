@@ -186,16 +186,16 @@ pub fn render_all_day_band(props: AllDayBandProps<'_>) -> AnyElement {
             .when(kbd_selected, |el| {
                 el.border_2().border_color(Hsla::from(t.accent))
             })
-            .hover(|s| s.bg(Hsla::from(with_alpha(color_mix_srgb(cal_rgba, t.bg, 25.0), fill_alpha))))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(canvas(
-                        move |b, _w, _cx| bounds_capture.set(b),
-                        |_, _, _, _| {},
-                    )),
-            )
+            .hover(|s| {
+                s.bg(Hsla::from(with_alpha(
+                    color_mix_srgb(cal_rgba, t.bg, 25.0),
+                    fill_alpha,
+                )))
+            })
+            .child(div().absolute().inset_0().child(canvas(
+                move |b, _w, _cx| bounds_capture.set(b),
+                |_, _, _, _| {},
+            )))
             // Left spine
             .child(if free {
                 div()
@@ -357,19 +357,14 @@ pub fn render_all_day_band(props: AllDayBandProps<'_>) -> AnyElement {
                         .w(relative(track_width_pct / 100.0))
                         .ml(relative(track_ml_pct / 100.0))
                         .h(px(rows_height))
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .flex_row()
-                                .children(props.weekend_cols.iter().map(|&is_wknd| {
-                                    div()
-                                        .flex_1()
-                                        .h_full()
-                                        .when(is_wknd, |el| el.bg(Hsla::from(t.weekend_tint)))
-                                })),
-                        )
+                        .child(div().absolute().inset_0().flex().flex_row().children(
+                            props.weekend_cols.iter().map(|&is_wknd| {
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .when(is_wknd, |el| el.bg(Hsla::from(t.weekend_tint)))
+                            }),
+                        ))
                         .children(chips)
                         .when(has_more_row, |el| {
                             el.child(

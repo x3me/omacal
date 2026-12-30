@@ -387,7 +387,11 @@ impl Render for MonthGrid {
         let vis_start = month
             .rows
             .iter()
-            .position(|r| r.cells.first().is_some_and(|c| c.start_ms == visible_top_ms))
+            .position(|r| {
+                r.cells
+                    .first()
+                    .is_some_and(|c| c.start_ms == visible_top_ms)
+            })
             .unwrap_or_else(|| {
                 if month.rows.len() > 6 {
                     month.rows.len().saturating_sub(6) / 2
@@ -419,7 +423,9 @@ impl Render for MonthGrid {
             .flex()
             .flex_row()
             .pb(px(6.0))
-            .when(show_week_numbers, |el| el.child(div().w(px(28.0)).flex_none()))
+            .when(show_week_numbers, |el| {
+                el.child(div().w(px(28.0)).flex_none())
+            })
             .children(dow_labels.into_iter().enumerate().map(|(ci, lbl)| {
                 let is_wknd = is_weekend_column(ci, week_start);
                 div()
@@ -489,7 +495,11 @@ impl Render for MonthGrid {
                         let free = is_free(ev);
                         let private = is_private(ev);
                         let pending = is_unsaved(ev)
-                            || self.store.read(cx).pending_queue.is_pending(ev.id, ev.start_ms);
+                            || self
+                                .store
+                                .read(cx)
+                                .pending_queue
+                                .is_pending(ev.id, ev.start_ms);
                         let kbd_sel = kbd_cursor.is_some_and(|cur| {
                             row.cells
                                 .iter()
@@ -679,7 +689,8 @@ impl Render for MonthGrid {
                                             MouseButton::Right,
                                             move |ev: &MouseUpEvent, _, cx| {
                                                 cx.stop_propagation();
-                                                let Some((id, start_ms, start)) = r_up.take() else {
+                                                let Some((id, start_ms, start)) = r_up.take()
+                                                else {
                                                     return;
                                                 };
                                                 if id != r_id_u || start_ms != r_start_u {
@@ -761,7 +772,9 @@ impl Render for MonthGrid {
                     .flex()
                     .flex_col()
                     .gap(px(1.0))
-                    .when(ci > 0, |el| el.border_l_1().border_color(Hsla::from(t.hairline)))
+                    .when(ci > 0, |el| {
+                        el.border_l_1().border_color(Hsla::from(t.hairline))
+                    })
                     .when(is_wknd && !is_today, |el| el.bg(Hsla::from(weekend_bg)))
                     .when(is_today, |el| el.bg(Hsla::from(today_bg)).rounded(px(6.0)))
                     .when(is_kbd_day, |el| {
@@ -804,151 +817,169 @@ impl Render for MonthGrid {
                             .child(SharedString::from(format!("{day_num}"))),
                     )
                     // Timed event chips
-                    .children(cell.timed.iter().take(MONTH_GRID_TIMED_LIMIT).enumerate().map(|(ti, ev)| {
-                        let cal_rgba = parse_hex_rgba(&ev.color, t.accent);
-                        let free = is_free(ev);
-                        let private = is_private(ev);
-                        let pending = is_unsaved(ev)
-                            || self.store.read(cx).pending_queue.is_pending(ev.id, ev.start_ms);
-                        let kbd_ev = kbd_cursor
-                            .is_some_and(|cur| cursor_names_event(cur, cell.start_ms, ev));
-                        let copy_colors: Vec<String> =
-                            ev.copies.iter().map(|c| c.color.clone()).collect();
+                    .children(
+                        cell.timed
+                            .iter()
+                            .take(MONTH_GRID_TIMED_LIMIT)
+                            .enumerate()
+                            .map(|(ti, ev)| {
+                                let cal_rgba = parse_hex_rgba(&ev.color, t.accent);
+                                let free = is_free(ev);
+                                let private = is_private(ev);
+                                let pending = is_unsaved(ev)
+                                    || self
+                                        .store
+                                        .read(cx)
+                                        .pending_queue
+                                        .is_pending(ev.id, ev.start_ms);
+                                let kbd_ev = kbd_cursor
+                                    .is_some_and(|cur| cursor_names_event(cur, cell.start_ms, ev));
+                                let copy_colors: Vec<String> =
+                                    ev.copies.iter().map(|c| c.color.clone()).collect();
 
-                        let bounds_cell = Rc::new(Cell::new(Bounds::default()));
-                        let bounds_cap = bounds_cell.clone();
-                        let bounds_open = bounds_cell.clone();
-                        let bounds_edit = bounds_cell.clone();
-                        let r_down = self.right_press.clone();
-                        let r_up = self.right_press.clone();
-                        let r_id_td = ev.id;
-                        let r_start_td = ev.start_ms;
-                        let r_id_tu = ev.id;
-                        let r_start_tu = ev.start_ms;
-                        let store_open = self.store.clone();
-                        let store_edit = self.store.clone();
-                        let ev_open = ev.clone();
-                        let ev_edit = ev.clone();
+                                let bounds_cell = Rc::new(Cell::new(Bounds::default()));
+                                let bounds_cap = bounds_cell.clone();
+                                let bounds_open = bounds_cell.clone();
+                                let bounds_edit = bounds_cell.clone();
+                                let r_down = self.right_press.clone();
+                                let r_up = self.right_press.clone();
+                                let r_id_td = ev.id;
+                                let r_start_td = ev.start_ms;
+                                let r_id_tu = ev.id;
+                                let r_start_tu = ev.start_ms;
+                                let store_open = self.store.clone();
+                                let store_edit = self.store.clone();
+                                let ev_open = ev.clone();
+                                let ev_edit = ev.clone();
 
-                        div()
-                            .id(("month-timed", (ri * 7 + ci) * 16 + ti))
-                            .debug_selector(move || {
-                                format!("month-timed-{}-{ti}", ri * 7 + ci)
-                            })
-                            .relative()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .cursor_pointer()
-                            .when(!cell.in_month, |el| el.opacity(0.55))
-                            .when(pending, |el| {
-                                el.opacity(0.62)
-                                    .border_1()
-                                    .border_dashed()
-                                    .border_color(Hsla::from(cal_rgba))
-                                    .rounded(px(3.0))
-                            })
-                            .when(kbd_ev, |el| {
-                                el.border_1()
-                                    .border_color(Hsla::from(t.accent))
-                                    .rounded(px(3.0))
-                            })
-                            .child(div().absolute().inset_0().child(canvas(
-                                move |b, _, _| bounds_cap.set(b),
-                                |_, _, _, _| {},
-                            )))
-                            .child(
                                 div()
-                                    .flex_none()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded(px(999.0))
-                                    .when(free, |el| {
-                                        el.border_1().border_color(Hsla::from(cal_rgba))
+                                    .id(("month-timed", (ri * 7 + ci) * 16 + ti))
+                                    .debug_selector(move || {
+                                        format!("month-timed-{}-{ti}", ri * 7 + ci)
                                     })
-                                    .when(!free, |el| el.bg(Hsla::from(cal_rgba))),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(t.scale.px(10.5))
-                                    .text_color(Hsla::from(t.text))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(SharedString::from(ev.title.clone())),
-                            )
-                            .when(private, |el| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .opacity(0.75)
-                                        .child(LockGlyph::new(t.text).size_px(9.0)),
-                                )
-                            })
-                            .child(render_calendar_colors(&copy_colors, &[], 2.0, t.accent))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |ev, _, cx| {
-                                cx.stop_propagation();
-                                let rect = rect_from_bounds_or(
-                                    bounds_open.get(),
-                                    Rect {
-                                        top: f32::from(ev.position().y) as f64,
-                                        left: f32::from(ev.position().x) as f64,
-                                        width: 120.0,
-                                        height: 16.0,
-                                    },
-                                );
-                                open_occurrence(
-                                    &store_open,
-                                    ev_open.id,
-                                    ev_open.start_ms,
-                                    ev_open.end_ms,
-                                    rect,
-                                    ev_open.copies.clone(),
-                                    false,
-                                    cx,
-                                );
-                            })
-                            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                r_down.set(Some((r_id_td, r_start_td, ev.position)));
-                            })
-                            .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, _, cx| {
-                                cx.stop_propagation();
-                                let Some((id, start_ms, start)) = r_up.take() else {
-                                    return;
-                                };
-                                if id != r_id_tu || start_ms != r_start_tu {
-                                    return;
-                                }
-                                let dx = f32::from(ev.position.x - start.x) as f64;
-                                let dy = f32::from(ev.position.y - start.y) as f64;
-                                if !began_drag(dx, dy, DRAG_THRESHOLD_PX) {
-                                    let rect = rect_from_bounds_or(
-                                        bounds_edit.get(),
-                                        Rect {
-                                            top: f32::from(ev.position.y) as f64,
-                                            left: f32::from(ev.position.x) as f64,
-                                            width: 120.0,
-                                            height: 16.0,
+                                    .relative()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .when(!cell.in_month, |el| el.opacity(0.55))
+                                    .when(pending, |el| {
+                                        el.opacity(0.62)
+                                            .border_1()
+                                            .border_dashed()
+                                            .border_color(Hsla::from(cal_rgba))
+                                            .rounded(px(3.0))
+                                    })
+                                    .when(kbd_ev, |el| {
+                                        el.border_1()
+                                            .border_color(Hsla::from(t.accent))
+                                            .rounded(px(3.0))
+                                    })
+                                    .child(div().absolute().inset_0().child(canvas(
+                                        move |b, _, _| bounds_cap.set(b),
+                                        |_, _, _, _| {},
+                                    )))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(999.0))
+                                            .when(free, |el| {
+                                                el.border_1().border_color(Hsla::from(cal_rgba))
+                                            })
+                                            .when(!free, |el| el.bg(Hsla::from(cal_rgba))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(t.scale.px(10.5))
+                                            .text_color(Hsla::from(t.text))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(SharedString::from(ev.title.clone())),
+                                    )
+                                    .when(private, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_none()
+                                                .opacity(0.75)
+                                                .child(LockGlyph::new(t.text).size_px(9.0)),
+                                        )
+                                    })
+                                    .child(render_calendar_colors(&copy_colors, &[], 2.0, t.accent))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(move |ev, _, cx| {
+                                        cx.stop_propagation();
+                                        let rect = rect_from_bounds_or(
+                                            bounds_open.get(),
+                                            Rect {
+                                                top: f32::from(ev.position().y) as f64,
+                                                left: f32::from(ev.position().x) as f64,
+                                                width: 120.0,
+                                                height: 16.0,
+                                            },
+                                        );
+                                        open_occurrence(
+                                            &store_open,
+                                            ev_open.id,
+                                            ev_open.start_ms,
+                                            ev_open.end_ms,
+                                            rect,
+                                            ev_open.copies.clone(),
+                                            false,
+                                            cx,
+                                        );
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        move |ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            r_down.set(Some((r_id_td, r_start_td, ev.position)));
                                         },
-                                    );
-                                    open_occurrence(
-                                        &store_edit,
-                                        ev_edit.id,
-                                        ev_edit.start_ms,
-                                        ev_edit.end_ms,
-                                        rect,
-                                        ev_edit.copies.clone(),
-                                        true,
-                                        cx,
-                                    );
-                                }
-                            })
-                    }))
+                                    )
+                                    .on_mouse_up(
+                                        MouseButton::Right,
+                                        move |ev: &MouseUpEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            let Some((id, start_ms, start)) = r_up.take() else {
+                                                return;
+                                            };
+                                            if id != r_id_tu || start_ms != r_start_tu {
+                                                return;
+                                            }
+                                            let dx = f32::from(ev.position.x - start.x) as f64;
+                                            let dy = f32::from(ev.position.y - start.y) as f64;
+                                            if !began_drag(dx, dy, DRAG_THRESHOLD_PX) {
+                                                let rect = rect_from_bounds_or(
+                                                    bounds_edit.get(),
+                                                    Rect {
+                                                        top: f32::from(ev.position.y) as f64,
+                                                        left: f32::from(ev.position.x) as f64,
+                                                        width: 120.0,
+                                                        height: 16.0,
+                                                    },
+                                                );
+                                                open_occurrence(
+                                                    &store_edit,
+                                                    ev_edit.id,
+                                                    ev_edit.start_ms,
+                                                    ev_edit.end_ms,
+                                                    rect,
+                                                    ev_edit.copies.clone(),
+                                                    true,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )
+                            }),
+                    )
                     // Task chips due on this day
                     .children(day_tasks.into_iter().take(2).map(|chip| {
                         let chip_col = chip
@@ -1026,7 +1057,9 @@ impl Render for MonthGrid {
                 .w_full()
                 .flex()
                 .flex_row()
-                .when(ri > 0, |el| el.border_t_1().border_color(Hsla::from(t.hairline)))
+                .when(ri > 0, |el| {
+                    el.border_t_1().border_color(Hsla::from(t.hairline))
+                })
                 .when_some(week_num, |el, wn| {
                     el.child(
                         div()
