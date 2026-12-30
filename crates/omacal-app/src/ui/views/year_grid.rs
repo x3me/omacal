@@ -14,23 +14,75 @@ use crate::backend::commands::YearPayload;
 use crate::backend::settings::WeekStart;
 use crate::ui::logic::format::long_month;
 use crate::ui::logic::weekwindow::{
-    is_weekend_column, momentum_tail, pan_commit, rotate_weekdays, row_week_in, settle_target,
-    spring_at, spring_plan, velocity_of_at, PanSample, SettleOpts, FLICK_MIN_PX_PER_MS,
-    FLING_MIN_V,
+    is_weekend_column, momentum_tail, pan_commit, rotate_weekdays, row_week_in, spring_at,
+    spring_plan, velocity_of_at, PanSample, PAGE_FLICK_PX_PER_MS,
 };
 use crate::ui::state::{CalendarStore, YEAR_MAX, YEAR_MIN};
 use crate::ui::theme_gpui::{with_alpha, ThemeTokens};
 
 use super::{handle_day_pick, local_day_start_ms};
 
-const YEAR_PAN_LULL_MS: u64 = 120;
 const MIN_YEAR_PAGE_H: f64 = 520.0;
+
+// A flick is measured in screen pixels, not years/ms: increasing the window
+// height must not make it harder to turn a page.
+fn year_target(x: f64, v: f64, height: f64) -> f64 {
+    if x.abs() >= 1.0 {
+        return x.round();
+    }
+    if x.abs() * height < 32.0 {
+        return 0.0;
+    }
+    if v.abs() * height >= PAGE_FLICK_PX_PER_MS {
+        return if x * v > 0.0 { x.signum() } else { 0.0 };
+    }
+    if x.abs() >= 0.25 {
+        x.signum()
+    } else {
+        0.0
+    }
+}
+
+#[test]
+fn year_flicks_are_independent_of_window_height() {
+    for h in [520.0, 900.0, 1440.0] {
+        for dir in [-1.0, 1.0] {
+            assert_eq!(year_target(dir * 60.0 / h, dir * 0.4 / h, h), dir);
+            assert_eq!(year_target(dir * 15.0 / h, dir / h, h), 0.0);
+            assert_eq!(year_target(dir * 0.3, 0.0, h), dir);
+            assert_eq!(year_target(dir * 0.3, -dir / h, h), 0.0);
+            assert_eq!(year_target(dir * 2.1, 0.0, h), dir * 2.0);
+        }
+    }
+}
+
+// Keep the visual position continuous, but measure each new flick from
+// finger-down and apply it to the last requested year, not the painted year.
+fn chained_target(x: f64, start: f64, pending: f64, v: f64, height: f64) -> f64 {
+    pending + year_target(x - start, v, height)
+}
+
+#[test]
+fn interrupted_year_flicks_advance_from_the_pending_year() {
+    for dir in [-1.0, 1.0] {
+        for progress in [0.1, 0.6, 0.99] {
+            let start = dir * progress;
+            let flick =
+                |delta: f64| chained_target(start + delta, start, dir, delta / 150.0, 900.0);
+            assert_eq!(flick(dir * 0.08), 2.0 * dir);
+            assert_eq!(flick(-dir * 0.08), 0.0);
+            assert_eq!(flick(0.0), dir);
+        }
+    }
+}
 
 pub struct YearGrid {
     store: Entity<CalendarStore>,
     focus_handle: FocusHandle,
     scroll_bounds: Rc<Cell<Bounds<Pixels>>>,
     pan_years: f64,
+    gesture_start: f64,
+    pending_year: Option<i32>,
     pan_active: bool,
     pan_handed: i64,
     pan_page_h: f64,
@@ -41,18 +93,31 @@ pub struct YearGrid {
     pan_tail_sign: f64,
     pan_tail_abs: f64,
     pan_touch_active: bool,
+    wheel_year: Option<i32>,
     epoch: Instant,
     _sub: Subscription,
 }
 
 impl YearGrid {
     pub fn new(store: Entity<CalendarStore>, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&store, |_this, _store, cx| cx.notify());
+        let sub = cx.observe(&store, |grid, store, cx| {
+            if grid
+                .wheel_year
+                .is_some_and(|y| y != store.read(cx).year_num)
+            {
+                grid.pan_years = 0.0;
+                grid.pan_active = false;
+                grid.wheel_year = None;
+            }
+            cx.notify();
+        });
         Self {
             store,
             focus_handle: cx.focus_handle(),
             scroll_bounds: Rc::new(Cell::new(Bounds::default())),
             pan_years: 0.0,
+            gesture_start: 0.0,
+            pending_year: None,
             pan_active: false,
             pan_handed: 0,
             pan_page_h: 0.0,
@@ -63,6 +128,7 @@ impl YearGrid {
             pan_tail_sign: 0.0,
             pan_tail_abs: 0.0,
             pan_touch_active: false,
+            wheel_year: None,
             epoch: Instant::now(),
             _sub: sub,
         }
@@ -93,20 +159,23 @@ impl YearGrid {
         self.pan_samples.clear();
         self.pan_tail_at = t_ms;
 
-        let target = settle_target(
+        let origin = self.store.read(cx).year_num + self.pan_handed as i32;
+        let pending = origin - self.pending_year.unwrap_or(origin);
+        let target = chained_target(
             x,
+            self.gesture_start,
+            f64::from(pending),
             v,
-            SettleOpts {
-                page: 1.0,
-                pager: true,
-                min_v: (FLICK_MIN_PX_PER_MS / self.pan_page_h).max(FLING_MIN_V),
-                strong_v: None,
-                strong_x: None,
-                tau: None,
-                align: None,
-            },
-        );
-        let plan = spring_plan(x, target, v);
+            self.pan_page_h,
+        )
+        .clamp(f64::from(origin - YEAR_MAX), f64::from(origin - YEAR_MIN));
+        self.pending_year = Some(origin - target as i32);
+        let mut plan = spring_plan(x, target, v);
+        plan.omega = plan.omega.max(0.036);
+        if target == self.pan_handed as f64 {
+            // Short drags returning to the same range should settle promptly.
+            plan.omega = plan.omega.max(0.045);
+        }
         let started = Instant::now();
         self.pan_settling = true;
         let gen = self.pan_lull_gen;
@@ -115,9 +184,25 @@ impl YearGrid {
     }
 
     fn handle_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if ev.touch_phase == gpui::TouchPhase::Started {
+        let Some(phase) = super::grid_scroll_phase(ev.touch_phase) else {
+            cx.stop_propagation();
+            return;
+        };
+        if phase == gpui::TouchPhase::Started {
+            self.gesture_start = if self.pending_year.is_some() {
+                self.pan_years
+            } else {
+                0.0
+            };
+            self.wheel_year = None;
             self.pan_touch_active = true;
-        } else if ev.touch_phase == gpui::TouchPhase::Ended {
+            // A new finger contact can start with zero delta. Stop the old
+            // spring now, preserving its on-screen offset for the next move.
+            self.pan_lull_gen += 1;
+            self.pan_settling = false;
+            self.pan_handed = 0;
+            self.pan_samples.clear();
+        } else if phase == gpui::TouchPhase::Ended {
             self.pan_touch_active = false;
         }
         if self.store.read(cx).has_overlays() {
@@ -132,9 +217,15 @@ impl YearGrid {
         let t_ms = self.epoch.elapsed().as_secs_f64() * 1000.0;
 
         if self.pan_settling {
-            if ev.touch_phase != gpui::TouchPhase::Started
-                && (ev.touch_phase == gpui::TouchPhase::Ended
-                    || momentum_tail(self.pan_tail_sign, self.pan_tail_abs, self.pan_tail_at, dy, t_ms))
+            if phase != gpui::TouchPhase::Started
+                && (phase == gpui::TouchPhase::Ended
+                    || momentum_tail(
+                        self.pan_tail_sign,
+                        self.pan_tail_abs,
+                        self.pan_tail_at,
+                        dy,
+                        t_ms,
+                    ))
             {
                 self.pan_tail_at = t_ms;
                 if dy != 0.0 {
@@ -144,12 +235,15 @@ impl YearGrid {
                 return;
             }
         }
-        if !vertical && !tracking {
+        if !vertical && (!tracking || !self.pan_touch_active) && phase != gpui::TouchPhase::Ended {
             return;
         }
         cx.stop_propagation();
 
-        if ev.touch_phase == gpui::TouchPhase::Ended && tracking {
+        if phase == gpui::TouchPhase::Ended {
+            if !tracking {
+                return;
+            }
             self.pan_tail_at = t_ms;
             if dy != 0.0 {
                 self.pan_tail_sign = dy.signum();
@@ -159,7 +253,7 @@ impl YearGrid {
             return;
         }
 
-        if !tracking {
+        if !tracking || !self.pan_touch_active {
             let vp_h = f32::from(self.scroll_bounds.get().size.height) as f64;
             self.pan_page_h = vp_h.max(MIN_YEAR_PAGE_H);
             self.pan_settling = false;
@@ -206,26 +300,13 @@ impl YearGrid {
         }
 
         self.pan_lull_gen += 1;
+        // A wheel has no finger-lift event. Leave partial years visible
+        // instead of treating a pause between ticks as a release.
         if !self.pan_touch_active {
-            let gen = self.pan_lull_gen;
-            let entity = cx.entity();
-            cx.spawn_in(window, async move |_this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(YEAR_PAN_LULL_MS))
-                    .await;
-                let _ = cx.update(|window, cx| {
-                    entity.update(cx, |grid, cx| {
-                        if grid.pan_active
-                            && !grid.pan_settling
-                            && !grid.pan_touch_active
-                            && grid.pan_lull_gen == gen
-                        {
-                            grid.settle_pan(window, cx);
-                        }
-                    });
-                });
-            })
-            .detach();
+            self.pending_year = None;
+            self.wheel_year = Some(self.store.read(cx).year_num);
+            self.pan_handed = 0;
+            self.pan_samples.clear();
         }
         cx.notify();
     }
@@ -416,19 +497,17 @@ impl YearGrid {
             .flex()
             .flex_col()
             .gap(px(20.0))
-            .when(page_h.is_some(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .pb(px(4.0))
-                        .border_b_1()
-                        .border_color(Hsla::from(t.hairline))
-                        .text_size(t.scale.px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Hsla::from(t.muted))
-                        .child(SharedString::from(format!("{}", year.year))),
-                )
-            })
+            .child(
+                div()
+                    .w_full()
+                    .pb(px(4.0))
+                    .border_b_1()
+                    .border_color(Hsla::from(t.hairline))
+                    .text_size(t.scale.px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Hsla::from(t.muted))
+                    .child(SharedString::from(format!("{}", year.year))),
+            )
             .children(rows_of_months)
             .into_any_element()
     }
@@ -462,6 +541,7 @@ fn schedule_year_pan_step(
             grid.pan_years = rest;
             if s.done {
                 grid.pan_years = 0.0;
+                grid.pending_year = None;
                 grid.pan_handed = 0;
                 grid.pan_settling = false;
                 grid.pan_active = false;
@@ -587,10 +667,11 @@ impl Render for YearGrid {
             .overflow_hidden()
             .on_scroll(cx.listener(Self::handle_wheel))
             .child(
-                div().absolute().inset_0().child(canvas(
-                    move |b, _, _| scroll_cap.set(b),
-                    |_, _, _, _| {},
-                )),
+                // Measure the viewport, not the canvas's intrinsic (zero) height.
+                canvas(move |b, _, _| scroll_cap.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
             )
             .child(track_el)
             .into_any_element()

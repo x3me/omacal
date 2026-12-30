@@ -126,7 +126,11 @@ impl MonthGrid {
                 align: None,
             },
         );
-        let plan = spring_plan(x, target, v);
+        let mut plan = spring_plan(x, target, v);
+        if target == self.pan_handed as f64 {
+            // Short drags returning to the same range should settle promptly.
+            plan.omega = plan.omega.max(0.045);
+        }
         let started = Instant::now();
         self.pan_settling = true;
         let gen = self.pan_lull_gen;
@@ -135,9 +139,19 @@ impl MonthGrid {
     }
 
     fn handle_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if ev.touch_phase == gpui::TouchPhase::Started {
+        let Some(phase) = super::grid_scroll_phase(ev.touch_phase) else {
+            cx.stop_propagation();
+            return;
+        };
+        if phase == gpui::TouchPhase::Started {
             self.pan_touch_active = true;
-        } else if ev.touch_phase == gpui::TouchPhase::Ended {
+            // A new finger contact can start with zero delta. Stop the old
+            // spring now, preserving its on-screen offset for the next move.
+            self.pan_lull_gen += 1;
+            self.pan_settling = false;
+            self.pan_handed = 0;
+            self.pan_samples.clear();
+        } else if phase == gpui::TouchPhase::Ended {
             self.pan_touch_active = false;
         }
         if self.store.read(cx).has_overlays() {
@@ -152,9 +166,15 @@ impl MonthGrid {
         let t_ms = self.epoch.elapsed().as_secs_f64() * 1000.0;
 
         if self.pan_settling {
-            if ev.touch_phase != gpui::TouchPhase::Started
-                && (ev.touch_phase == gpui::TouchPhase::Ended
-                    || momentum_tail(self.pan_tail_sign, self.pan_tail_abs, self.pan_tail_at, dy, t_ms))
+            if phase != gpui::TouchPhase::Started
+                && (phase == gpui::TouchPhase::Ended
+                    || momentum_tail(
+                        self.pan_tail_sign,
+                        self.pan_tail_abs,
+                        self.pan_tail_at,
+                        dy,
+                        t_ms,
+                    ))
             {
                 self.pan_tail_at = t_ms;
                 if dy != 0.0 {
@@ -169,7 +189,10 @@ impl MonthGrid {
         }
         cx.stop_propagation();
 
-        if ev.touch_phase == gpui::TouchPhase::Ended && tracking {
+        if phase == gpui::TouchPhase::Ended {
+            if !tracking {
+                return;
+            }
             self.pan_tail_at = t_ms;
             if dy != 0.0 {
                 self.pan_tail_sign = dy.signum();
@@ -1044,10 +1067,11 @@ impl Render for MonthGrid {
                     .w_full()
                     .overflow_hidden()
                     .child(
-                        div().absolute().inset_0().child(canvas(
-                            move |b, _, _| scroll_cap.set(b),
-                            |_, _, _, _| {},
-                        )),
+                        // Measure the viewport, not the canvas's intrinsic (zero) height.
+                        canvas(move |b, _, _| scroll_cap.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
                     )
                     .child(
                         div()

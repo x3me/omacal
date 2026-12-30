@@ -18,6 +18,26 @@ pub use view_switcher::ViewSwitcher;
 pub use week_grid::WeekGrid;
 pub use year_grid::YearGrid;
 
+// GPUI maps momentum and cancelled touches to Moved. These grids already
+// animate release, so native inertia must not restart a finished gesture.
+fn grid_scroll_phase(phase: gpui::TouchPhase) -> Option<gpui::TouchPhase> {
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        use objc2_app_kit::{NSApplication, NSEventPhase, NSEventType};
+        if let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() {
+            if event.r#type() == NSEventType::ScrollWheel {
+                if !event.momentumPhase().is_empty() {
+                    return None;
+                }
+                if event.phase().contains(NSEventPhase::Cancelled) {
+                    return Some(gpui::TouchPhase::Ended);
+                }
+            }
+        }
+    }
+    Some(phase)
+}
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
