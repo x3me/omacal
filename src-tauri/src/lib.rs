@@ -2889,7 +2889,7 @@ mod tests {
 
     /// The same isolation one level down. A shared calendar unshared behind our
     /// back answers 403 forever, and it stays `sync_enabled = 1`, so it retries
-    /// and re-fails on every tick — it must not take the account's other
+    /// and re-fails on every sync — it must not take the account's other
     /// calendars with it.
     #[tokio::test]
     async fn one_calendar_returning_403_does_not_stop_the_others() {

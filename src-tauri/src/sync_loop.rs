@@ -161,7 +161,9 @@ pub(crate) fn sync_failed_payload(e: &anyhow::Error) -> serde_json::Value {
 /// the focus path so both record the timestamp and, crucially, both *say* when
 /// a sync fails — silence on this path is what let the header read "Synced 4
 /// min ago" all night with the network down.
-async fn sync_and_report(app: &AppHandle) {
+///
+/// `true` when every account and feed synced.
+async fn sync_and_report(app: &AppHandle) -> bool {
     let state = app.state::<crate::AppState>();
     match crate::sync_all(&state).await {
         Ok(n) => {
@@ -174,35 +176,106 @@ async fn sync_and_report(app: &AppHandle) {
             // in this process and has to be told (spec 2026-08-29 §3).
             crate::tray::refresh(app);
             crate::invites::after_sync(app).await;
+            true
         }
-        // No token yet, offline, revoked consent — all normal. Retry next tick.
+        // No token yet, offline, revoked consent — all normal. The ticker
+        // tries again, after `Backoff`'s wait.
         Err(e) => {
             tracing::warn!(%e, "background sync failed");
             let _ = app.emit("sync-failed", sync_failed_payload(&e));
+            false
         }
     }
 }
 
+/// How the ticker spaces its retries while syncs keep failing.
+///
+/// A failed sync records no time, so [`due`] stays true and the ticker used to
+/// go again on every tick for as long as the failure lasted. One deleted
+/// calendar or one dead feed is enough to fail a sync, so such a copy synced
+/// every account every 30 seconds.
+///
+/// The first retry is still the next tick, which is what a network that is
+/// not up yet needs. After that the wait doubles, up to the interval the user
+/// asked for.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Backoff {
+    failures: u32,
+    /// When the last failed sync ended.
+    failed_at_ms: i64,
+}
+
+impl Backoff {
+    /// A retry this much later than planned means the computer slept.
+    const SLEPT_MS: i64 = 2 * 60 * 1_000;
+
+    /// Nothing after the first failure, then 1, 2, 4… minutes, and never more
+    /// than the interval itself.
+    fn wait_ms(self, interval_ms: i64) -> i64 {
+        match self.failures {
+            0 | 1 => 0,
+            n => (60_000_i64 << (n - 2).min(20)).min(interval_ms),
+        }
+    }
+
+    /// Absolute distance, for [`due`]'s reason: a clock moved backwards must
+    /// not hold the retry off.
+    fn is_over(self, now_ms: i64, interval_ms: i64) -> bool {
+        (now_ms - self.failed_at_ms).abs() >= self.wait_ms(interval_ms)
+    }
+
+    /// The state after one more failure, of a sync that ran from `started_ms`
+    /// to `ended_ms`. The count starts again when anything has synced since the
+    /// last failure (this loop, a window focus, the Sync button) and when the
+    /// computer slept, so a laptop that went to sleep offline gets its quick
+    /// retries again when it wakes.
+    fn after_failure(
+        self, started_ms: i64, ended_ms: i64, last_sync_ms: Option<i64>, interval_ms: i64,
+    ) -> Self {
+        let synced_since = last_sync_ms.is_some_and(|at| at > self.failed_at_ms);
+        let slept = (started_ms - self.failed_at_ms).abs()
+            >= self.wait_ms(interval_ms) + Self::SLEPT_MS;
+        let failures = if synced_since || slept { 1 } else { self.failures.saturating_add(1) };
+        Self { failures, failed_at_ms: ended_ms }
+    }
+}
+
+/// One tick: syncs when it is time to, and keeps `backoff` up to date. The
+/// clock and the sync are passed in so a test can run hours of ticks at once.
+async fn tick<F, Fut>(
+    pool: &SqlitePool, demo: bool, backoff: &mut Backoff, now_ms: impl Fn() -> i64, sync: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let started = now_ms();
+    let last = crate::status::last_sync_ms(pool).await.ok().flatten();
+    let interval = interval_ms(pool).await;
+    if !should_sync(demo, last, started, interval) || !backoff.is_over(started, interval) {
+        return;
+    }
+    // A sync that works records its time, which is what ends the count.
+    if !sync().await {
+        *backoff = backoff.after_failure(started, now_ms(), last, interval);
+    }
+}
+
 /// Starts the background ticker. Never panics the app: a failed sync is logged
-/// and retried on the next tick.
+/// and retried after [`Backoff`]'s wait.
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(TICK);
+        let mut backoff = Backoff::default();
         loop {
             ticker.tick().await;
+            if crate::sync_turn().try_lock().is_err() {
+                continue;
+            }
             let (pool, demo) = {
                 let state = app.state::<crate::AppState>();
                 (state.pool.clone(), state.demo)
             };
-
-            let now = crate::now_ms();
-            let last = crate::status::last_sync_ms(&pool).await.ok().flatten();
-
-            if !should_sync(demo, last, now, interval_ms(&pool).await) || crate::sync_turn().try_lock().is_err() {
-                continue;
-            }
-
-            sync_and_report(&app).await;
+            tick(&pool, demo, &mut backoff, crate::now_ms, || sync_and_report(&app)).await;
         }
     });
 }
@@ -262,6 +335,104 @@ mod tests {
         assert!(!SyncRequest::Focus.should_start(&pool, false).await);
         assert!(SyncRequest::WiderHistory.should_start(&pool, false).await);
         assert!(!SyncRequest::WiderHistory.should_start(&pool, true).await);
+    }
+
+    /// Runs the ticker's own step every 30 seconds of a made-up clock, and
+    /// returns the minute of each sync it started. `sync` is given the minute
+    /// and answers whether that sync worked; `asleep` skips the ticks a
+    /// sleeping computer would not have had.
+    async fn syncs_started(
+        interval_ms: i64, minutes: i64, asleep: std::ops::Range<i64>, sync: impl Fn(f64) -> bool,
+    ) -> Vec<f64> {
+        let pool = omacal_store::connect_memory().await.unwrap();
+        sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2)")
+            .bind(SETTING_KEY).bind(interval_ms.to_string()).execute(&pool).await.unwrap();
+        let started = std::sync::Mutex::new(Vec::new());
+        let mut backoff = Backoff::default();
+        for n in 0..minutes * 2 {
+            let minute = n as f64 / 2.0;
+            if asleep.contains(&(n / 2)) {
+                continue;
+            }
+            let now = NOW + n * TICK.as_millis() as i64;
+            tick(&pool, false, &mut backoff, || now, || async {
+                started.lock().unwrap().push(minute);
+                let worked = sync(minute);
+                if worked {
+                    crate::status::record_sync(&pool, now).await.unwrap();
+                }
+                worked
+            })
+            .await;
+        }
+        started.into_inner().unwrap()
+    }
+
+    const NEVER_ASLEEP: std::ops::Range<i64> = 0..0;
+
+    /// One deleted calendar fails every sync. That used to be 120 syncs an
+    /// hour, each of every account.
+    #[tokio::test]
+    async fn a_sync_that_keeps_failing_slows_down_to_the_chosen_interval() {
+        assert_eq!(
+            syncs_started(DEFAULT_INTERVAL_MS, 30, NEVER_ASLEEP, |_| false).await,
+            [0.0, 0.5, 1.5, 3.5, 7.5, 12.5, 17.5, 22.5, 27.5],
+        );
+    }
+
+    /// The wait is never longer than the interval the user chose, and grows
+    /// up to a long one instead of stopping at the default.
+    #[tokio::test]
+    async fn the_wait_after_a_failure_stops_at_the_chosen_interval() {
+        assert_eq!(
+            syncs_started(MIN_INTERVAL_MS, 6, NEVER_ASLEEP, |_| false).await,
+            [0.0, 0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+        );
+        assert_eq!(
+            syncs_started(60 * 60_000, 180, NEVER_ASLEEP, |_| false).await,
+            [0.0, 0.5, 1.5, 3.5, 7.5, 15.5, 31.5, 63.5, 123.5],
+        );
+    }
+
+    /// A short network failure is over within a tick or two, and then the
+    /// usual rhythm is back, with quick retries again for the next one.
+    #[tokio::test]
+    async fn one_short_failure_is_retried_at_once_and_then_forgotten() {
+        let started = syncs_started(DEFAULT_INTERVAL_MS, 12, NEVER_ASLEEP, |m| {
+            !(m < 1.0 || (6.0..7.0).contains(&m))
+        })
+        .await;
+        assert_eq!(started, [0.0, 0.5, 1.5, 6.5, 7.0]);
+    }
+
+    /// A laptop that went to sleep while offline wakes before its Wi-Fi does.
+    /// The failures from before the sleep must not cost it the quick retries.
+    #[tokio::test]
+    async fn waking_up_brings_the_quick_retries_back() {
+        let started = syncs_started(DEFAULT_INTERVAL_MS, 630, 20..600, |m| m >= 601.0).await;
+        assert_eq!(started[6..9], [17.5, 600.0, 600.5]);
+        assert_eq!(started[9], 601.5, "the sync that works");
+        assert_eq!(started[10], 606.5, "and the usual rhythm after it");
+    }
+
+    /// A window focus or the Sync button syncs outside the ticker. When that
+    /// worked, the failures before it are history.
+    #[test]
+    fn a_sync_from_somewhere_else_starts_the_count_again() {
+        let failing = Backoff { failures: 6, failed_at_ms: NOW };
+        let at = NOW + DEFAULT_INTERVAL_MS + 30_000;
+        let next = |last| failing.after_failure(at, at + 1_000, last, DEFAULT_INTERVAL_MS);
+        assert_eq!(next(Some(NOW + 10_000)), Backoff { failures: 1, failed_at_ms: at + 1_000 });
+        assert_eq!(next(Some(NOW - 10_000)), Backoff { failures: 7, failed_at_ms: at + 1_000 });
+        assert_eq!(next(None), Backoff { failures: 7, failed_at_ms: at + 1_000 });
+    }
+
+    /// A clock set back must not hold a retry off until it catches up.
+    #[test]
+    fn a_clock_moved_backwards_does_not_stop_the_retries() {
+        let failing = Backoff { failures: 6, failed_at_ms: NOW };
+        assert!(failing.is_over(NOW - 60 * 60_000, DEFAULT_INTERVAL_MS));
+        assert!(!failing.is_over(NOW + 60_000, DEFAULT_INTERVAL_MS));
     }
 
     #[test]
