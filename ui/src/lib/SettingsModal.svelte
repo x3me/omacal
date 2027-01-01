@@ -32,20 +32,45 @@
   import { MOD_LABEL } from './shortcuts';
   import { checkForUpdate } from './status';
 
+  /** Goes up each time a save fails: what makes {@link stored} be read again. */
+  let failedSaves = $state(0);
+
+  /** `setSetting` for everything in this dialog. */
+  const save: typeof setSetting = async (key, value) => {
+    try { return await setSetting(key, value); }
+    catch (e) { failedSaves += 1; throw e; }
+  };
+
+  /**
+   * The stored value a switch or a menu shows: `bind:checked={() => stored(…), …}`.
+   *
+   * A click changes the control before anything is saved. When the save then
+   * fails, the stored value is what it was, so Svelte has nothing to draw
+   * again, and the control goes on showing a choice OmaCal does not have.
+   * Reading the count here makes a failed save draw it again. It has to be a
+   * binding: a plain `checked={…}` is skipped while its value is the same.
+   *
+   * Text boxes with a Save button do not use it: what somebody typed stays.
+   */
+  const stored = <T,>(value: T): T => {
+    void failedSaves;
+    return value;
+  };
+
   async function changeVisibleHours(start: number, end: number) {
-    try { settings = await setSetting('visibleHours', { start, end }); onsettingschange?.(settings); }
+    try { settings = await save('visibleHours', { start, end }); onsettingschange?.(settings); }
     catch (e) { note = { text: String(e), kind: "error" }; }
   }
   async function changeVisibleHoursFit(on: boolean) {
-    try { settings = await setSetting('visibleHoursFit', on); onsettingschange?.(settings); }
+    try { settings = await save('visibleHoursFit', on); onsettingschange?.(settings); }
     catch (e) { note = { text: String(e), kind: 'error' }; }
   }
   async function changeShowWeekNumbers(on: boolean) {
-    try { settings = await setSetting('showWeekNumbers', on); onsettingschange?.(settings); }
+    try { settings = await save('showWeekNumbers', on); onsettingschange?.(settings); }
     catch (e) { note = { text: String(e), kind: 'error' }; }
   }
   async function changeHideWeekends(on: boolean) {
-    try { settings = await setSetting('hideWeekends', on); onsettingschange?.(settings); }
+    try { settings = await save('hideWeekends', on); onsettingschange?.(settings); }
     catch (e) { note = { text: String(e), kind: 'error' }; }
   }
 
@@ -53,13 +78,13 @@
    *  release: zooming under a dragging hand would move the slider itself. */
   let scalePreview = $state<number | null>(null);
   async function saveInterfaceScale(percent: number) {
-    try { settings = await setSetting('interfaceScalePercent', percent); onsettingschange?.(settings); }
+    try { settings = await save('interfaceScalePercent', percent); onsettingschange?.(settings); }
     catch (e) { note = { text: String(e), kind: "error" }; }
     finally { scalePreview = null; }
   }
   async function changeShowDeclinedEvents(on: boolean) {
-    try { settings = await setSetting('showDeclinedEvents', on); onsettingschange?.(settings); }
-    catch (e) { note = { text: String(e), kind: 'error' }; settings = settings ? { ...settings } : null; }
+    try { settings = await save('showDeclinedEvents', on); onsettingschange?.(settings); }
+    catch (e) { note = { text: String(e), kind: 'error' }; }
   }
   /** What has been hidden (`hidden.ts`), read once as the modal opens.
    *  `null` until it lands. A failed read lists nothing rather than an
@@ -76,7 +101,7 @@
     }
   }
   async function changeCombineIdenticalEvents(on: boolean) {
-    try { settings = await setSetting('combineIdenticalEvents', on); onsettingschange?.(settings); }
+    try { settings = await save('combineIdenticalEvents', on); onsettingschange?.(settings); }
     catch (e) { note = { text: String(e), kind: 'error' }; }
   }
   let {
@@ -197,7 +222,7 @@
     menubarBusy = true;
     sectionsNote = { text: 'Applying…', kind: 'info' };
     try {
-      settings = await setSetting('menubarSections', { earlier, tomorrow, daysAhead });
+      settings = await save('menubarSections', { earlier, tomorrow, daysAhead });
       onsettingschange?.(settings);
       sectionsNote = { text: 'Saved', kind: 'info' };
     } catch (e) { sectionsNote = { text: String(e), kind: 'error' }; }
@@ -224,7 +249,7 @@
     menubarBusy = true;
     quietNote = { text: 'Applying…', kind: 'info' };
     try {
-      settings = await setSetting('quietEvents', { titles, match, menubar, reminders });
+      settings = await save('quietEvents', { titles, match, menubar, reminders });
       if (where === 'titles') quietText = (settings.quietTitles ?? []).join('\n');
       onsettingschange?.(settings);
       quietNote = { text: 'Saved', kind: 'info' };
@@ -265,7 +290,7 @@
     menubarBusy = true;
     formatNote = { text: 'Applying…', kind: 'info' };
     try {
-      settings = await setSetting('menubarLabelFormat', template);
+      settings = await save('menubarLabelFormat', template);
       meetingFormat = settings.menubarLabelFormat;
       formatNote = { text: 'Saved', kind: 'info' };
       onsettingschange?.(settings);
@@ -275,7 +300,7 @@
 
   async function saveMenuDate(format: AppSettings['menubarDateFormat'], custom = settings?.menubarDateCustom ?? '%-d') {
     try {
-      settings = await setSetting('menubarDateFormat', { format, custom });
+      settings = await save('menubarDateFormat', { format, custom });
       menuDateCustom = settings.menubarDateCustom;
       menuDateNote = '';
       onsettingschange?.(settings);
@@ -297,7 +322,7 @@
     menubarBusy = true;
     say({ text: 'Applying…', kind: 'info' });
     try {
-      settings = await setSetting('menubarPreferences', { dayView, label, joinMinutes, labelHours });
+      settings = await save('menubarPreferences', { dayView, label, joinMinutes, labelHours });
       onsettingschange?.(settings);
       say({ text: 'Saved', kind: 'info' });
     } catch (e) { say({ text: String(e), kind: 'error' }); }
@@ -429,7 +454,7 @@
     settings !== null && z2Valid && z2Choice !== (settings.secondTimezone ?? ''));
   async function applySecondZone() {
     try {
-      settings = await setSetting('secondTimezone', z2Choice === '' ? null : z2Choice);
+      settings = await save('secondTimezone', z2Choice === '' ? null : z2Choice);
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
@@ -453,10 +478,10 @@
     if (!choice) return;
     try {
       if (choice.days !== undefined) {
-        await setSetting('weekViewDays', choice.days);
-        settings = await setSetting('weekStartsToday', true);
+        await save('weekViewDays', choice.days);
+        settings = await save('weekStartsToday', true);
       } else {
-        settings = await setSetting('weekStart', choice.id as WeekStartDay);
+        settings = await save('weekStart', choice.id as WeekStartDay);
       }
       onsettingschange?.(settings);
     } catch (e) {
@@ -475,8 +500,8 @@
   async function saveDefaultView(choice: DefaultViewChoice) {
     try {
       settings = choice === 'last'
-        ? await setSetting('defaultViewFollowsLast', true)
-        : await setSetting('defaultView', choice);
+        ? await save('defaultViewFollowsLast', true)
+        : await save('defaultView', choice);
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
@@ -484,13 +509,13 @@
   }
 
   async function saveDateFormat(format: DateFormat) {
-    try { settings = await setSetting('dateFormat', format); onsettingschange?.(settings); }
+    try { settings = await save('dateFormat', format); onsettingschange?.(settings); }
     catch (e) { note = { text: String(e), kind: 'error' }; }
   }
 
   async function saveTimeFormat(format: TimeFormat) {
     try {
-      settings = await setSetting('timeFormat', format);
+      settings = await save('timeFormat', format);
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
@@ -525,7 +550,7 @@
     note = null;
     appearanceQueue = appearanceQueue.then(async () => {
       try {
-        const stored = await setSetting('appearancePreferences', {
+        const stored = await save('appearancePreferences', {
           backgroundTransparency: requested.backgroundTransparency,
           eventTransparency: requested.eventTransparency,
           eventCornerStyle: requested.eventCornerStyle,
@@ -585,34 +610,33 @@
       // deleting the assignment and reddening no test at all. What the save
       // has to guarantee is that the value was *stored*, and the spec asserts
       // that by reopening the modal, which re-fetches.
-      await setSetting('syncIntervalMs', msOfMinutes(minutes));
+      await save('syncIntervalMs', msOfMinutes(minutes));
       intervalNote = { text: 'Saved.', kind: 'info' };
     } catch (e) {
       intervalNote = { text: String(e), kind: 'error' };
     }
   }
 
-  /** Saves a new fallback list, keeping what the backend still holds when it
-   *  refuses — the same repair `toggleNotifications` makes. */
-  async function saveFallback(minutes: number[]) {
+  /** Saves a new fallback list, and answers whether it was. */
+  async function saveFallback(minutes: number[]): Promise<boolean> {
     note = null;
     try {
-      settings = await setSetting('fallbackReminderMinutes', minutes);
+      settings = await save('fallbackReminderMinutes', minutes);
       if (settings) onsettingschange?.(settings);
+      return true;
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      settings = settings ? { ...settings } : null;
+      return false;
     }
   }
 
   async function saveDefaultCalendar(id: number | null) {
     note = null;
     try {
-      settings = await setSetting('defaultCalendarId', id);
+      settings = await save('defaultCalendarId', id);
       if (settings) onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      settings = settings ? { ...settings } : null;
     }
   }
 
@@ -625,7 +649,7 @@
 
     durationNote = null;
     try {
-      settings = await setSetting('defaultEventDurationMinutes', minutes);
+      settings = await save('defaultEventDurationMinutes', minutes);
       durationText = String(settings.defaultEventDurationMinutes);
       onsettingschange?.(settings);
       durationNote = { text: 'Saved.', kind: 'info' };
@@ -650,15 +674,13 @@
     return calendarColor(id, calendars) ?? 'var(--accent)';
   });
 
-  /** Same repair as `toggleNotifications` when the backend refuses. */
   async function toggleWeather(on: boolean) {
     note = null;
     try {
-      settings = await setSetting('weatherEnabled', on);
+      settings = await save('weatherEnabled', on);
       if (settings) onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      settings = settings ? { ...settings } : null;
     }
   }
 
@@ -690,22 +712,20 @@
   async function toggleUpdateCheck(on: boolean) {
     aboutNote = null;
     try {
-      settings = await setSetting('updateCheck', on);
+      settings = await save('updateCheck', on);
       if (settings) onsettingschange?.(settings);
     } catch (e) {
       aboutNote = String(e);
-      settings = settings ? { ...settings } : null;
     }
   }
 
   async function togglePhotonPlaces(on: boolean) {
     note = null;
     try {
-      settings = await setSetting('photonPlaces', on);
+      settings = await save('photonPlaces', on);
       if (settings) onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      settings = settings ? { ...settings } : null;
     }
   }
 
@@ -713,44 +733,39 @@
    *  no third variant a select could send. */
   async function saveTemperatureUnit(unit: TemperatureUnit) {
     try {
-      settings = await setSetting('temperatureUnit', unit);
+      settings = await save('temperatureUnit', unit);
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
     }
   }
 
-  /** #137's switch, `toggleNotifications`' shape and its repair. */
+  /** #137's switch, `toggleNotifications`' shape. */
   async function toggleTaskNotifications(on: boolean) {
     note = null;
     try {
-      settings = await setSetting('taskNotificationsEnabled', on);
+      settings = await save('taskNotificationsEnabled', on);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      settings = settings ? { ...settings } : null;
     }
   }
 
-  /** #150's switch, the same shape and repair as the two above. */
+  /** #150's switch, the same shape as the two above. */
   async function toggleKeepReminders(on: boolean) {
     note = null;
     try {
-      settings = await setSetting('keepRemindersOnScreen', on);
+      settings = await save('keepRemindersOnScreen', on);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      settings = settings ? { ...settings } : null;
     }
   }
 
   async function toggleNotifications(on: boolean) {
     note = null;
     try {
-      settings = await setSetting('notificationsEnabled', on);
+      settings = await save('notificationsEnabled', on);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      // The click already flipped the checkbox; put it back to what the
-      // backend still holds, the same repair `CalendarPopover` makes.
-      settings = settings ? { ...settings } : null;
     }
   }
 
@@ -920,38 +935,31 @@
   async function toggleShowDate(on: boolean) {
     dateNote = { text: 'Applying…', kind: 'info' };
     try {
-      settings = await setSetting('showDate', on);
+      settings = await save('showDate', on);
       dateNote = { text: 'Saved', kind: 'info' };
     } catch (e) {
       dateNote = { text: String(e), kind: 'error' };
-      // Same checkbox repair as `toggleTrayIcon`.
-      settings = settings ? { ...settings } : null;
     }
   }
 
   /** Answers beside the box, as `toggleShowDate` does. */
   let trayWhiteNote = $state<{ text: string; kind: 'info' | 'error' } | null>(null);
-  async function toggleTrayIconWhite(box: HTMLInputElement) {
+  async function toggleTrayIconWhite(on: boolean) {
     trayWhiteNote = { text: 'Applying…', kind: 'info' };
     try {
-      settings = await setSetting('trayIconWhite', box.checked);
+      settings = await save('trayIconWhite', on);
       trayWhiteNote = { text: 'Saved', kind: 'info' };
     } catch (e) {
       trayWhiteNote = { text: String(e), kind: 'error' };
-      // The click already flipped the box. Put back by hand: what is stored
-      // has not changed, so Svelte sees nothing to draw again.
-      box.checked = settings?.trayIconWhite ?? false;
     }
   }
 
   async function toggleTrayIcon(on: boolean) {
     note = null;
     try {
-      settings = await setSetting('trayIcon', on);
+      settings = await save('trayIcon', on);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      // Same checkbox repair as `toggleNotifications`.
-      settings = settings ? { ...settings } : null;
     }
   }
 
@@ -1017,7 +1025,7 @@
     if (row === null) return;
     note = null;
     try {
-      settings = await setSetting(dark ? 'autoDarkTheme' : 'autoLightTheme', APPEARANCE_OPTIONS[row][0]);
+      settings = await save(dark ? 'autoDarkTheme' : 'autoLightTheme', APPEARANCE_OPTIONS[row][0]);
       onsettingschange?.(settings);
       // The "Follow the desktop" card is drawn in what it resolves to now.
       loadPreviews();
@@ -1029,7 +1037,7 @@
   async function saveAppearance(appearance: Appearance) {
     note = null;
     try {
-      settings = await setSetting('appearance', appearance);
+      settings = await save('appearance', appearance);
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
@@ -1041,19 +1049,17 @@
   async function toggleOmarchyFont(on: boolean) {
     note = null;
     try {
-      settings = await setSetting('useOmarchyFont', on);
+      settings = await save('useOmarchyFont', on);
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      // Same checkbox repair as `toggleNotifications`.
-      settings = settings ? { ...settings } : null;
     }
   }
 
   async function saveWindowFrame(frame: WindowFrame) {
     note = null;
     try {
-      settings = await setSetting('windowFrame', frame);
+      settings = await save('windowFrame', frame);
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
@@ -1063,11 +1069,10 @@
   async function saveLocationClick(choice: LocationClick) {
     note = null;
     try {
-      settings = await setSetting('locationClick', choice);
+      settings = await save('locationClick', choice);
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      settings = settings ? { ...settings } : null;
     }
   }
 
@@ -1081,37 +1086,30 @@
   async function toggleQuitOnClose(on: boolean) {
     note = null;
     try {
-      settings = await setSetting('quitOnClose', on);
+      settings = await save('quitOnClose', on);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      // Same checkbox repair as `toggleNotifications`.
-      settings = settings ? { ...settings } : null;
     }
   }
 
   async function saveHistorySpan(months: HistorySpan) {
     note = null;
     try {
-      settings = await setSetting('historySpan', months);
+      settings = await save('historySpan', months);
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      settings = settings ? { ...settings } : null;
     }
   }
 
   async function saveStartOnLogin(mode: StartOnLogin) {
     note = null;
     try {
-      settings = await setSetting('startOnLogin', mode);
+      settings = await save('startOnLogin', mode);
       // App holds the first-run card, which this answers too.
       onsettingschange?.(settings);
     } catch (e) {
       note = { text: String(e), kind: 'error' };
-      // Same repair as `toggleNotifications`: re-assign so the select snaps
-      // back to what is actually stored rather than keeping the value the
-      // browser already painted.
-      settings = settings ? { ...settings } : null;
     }
   }
 
@@ -1308,9 +1306,7 @@
           <select
             id="default-cal"
             disabled={!settings}
-            value={settings?.defaultCalendarId ?? ''}
-            onchange={(e) => {
-              const v = (e.currentTarget as HTMLSelectElement).value;
+            bind:value={() => stored(settings?.defaultCalendarId ?? ''), (v) => {
               saveDefaultCalendar(v === '' ? null : Number(v));
             }}
           >
@@ -1373,8 +1369,7 @@
           <select
             id="location-click"
             disabled={!settings}
-            value={locationClickShown}
-            onchange={(e) => saveLocationClick((e.currentTarget as HTMLSelectElement).value as LocationClick)}
+            bind:value={() => stored(locationClickShown), (v) => saveLocationClick(v as LocationClick)}
           >
             {#each locationClickOptions(settings?.desktop ?? 'linux') as [id, label] (id)}
               <option value={id}>{label}</option>
@@ -1394,7 +1389,7 @@
 
       <div class="row section-start">
         <label class="lab" for="date-format">Show dates as</label>
-        <div class="inline"><select id="date-format" disabled={!settings} value={settings?.dateFormat ?? 'locale'} onchange={(e) => saveDateFormat(e.currentTarget.value as DateFormat)}>
+        <div class="inline"><select id="date-format" disabled={!settings} bind:value={() => stored(settings?.dateFormat ?? 'locale'), (v) => saveDateFormat(v as DateFormat)}>
           {#each DATE_FORMATS as f}<option value={f.value}>{f.label}</option>{/each}
         </select></div>
       </div>
@@ -1406,9 +1401,7 @@
           <select
             id="time-format"
             disabled={!settings}
-            value={settings?.timeFormat ?? '24h'}
-            onchange={(e) =>
-              saveTimeFormat((e.currentTarget as HTMLSelectElement).value as TimeFormat)}
+            bind:value={() => stored(settings?.timeFormat ?? '24h'), (v) => saveTimeFormat(v as TimeFormat)}
           >
             <!-- Each option prints an actual time rather than naming the
                  convention, because "24-hour" is a word you have to translate
@@ -1469,9 +1462,8 @@
       <label class="check">
         <input
           type="checkbox"
-          checked={settings?.quitOnClose ?? false}
+          bind:checked={() => stored(settings?.quitOnClose ?? false), (on) => toggleQuitOnClose(on)}
           disabled={!settings}
-          onchange={(e) => toggleQuitOnClose(e.currentTarget.checked)}
         />
         Closing the window quits OmaCal
       </label>
@@ -1487,9 +1479,7 @@
           <select
             id="start-on-login"
             disabled={!settings}
-            value={settings?.startOnLogin ?? 'off'}
-            onchange={(e) =>
-              saveStartOnLogin((e.currentTarget as HTMLSelectElement).value as StartOnLogin)}
+            bind:value={() => stored(settings?.startOnLogin ?? 'off'), (v) => saveStartOnLogin(v as StartOnLogin)}
           >
             {#each START_ON_LOGIN_OPTIONS as [mode, label] (mode)}
               <option value={mode}>{label}</option>
@@ -1544,8 +1534,7 @@
            turned on, as promised on the issue. -->
       {#if settings?.desktop === 'omarchy'}
         <label class="check">
-          <input type="checkbox" checked={settings.useOmarchyFont}
-            onchange={(e) => toggleOmarchyFont(e.currentTarget.checked)} />
+          <input type="checkbox" bind:checked={() => stored(settings?.useOmarchyFont ?? false), (on) => toggleOmarchyFont(on)} />
           Use the Omarchy font
         </label>
         <p class="hint">
@@ -1565,9 +1554,7 @@
             <select
               id="window-frame"
               disabled={!settings}
-              value={settings?.windowFrame ?? 'auto'}
-              onchange={(e) =>
-                saveWindowFrame((e.currentTarget as HTMLSelectElement).value as WindowFrame)}
+              bind:value={() => stored(settings?.windowFrame ?? 'auto'), (v) => saveWindowFrame(v as WindowFrame)}
             >
               {#each WINDOW_FRAME_OPTIONS as [id, label] (id)}
                 <option value={id}>{label}</option>
@@ -1590,9 +1577,7 @@
           <select
             id="default-view"
             disabled={!settings}
-            value={settings?.defaultViewFollowsLast ? 'last' : (settings?.defaultView ?? 'week')}
-            onchange={(e) =>
-              saveDefaultView((e.currentTarget as HTMLSelectElement).value as DefaultViewChoice)}
+            bind:value={() => stored(settings?.defaultViewFollowsLast ? 'last' : (settings?.defaultView ?? 'week')), (v) => saveDefaultView(v as DefaultViewChoice)}
           >
             {#each DEFAULT_VIEW_OPTIONS as [id, label] (id)}
               <option value={id}>{label}</option>
@@ -1611,8 +1596,7 @@
           <select
             id="week-view"
             disabled={!settings}
-            value={weekViewChoice}
-            onchange={(e) => saveWeekView((e.currentTarget as HTMLSelectElement).value)}
+            bind:value={() => stored(weekViewChoice), (v) => saveWeekView(v)}
           >
             {#each WEEK_VIEWS as w (w.id)}
               <option value={w.id}>{w.label}</option>
@@ -1633,14 +1617,12 @@
       {/if}
 
       <label class="check">
-        <input type="checkbox" checked={settings?.showWeekNumbers ?? false} disabled={!settings}
-          onchange={(e) => changeShowWeekNumbers(e.currentTarget.checked)} />
+        <input type="checkbox" bind:checked={() => stored(settings?.showWeekNumbers ?? false), (on) => changeShowWeekNumbers(on)} disabled={!settings} />
         Show week numbers
       </label>
 
       <label class="check">
-        <input type="checkbox" checked={settings?.hideWeekends ?? false} disabled={!settings}
-          onchange={(e) => changeHideWeekends(e.currentTarget.checked)} />
+        <input type="checkbox" bind:checked={() => stored(settings?.hideWeekends ?? false), (on) => changeHideWeekends(on)} disabled={!settings} />
         Hide weekends
       </label>
       <p class="hint">
@@ -1682,16 +1664,15 @@
       <section class="appearance-section" aria-labelledby="visible-hours-heading">
         <h2 id="visible-hours-heading">Visible hours</h2>
         <div class="visible-hours-controls">
-          <label>Start time <select aria-label="Visible hours start time" value={settings?.visibleStartHour ?? 0} disabled={!settings} onchange={(e) => changeVisibleHours(Number(e.currentTarget.value), settings?.visibleEndHour ?? 24)}>
+          <label>Start time <select aria-label="Visible hours start time" bind:value={() => stored(settings?.visibleStartHour ?? 0), (v) => changeVisibleHours(Number(v), settings?.visibleEndHour ?? 24)} disabled={!settings}>
             {#each Array.from({ length: 24 }, (_, h) => h) as h}<option value={h} disabled={h >= (settings?.visibleEndHour ?? 24)}>{formatClock(new Date(2020, 0, 1, h).getTime(), settings?.timeFormat ?? '24h')}</option>{/each}
           </select></label>
-          <label>End time <select aria-label="Visible hours end time" value={settings?.visibleEndHour ?? 24} disabled={!settings} onchange={(e) => changeVisibleHours(settings?.visibleStartHour ?? 0, Number(e.currentTarget.value))}>
+          <label>End time <select aria-label="Visible hours end time" bind:value={() => stored(settings?.visibleEndHour ?? 24), (v) => changeVisibleHours(settings?.visibleStartHour ?? 0, Number(v))} disabled={!settings}>
             {#each Array.from({ length: 24 }, (_, h) => h + 1) as h}<option value={h} disabled={h <= (settings?.visibleStartHour ?? 0)}>{h === 24 ? 'Midnight (end of day)' : formatClock(new Date(2020, 0, 1, h).getTime(), settings?.timeFormat ?? '24h')}</option>{/each}
           </select></label>
         </div>
         <label class="check">
-          <input type="checkbox" checked={settings?.visibleHoursFit ?? false} disabled={!settings}
-            onchange={(e) => changeVisibleHoursFit(e.currentTarget.checked)} />
+          <input type="checkbox" bind:checked={() => stored(settings?.visibleHoursFit ?? false), (on) => changeVisibleHoursFit(on)} disabled={!settings} />
           Fit these hours to the window
         </label>
         {#if settings?.visibleHoursFit}
@@ -1754,14 +1735,12 @@
       <section class="appearance-section" aria-labelledby="event-style-heading">
         <h2 id="event-style-heading">Event styling</h2>
         <label class="check">
-          <input type="checkbox" checked={settings?.combineIdenticalEvents ?? false} disabled={!settings}
-            onchange={(e) => changeCombineIdenticalEvents(e.currentTarget.checked)} />
+          <input type="checkbox" bind:checked={() => stored(settings?.combineIdenticalEvents ?? false), (on) => changeCombineIdenticalEvents(on)} disabled={!settings} />
           Combine identical events
         </label>
         <p class="hint">Show matching events once, with a bottom color segment for each calendar. Hover to choose a copy, or select it in the event details.</p>
         <label class="check">
-          <input type="checkbox" checked={settings?.showDeclinedEvents ?? false} disabled={!settings}
-            onchange={(e) => changeShowDeclinedEvents(e.currentTarget.checked)} />
+          <input type="checkbox" bind:checked={() => stored(settings?.showDeclinedEvents ?? false), (on) => changeShowDeclinedEvents(on)} disabled={!settings} />
           Show meetings I've declined
         </label>
         <p class="hint">Struck through, rather than hidden. Removing somebody else's meeting from your calendar declines it, so with this off it disappears.</p>
@@ -1857,9 +1836,8 @@
       <label class="check section-start">
         <input
           type="checkbox"
-          checked={settings?.weatherEnabled ?? true}
+          bind:checked={() => stored(settings?.weatherEnabled ?? true), (on) => toggleWeather(on)}
           disabled={!settings}
-          onchange={(e) => toggleWeather(e.currentTarget.checked)}
         />
         Weather in the day headers
       </label>
@@ -1873,9 +1851,8 @@
       <label class="check section-start">
         <input
           type="checkbox"
-          checked={settings?.photonPlaces ?? false}
+          bind:checked={() => stored(settings?.photonPlaces ?? false), (on) => togglePhotonPlaces(on)}
           disabled={!settings}
-          onchange={(e) => togglePhotonPlaces(e.currentTarget.checked)}
         />
         Suggest places from OpenStreetMap (Photon)
       </label>
@@ -1892,11 +1869,7 @@
             <select
               id="temperature-unit"
               disabled={!settings}
-              value={settings?.temperatureUnit ?? 'celsius'}
-              onchange={(e) =>
-                saveTemperatureUnit(
-                  (e.currentTarget as HTMLSelectElement).value as TemperatureUnit,
-                )}
+              bind:value={() => stored(settings?.temperatureUnit ?? 'celsius'), (v) => saveTemperatureUnit(v as TemperatureUnit)}
             >
               <!-- Each option prints a temperature rather than naming the
                    scale, `time-format`'s reason: "Celsius" is a word you have
@@ -1944,9 +1917,8 @@
       <label class="check section-start">
         <input
           type="checkbox"
-          checked={settings?.trayIcon ?? true}
+          bind:checked={() => stored(settings?.trayIcon ?? true), (on) => toggleTrayIcon(on)}
           disabled={!settings}
-          onchange={(e) => toggleTrayIcon(e.currentTarget.checked)}
         />
         Show the tray icon
       </label>
@@ -1978,9 +1950,8 @@
         <label class="check">
           <input
             type="checkbox"
-            checked={settings?.trayIconWhite ?? false}
+            bind:checked={() => stored(settings?.trayIconWhite ?? false), (on) => toggleTrayIconWhite(on)}
             disabled={!settings}
-            onchange={(e) => toggleTrayIconWhite(e.currentTarget)}
           />
           {settings?.desktop === 'macos' ? "Match the menu bar's color" : 'White tray icon'}
         </label>
@@ -2001,9 +1972,8 @@
         <label class="check">
           <input
             type="checkbox"
-            checked={settings?.showDate ?? false}
+            bind:checked={() => stored(settings?.showDate ?? false), (on) => toggleShowDate(on)}
             disabled={!settings}
-            onchange={(e) => toggleShowDate(e.currentTarget.checked)}
           />
           Show today's date
         </label>
@@ -2015,8 +1985,7 @@
       {#if settings?.showDate}
       <div class="row">
         <label class="lab" for="menubar-date-format">Menu-bar date format</label>
-        <select id="menubar-date-format" disabled={!settings} value={settings?.menubarDateFormat ?? 'general'}
-          onchange={e => saveMenuDate(e.currentTarget.value as AppSettings['menubarDateFormat'])}>
+        <select id="menubar-date-format" disabled={!settings} bind:value={() => stored(settings?.menubarDateFormat ?? 'general'), (v) => saveMenuDate(v as AppSettings['menubarDateFormat'])}>
           <option value="general">Follow General date format</option>
           {#each DATE_FORMATS as f}<option value={f.value}>{f.label}</option>{/each}
           <option value="custom">Custom</option>
@@ -2041,8 +2010,7 @@
         <h2 id="menubar-heading">Menu bar calendar</h2>
         <div class="inline">
           <label class="check"><input type="checkbox" disabled={!settings || menubarBusy}
-            checked={settings?.menubarLabel ?? true}
-            onchange={(e) => saveMenubar(undefined, e.currentTarget.checked, undefined, 'label')} />
+            bind:checked={() => stored(settings?.menubarLabel ?? true), (on) => saveMenubar(undefined, on, undefined, 'label')} />
             Show meeting title and countdown</label>
           {#if labelNote}
             <span class="rownote" class:err={labelNote.kind === 'error'}
@@ -2097,8 +2065,7 @@
         {#if formatNote?.kind === 'error'}<p class="note err" role="alert">{formatNote.text}</p>{/if}
         <label class="lab" for="menubar-view">Popup view</label>
         <div class="inline">
-          <select id="menubar-view" disabled={!settings || menubarBusy} value={settings?.menubarDayView ? 'day' : 'agenda'}
-            onchange={(e) => saveMenubar(e.currentTarget.value === 'day', undefined, undefined, 'view')}>
+          <select id="menubar-view" disabled={!settings || menubarBusy} bind:value={() => stored(settings?.menubarDayView ? 'day' : 'agenda'), (v) => saveMenubar(v === 'day', undefined, undefined, 'view')}>
             <option value="agenda">Agenda list</option><option value="day">Full day view</option>
           </select>
           {#if viewNote}
@@ -2108,8 +2075,7 @@
         </div>
         <label class="lab" for="menubar-join">Show Join before a meeting</label>
         <div class="inline">
-          <select id="menubar-join" disabled={!settings || menubarBusy} value={settings?.menubarJoinMinutes ?? 5}
-            onchange={(e) => saveMenubar(undefined, undefined, Number(e.currentTarget.value), 'join')}>
+          <select id="menubar-join" disabled={!settings || menubarBusy} bind:value={() => stored(settings?.menubarJoinMinutes ?? 5), (v) => saveMenubar(undefined, undefined, Number(v), 'join')}>
             {#each [0, 1, 5, 10, 15, 30, 60] as minutes}
               <option value={minutes}>{minutes === 0 ? 'At start time' : `${minutes} minutes before`}</option>
             {/each}
@@ -2133,8 +2099,7 @@
         <p class="hint">Today is always shown in full. When today is over, the next day with anything takes its place.</p>
         <div class="inline">
           <label class="lab" for="menubar-earlier">Earlier today</label>
-          <select id="menubar-earlier" disabled={!settings || menubarBusy} value={settings?.menubarEarlier ?? 'folded'}
-            onchange={(e) => saveSections({ earlier: e.currentTarget.value as 'folded' | 'off' }, 'earlier')}>
+          <select id="menubar-earlier" disabled={!settings || menubarBusy} bind:value={() => stored(settings?.menubarEarlier ?? 'folded'), (v) => saveSections({ earlier: v as 'folded' | 'off' }, 'earlier')}>
             <option value="folded">Folded into one line</option>
             <option value="off">Hidden</option>
           </select>
@@ -2142,15 +2107,13 @@
         </div>
         <div class="inline">
           <label class="check"><input type="checkbox" disabled={!settings || menubarBusy}
-            checked={settings?.menubarTomorrow ?? true}
-            onchange={(e) => saveSections({ tomorrow: e.currentTarget.checked }, 'tomorrow')} />
+            bind:checked={() => stored(settings?.menubarTomorrow ?? true), (on) => saveSections({ tomorrow: on }, 'tomorrow')} />
             Tomorrow</label>
           {#if sectionsNote && sectionsWhere === 'tomorrow'}<span class="rownote" class:err={sectionsNote.kind === 'error'} data-testid="menubar-sections-note">{sectionsNote.text}</span>{/if}
         </div>
         <div class="inline">
           <label class="lab" for="menubar-days-ahead">Further days</label>
-          <select id="menubar-days-ahead" disabled={!settings || menubarBusy} value={settings?.menubarDaysAhead ?? 0}
-            onchange={(e) => saveSections({ daysAhead: Number(e.currentTarget.value) }, 'days')}>
+          <select id="menubar-days-ahead" disabled={!settings || menubarBusy} bind:value={() => stored(settings?.menubarDaysAhead ?? 0), (v) => saveSections({ daysAhead: Number(v) }, 'days')}>
             {#each [0, 1, 2, 3, 4, 5, 6] as n}
               <option value={n}>{n === 0 ? 'None' : n === 1 ? '1 day' : `${n} days`}</option>
             {/each}
@@ -2190,8 +2153,7 @@
         {#if quietNote?.kind === 'error' && quietWhere === 'titles'}<p class="note err" role="alert">{quietNote.text}</p>{/if}
         <div class="inline">
           <label class="lab" for="quiet-match">Match</label>
-          <select id="quiet-match" disabled={!settings || menubarBusy} value={settings?.quietMatch ?? 'exact'}
-            onchange={(e) => saveQuiet({ match: e.currentTarget.value as 'exact' | 'contains' }, 'match')}>
+          <select id="quiet-match" disabled={!settings || menubarBusy} bind:value={() => stored(settings?.quietMatch ?? 'exact'), (v) => saveQuiet({ match: v as 'exact' | 'contains' }, 'match')}>
             <option value="exact">Exact title</option>
             <option value="contains">Title contains</option>
           </select>
@@ -2199,15 +2161,13 @@
         </div>
         <div class="inline">
           <label class="check"><input type="checkbox" disabled={!settings || menubarBusy}
-            checked={settings?.quietMenubar ?? true}
-            onchange={(e) => saveQuiet({ menubar: e.currentTarget.checked }, 'menubar')} />
+            bind:checked={() => stored(settings?.quietMenubar ?? true), (on) => saveQuiet({ menubar: on }, 'menubar')} />
             Hide from the menu bar</label>
           {#if quietNote && quietWhere === 'menubar'}<span class="rownote" class:err={quietNote.kind === 'error'} data-testid="quiet-note">{quietNote.text}</span>{/if}
         </div>
         <div class="inline">
           <label class="check"><input type="checkbox" disabled={!settings || menubarBusy}
-            checked={settings?.quietReminders ?? true}
-            onchange={(e) => saveQuiet({ reminders: e.currentTarget.checked }, 'reminders')} />
+            bind:checked={() => stored(settings?.quietReminders ?? true), (on) => saveQuiet({ reminders: on }, 'reminders')} />
             Hide from reminders</label>
           {#if quietNote && quietWhere === 'reminders'}<span class="rownote" class:err={quietNote.kind === 'error'} data-testid="quiet-note">{quietNote.text}</span>{/if}
         </div>
@@ -2463,9 +2423,8 @@
           <label class="check">
             <input
               type="checkbox"
-              checked={settings?.updateCheck ?? true}
+              bind:checked={() => stored(settings?.updateCheck ?? true), (on) => toggleUpdateCheck(on)}
               disabled={!settings}
-              onchange={(e) => toggleUpdateCheck(e.currentTarget.checked)}
             />
             Check for updates
           </label>
@@ -2504,9 +2463,8 @@
       <label class="check">
         <input
           type="checkbox"
-          checked={settings?.notificationsEnabled ?? true}
+          bind:checked={() => stored(settings?.notificationsEnabled ?? true), (on) => toggleNotifications(on)}
           disabled={!settings}
-          onchange={(e) => toggleNotifications(e.currentTarget.checked)}
         />
         Show reminders
       </label>
@@ -2516,9 +2474,8 @@
       <label class="check">
         <input
           type="checkbox"
-          checked={settings?.taskNotificationsEnabled ?? true}
+          bind:checked={() => stored(settings?.taskNotificationsEnabled ?? true), (on) => toggleTaskNotifications(on)}
           disabled={!settings}
-          onchange={(e) => toggleTaskNotifications(e.currentTarget.checked)}
         />
         Announce tasks when they are due
       </label>
@@ -2536,9 +2493,8 @@
         <label class="check">
           <input
             type="checkbox"
-            checked={settings?.keepRemindersOnScreen ?? false}
+            bind:checked={() => stored(settings?.keepRemindersOnScreen ?? false), (on) => toggleKeepReminders(on)}
             disabled={!settings}
-            onchange={(e) => toggleKeepReminders(e.currentTarget.checked)}
           />
           Keep reminders on screen until dismissed
         </label>
@@ -2582,20 +2538,23 @@
                 if (!Number.isFinite(n) || n < 0 || !settings) return;
                 const next = [...settings.fallbackReminderMinutes];
                 next[i] = Math.round(n) * REMINDER_UNITS[reminderUnitOf(m)];
-                saveFallback(next);
+                const box = e.currentTarget;
+                // By hand, where the rest use `stored`: a number box would
+                // bind on every keystroke, and this one saves when it is left.
+                void saveFallback(next).then((saved) => {
+                  if (!saved) box.value = String(reminderAmountOf(m));
+                });
               }}
             />
             <select
               aria-label="Fallback unit"
-              value={reminderUnitOf(m)}
-              disabled={!settings}
-              onchange={(e) => {
+              bind:value={() => stored(reminderUnitOf(m)), (v) => {
                 if (!settings) return;
-                const unit = (e.currentTarget as HTMLSelectElement).value;
                 const next = [...settings.fallbackReminderMinutes];
-                next[i] = reminderAmountOf(m) * REMINDER_UNITS[unit];
+                next[i] = reminderAmountOf(m) * REMINDER_UNITS[v];
                 saveFallback(next);
               }}
+              disabled={!settings}
             >
               <option value="minutes">minutes</option>
               <option value="hours">hours</option>

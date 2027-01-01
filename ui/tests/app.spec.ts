@@ -8501,6 +8501,89 @@ test.describe("App: showing today's date", () => {
     await expect(modal.getByRole('alert')).toHaveCount(0);
   });
 
+  /**
+   * A click or a pick changes the control before anything is saved, so when
+   * the save fails the control has to be put back, or it shows a choice
+   * OmaCal does not have. Every switch, menu, slider and number in the
+   * dialog, whatever pane it is in (they are all in the page at once), so one
+   * added later is held to it too.
+   *
+   * Text boxes are the exception on purpose: they have a Save button, and what
+   * somebody typed is theirs to try again with.
+   */
+  for (const desktop of ['linux', 'omarchy', 'macos'] as const) {
+    test(`every control in Settings goes back when its save fails, on ${desktop}`, async ({ page }) => {
+      await page.addInitScript(([k, d]) => sessionStorage.setItem(k, JSON.stringify({
+        desktop: d, showDate: true, menubarDateFormat: 'general', fallbackReminderMinutes: [10],
+      })), ['omacal-stub-settings', desktop] as const);
+      await page.goto(app('writable'));
+      await page.getByRole('button', { name: 'Menu' }).click();
+      await page.getByRole('button', { name: 'Settings…' }).click();
+      const modal = page.getByRole('dialog', { name: 'Settings' });
+      await expect(modal.getByLabel('Show times as')).toBeEnabled();
+
+      const { tried, wrong } = await modal.evaluate(async (el) => {
+        type Control = HTMLInputElement & HTMLSelectElement;
+        const settle = () => new Promise((r) => setTimeout(r, 60));
+        const isMenu = (c: Control) => c.tagName === 'SELECT';
+        const isSwitch = (c: Control) => ['checkbox', 'radio'].includes(c.type);
+        const shown = (c: Control) => (isSwitch(c) ? String(c.checked) : c.value);
+        const saves = () => window.__harness.calls.filter((c) => c.cmd === 'set_setting').length;
+        const tried: string[] = [];
+        const wrong: string[] = [];
+        window.__harness.failEverySetting('Could not save.');
+        for (const c of el.querySelectorAll<Control>(
+          'select, input[type=checkbox], input[type=radio], input[type=range], input[type=number]')) {
+          if (c.disabled) continue;
+          const name = c.labels?.[0]?.textContent?.trim().replace(/\s+/g, ' ').slice(0, 40)
+            || c.getAttribute('aria-label') || c.id;
+          const before = shown(c);
+          const asked = saves();
+          if (isMenu(c)) {
+            const other = [...c.options].find((o) => !o.disabled && o.value !== c.value);
+            if (!other) continue;
+            c.value = other.value;
+          } else if (!isSwitch(c)) {
+            c.value = String(Number(c.value) + Number(c.step || 1));
+            c.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          if (isSwitch(c)) c.click();
+          else c.dispatchEvent(new Event('change', { bubbles: true }));
+          await settle();
+          // The calendar list saves elsewhere and has its own specs; a radio
+          // already chosen, and a box with a Save button, save nothing here.
+          if (saves() === asked) continue;
+          tried.push(name);
+          if (shown(c) !== before) wrong.push(`${name}: stored ${before}, shows ${shown(c)}`);
+        }
+        return { tried, wrong };
+      });
+      expect(wrong).toEqual([]);
+      // So that a renamed command or a page that never loaded cannot pass.
+      expect(tried.length, tried.join(', ')).toBeGreaterThan(40);
+    });
+  }
+
+  /** The same by hand, on a menu that keeps the keyboard focus: Svelte treats
+   *  a focused menu apart. And the next pick, once saving works, is saved. */
+  test('a focused menu goes back too, and the next pick is saved', async ({ page }) => {
+    await page.goto(app('writable'));
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('button', { name: 'Settings…' }).click();
+    const times = page.getByRole('dialog', { name: 'Settings' }).getByLabel('Show times as');
+    await expect(times).toHaveValue('24h');
+    await page.evaluate(() => window.__harness.failNextSetting('timeFormat', 'Could not save.'));
+    await times.focus();
+    await times.selectOption('12h');
+    await expect(page.getByText('Could not save.')).toBeVisible();
+    await expect(times).toBeFocused();
+    await expect(times).toHaveValue('24h');
+
+    await times.selectOption('12h');
+    await expect.poll(() => page.evaluate(() => window.__harness.settingValues('timeFormat'))).toEqual(['12h', '12h']);
+    await expect(times).toHaveValue('12h');
+  });
+
   /** #300. Named for what it does on each desktop: a Linux panel gets a white
    *  icon, and macOS picks white or black itself. */
   for (const [desktop, label, hint] of [
