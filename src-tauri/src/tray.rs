@@ -680,7 +680,7 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
 /// **Untested, like [`build`]** — every decision it carries was made by
 /// [`rows`] and [`menu_title`], which are; what is left is Tauri and AppKit.
 fn apply(app: &AppHandle, feed: &crate::upcoming::Feed, now_ms: i64,
-         fmt: crate::settings::TimeFormat, date_icon: bool) -> tauri::Result<()> {
+         fmt: crate::settings::TimeFormat, date_icon: bool, white_icon: bool) -> tauri::Result<()> {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return Ok(()); // Tray turned off, or never built. Nothing to dress.
     };
@@ -767,11 +767,10 @@ fn apply(app: &AppHandle, feed: &crate::upcoming::Feed, now_ms: i64,
     // turns, because the minute tick is already here and a comparison
     // against the icon currently shown is not something the tray can be
     // asked for.
-    tray.set_icon(Some(if date_icon && !cfg!(target_os = "macos") {
-        crate::tray_date::icon_for(crate::today_of_month(now_ms, &tz))
-    } else {
-        crate::tray_date::mark()
-    }))?;
+    let day = date_icon.then(|| crate::today_of_month(now_ms, &tz));
+    let (icon, template) = crate::tray_date::face(day, white_icon, cfg!(target_os = "macos"));
+    // Both at once: macOS draws the icon twice, visibly, when told apart.
+    tray.set_icon_with_as_template(Some(icon), template)?;
 
     Ok(())
 }
@@ -824,7 +823,7 @@ pub(crate) fn refresh(app: &AppHandle) {
             let _ = join.set_visible(settings.tray_icon && call.is_some());
             let _ = join.set_tooltip(call.map(|e| format!("Join {}", e.title.as_deref().unwrap_or(UNTITLED))));
         }
-        if let Err(e) = apply(&app, &feed, now, settings.time_format, settings.show_date) {
+        if let Err(e) = apply(&app, &feed, now, settings.time_format, settings.show_date, settings.tray_icon_white) {
             tracing::warn!(%e, "could not update the tray menu");
         }
     });

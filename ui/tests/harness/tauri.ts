@@ -841,6 +841,7 @@ type StubSettings = {
   showDeclinedEvents: boolean;
   calendarGroups: { name: string; calendarIds: number[] }[];
   showDate: boolean;
+  trayIconWhite: boolean;
   menubarDayView?: boolean;
   menubarLabel?: boolean;
   menubarJoinMinutes?: number;
@@ -963,6 +964,7 @@ const DEFAULT_SETTINGS: StubSettings = {
   calendarGroups: [],
   // The mark, which is what the tray has always worn.
   showDate: false,
+  trayIconWhite: false,
   // The grid's own 70, so every column golden holds.
   hourHeight: 70,
   tasksWidth: 288,

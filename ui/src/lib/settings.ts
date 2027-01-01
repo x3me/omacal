@@ -246,6 +246,9 @@ export type AppSettings = {
    *  Quit lives. Turning it off is for setups where something else carries
    *  those actions, like Omarchy 4's bar widget. */
   trayIcon: boolean;
+  /** Whether the tray icon is one colour instead of the mark's own (#300):
+   *  white on Linux, and on macOS the menu bar's own white or black. */
+  trayIconWhite: boolean;
   /** Whether the surfaces that can show today's date do: the tray icon,
    *  which *becomes* the date because a tray host draws icons and nothing
    *  else, and the Omarchy bar widget, which reads it from the feed. */
@@ -384,6 +387,7 @@ export type SettingValues = {
   taskNotificationsEnabled: boolean;
   keepRemindersOnScreen: boolean;
   trayIcon: boolean;
+  trayIconWhite: boolean;
   appearance: Appearance;
   autoLightTheme: Appearance;
   autoDarkTheme: Appearance;
