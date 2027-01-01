@@ -929,6 +929,21 @@
     }
   }
 
+  /** Answers beside the box, as `toggleShowDate` does. */
+  let trayWhiteNote = $state<{ text: string; kind: 'info' | 'error' } | null>(null);
+  async function toggleTrayIconWhite(box: HTMLInputElement) {
+    trayWhiteNote = { text: 'Applying…', kind: 'info' };
+    try {
+      settings = await setSetting('trayIconWhite', box.checked);
+      trayWhiteNote = { text: 'Saved', kind: 'info' };
+    } catch (e) {
+      trayWhiteNote = { text: String(e), kind: 'error' };
+      // The click already flipped the box. Put back by hand: what is stored
+      // has not changed, so Svelte sees nothing to draw again.
+      box.checked = settings?.trayIconWhite ?? false;
+    }
+  }
+
   async function toggleTrayIcon(on: boolean) {
     note = null;
     try {
@@ -1953,6 +1968,32 @@
         {:else}
           The tray provides Quit and Sync. Keep another way to access these
           actions available when hiding it.
+        {/if}
+      </p>
+
+      <!-- One switch, named for what each desktop makes of it: a Linux panel
+           draws the icon it is given, while macOS colours it to suit the
+           menu bar, and there the answer may be black. -->
+      <div class="inline">
+        <label class="check">
+          <input
+            type="checkbox"
+            checked={settings?.trayIconWhite ?? false}
+            disabled={!settings}
+            onchange={(e) => toggleTrayIconWhite(e.currentTarget)}
+          />
+          {settings?.desktop === 'macos' ? "Match the menu bar's color" : 'White tray icon'}
+        </label>
+        {#if trayWhiteNote}
+          <span class="rownote" class:err={trayWhiteNote.kind === 'error'} data-testid="tray-white-note">{trayWhiteNote.text}</span>
+        {/if}
+      </div>
+      <p class="hint" data-testid="tray-white-hint">
+        {#if settings?.desktop === 'macos'}
+          macOS draws the icon in white or black, like the icons beside it.
+        {:else}
+          Easier to see on a dark panel, and today's date turns white too.
+          Leave it off if your panel is light.
         {/if}
       </p>
 

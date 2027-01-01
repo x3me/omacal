@@ -87,6 +87,7 @@ const SHOW_WEEK_NUMBERS_KEY: &str = "show_week_numbers";
 const WEEK_VIEW_DAYS_KEY: &str = "week_view_days";
 const HIDE_WEEKENDS_KEY: &str = "hide_weekends";
 const TRAY_ICON_KEY: &str = "tray_icon";
+const TRAY_ICON_WHITE_KEY: &str = "tray_icon_white";
 const QUIT_ON_CLOSE_KEY: &str = "quit_on_close";
 const AUTOSTART_KEY: &str = "autostart";
 /// "1" once the user has answered how OmaCal starts at login (migration 0018).
@@ -714,6 +715,10 @@ pub struct AppSettings {
     /// the Omarchy 4 bar widget being the case this was built for, driving
     /// the app over the single-instance flags (`--sync-now`, `--quit`).
     pub tray_icon: bool,
+    /// Whether the tray icon is one colour instead of the mark's own (#300):
+    /// white on Linux, date included, and on macOS whatever the menu bar's
+    /// other icons are. Off by default, for [`Self::show_date`]'s reason.
+    pub tray_icon_white: bool,
     /// Which palette the app wears: the desktop's, or one of omacal's own
     /// themes. **`Auto` by default**: the Omarchy theme if there is one, as
     /// omacal has always done, and otherwise the theme chosen for the side
@@ -1241,6 +1246,7 @@ fn settings_from_map(
         // garbage both keep the icon — losing the quit affordance must take
         // an explicit "0", never a typo.
         tray_icon: get(TRAY_ICON_KEY).map(|v| v != "0").unwrap_or(true),
+        tray_icon_white: get(TRAY_ICON_WHITE_KEY).map(|v| v == "1").unwrap_or(false),
         quit_on_close: parse_quit_on_close(get(QUIT_ON_CLOSE_KEY)),
         appearance: parse_appearance(get(APPEARANCE_KEY)),
         auto_light_theme: auto.light(),
@@ -1887,6 +1893,8 @@ pub enum Setting {
     /// Applied to the running tray in the same breath — a visibility toggle
     /// that only took effect next launch would read as broken every time.
     TrayIcon(bool),
+    /// The tray is redressed on the spot.
+    TrayIconWhite(bool),
     /// Repaints on the spot through the same `theme-changed` event the
     /// Omarchy watcher emits, and moves GTK's dark hint with it: WebKitGTK
     /// draws `<select>` popups from the GTK theme, not the page.
@@ -2012,6 +2020,7 @@ impl Setting {
         matches!(
             self,
             Setting::TrayIcon(_)
+                | Setting::TrayIconWhite(_)
                 | Setting::ShowDate(_)
                 | Setting::MenubarLabelFormat(_)
                 | Setting::MenubarDateFormat { .. }
@@ -2113,6 +2122,7 @@ pub(crate) async fn store(pool: &SqlitePool, setting: &Setting) -> Result<(), Se
         S::TaskNotificationsEnabled(on) => write(pool, TASK_NOTIFICATIONS_KEY, flag(*on)).await?,
         S::KeepRemindersOnScreen(on) => write(pool, KEEP_REMINDERS_KEY, flag(*on)).await?,
         S::TrayIcon(on) => write(pool, TRAY_ICON_KEY, flag(*on)).await?,
+        S::TrayIconWhite(on) => write(pool, TRAY_ICON_WHITE_KEY, flag(*on)).await?,
         S::Appearance(a) => write(pool, APPEARANCE_KEY, a.as_str()).await?,
         // The pair is only worn off Omarchy, where a plain Light or Dark is
         // its successor: stored as that, as `AutoPair::from_stored` reads it.
@@ -2431,6 +2441,7 @@ mod tests {
         assert!(matches!(read(json!({"key": "showWeekNumbers", "value": true})), Setting::ShowWeekNumbers(true)));
         assert!(matches!(read(json!({"key": "keepRemindersOnScreen", "value": true})), Setting::KeepRemindersOnScreen(true)));
         assert!(matches!(read(json!({"key": "hideWeekends", "value": true})), Setting::HideWeekends(true)));
+        assert!(matches!(read(json!({"key": "trayIconWhite", "value": true})), Setting::TrayIconWhite(true)));
         assert!(matches!(
             read(json!({"key": "calendarGroups", "value": [{"name": "Work", "calendarIds": [1, 2]}]})),
             Setting::CalendarGroups(ref g) if g == &[CalendarGroup { name: "Work".into(), calendar_ids: vec![1, 2] }]
@@ -3931,6 +3942,20 @@ mod tests {
         assert!(!read_settings(&p).await.show_date);
         write(&p, SHOW_DATE_KEY, "yes").await.unwrap();
         assert!(!read_settings(&p).await.show_date);
+    }
+
+    /// #300. A fresh install keeps the mark's colours, the switch round-trips,
+    /// and the running tray is told, since a switch that waits for the next
+    /// minute looks like one that does nothing.
+    #[tokio::test]
+    async fn the_white_tray_icon_is_off_until_asked_for_and_applies_at_once() {
+        let p = pool().await;
+        assert!(!read_settings(&p).await.tray_icon_white);
+        assert!(set(&p, Setting::TrayIconWhite(true)).await.unwrap().tray_icon_white);
+        assert!(!set(&p, Setting::TrayIconWhite(false)).await.unwrap().tray_icon_white);
+        write(&p, TRAY_ICON_WHITE_KEY, "yes").await.unwrap();
+        assert!(!read_settings(&p).await.tray_icon_white);
+        assert!(Setting::TrayIconWhite(true).shows_on_menu_surfaces());
     }
 
     /// The hide-weekends switch round-trips through `Setting`, and a fresh

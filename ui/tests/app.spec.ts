@@ -8501,6 +8501,46 @@ test.describe("App: showing today's date", () => {
     await expect(modal.getByRole('alert')).toHaveCount(0);
   });
 
+  /** #300. Named for what it does on each desktop: a Linux panel gets a white
+   *  icon, and macOS picks white or black itself. */
+  for (const [desktop, label, hint] of [
+    ['linux', 'White tray icon', 'Leave it off if your panel is light'],
+    ['omarchy', 'White tray icon', 'Leave it off if your panel is light'],
+    ['macos', "Match the menu bar's color", 'white or black, like the icons beside it'],
+  ] as const) {
+    test(`the tray icon can be one colour on ${desktop}, and is remembered`, async ({ page }) => {
+      await page.addInitScript(([k, d]) => {
+        if (!sessionStorage.getItem(k)) sessionStorage.setItem(k, JSON.stringify({ desktop: d }));
+      }, ['omacal-stub-settings', desktop] as const);
+      await page.goto(app('writable'));
+      const modal = page.getByRole('dialog', { name: 'Settings' });
+      const openPane = async () => {
+        await page.getByRole('button', { name: 'Menu' }).click();
+        await page.getByRole('button', { name: 'Settings…' }).click();
+        await modal.getByRole('tab', { name: 'Menu bar' }).click();
+      };
+      await openPane();
+      const box = modal.getByLabel(label, { exact: true });
+      await expect(box).not.toBeChecked();
+      await expect(modal.getByTestId('tray-white-hint')).toContainText(hint);
+
+      await box.check();
+      expect(await page.evaluate(() => window.__harness.settingValues('trayIconWhite'))).toEqual([true]);
+      await expect(modal.getByTestId('tray-white-note')).toHaveText('Saved');
+
+      await page.keyboard.press('Escape');
+      await expect(modal).toHaveCount(0);
+      await openPane();
+      await expect(modal.getByLabel(label, { exact: true })).toBeChecked();
+
+      // A save that fails says so, and the box goes back to what is stored.
+      await page.evaluate(() => window.__harness.failNextSetting('trayIconWhite', 'Could not save.'));
+      await modal.getByLabel(label, { exact: true }).click();
+      await expect(modal.getByTestId('tray-white-note')).toContainText('Could not save.');
+      await expect(modal.getByLabel(label, { exact: true })).toBeChecked();
+    });
+  }
+
   test("today's date can be asked for, and is remembered", async ({ page }) => {
     // Asked for 2026-09-04. One switch dresses two surfaces: the tray icon
     // *becomes* the date, because a tray host draws icons and nothing else,
