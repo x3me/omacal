@@ -72,7 +72,7 @@ gtk = "0.18"
 # The suspend watcher's bus client (resume.rs). Already in the tree twice —
 # notify-rust and the keyring's secret-service both ride zbus — so pinning
 # the same major adds no new compilation, only the right to import it.
-zbus = "5"
+zbus = "6"
 futures-util = { version = "0.3", default-features = false }
 
 # macOS. The objc2 quartet is the real transport (notify_mac.rs):
