@@ -198,6 +198,55 @@ pub(crate) fn action_for_key(actions: &[Action], key: &str) -> Option<Action> {
         .cloned()
 }
 
+/// One of the daemon's two signals about a notification, by its id.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Heard {
+    Invoked(u32, String),
+    Closed(u32),
+}
+
+/// Runs what each click on notification `id` stands for, until the daemon
+/// says it has closed.
+///
+/// Until then, not until the first click: a daemon may keep a clicked
+/// notification and offer it again from its history or log, and a sender that
+/// has stopped listening leaves that second click with nobody to answer it.
+/// One that closes it on the click, as most do, says so right after.
+///
+/// **An invitation is answered once.** Clicked again, perhaps hours later,
+/// its card opens the event instead. The answer may have been changed since,
+/// and a click on an old card must not quietly change it back.
+#[cfg(target_os = "linux")]
+pub(crate) fn hear_clicks(
+    id: u32,
+    actions: &[Action],
+    signals: impl IntoIterator<Item = Heard>,
+    mut on_action: impl FnMut(Action),
+) {
+    let mut answered = false;
+    for signal in signals {
+        match signal {
+            Heard::Closed(n) if n == id => break,
+            Heard::Invoked(n, key) if n == id => {
+                let Some(action) = action_for_key(actions, &key) else { continue };
+                match action {
+                    Action::AcceptInvite { event_id, start_ms }
+                    | Action::RespondInvite { event_id, start_ms, .. } => {
+                        // The window lands on the start alone; an invitation
+                        // carries no end to give it.
+                        let open = Action::OpenEvent { event_id, start_ms, end_ms: start_ms };
+                        on_action(if answered { open } else { action });
+                        answered = true;
+                    }
+                    other => on_action(other),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NotifyError {
     /// The transport would not take it. On macOS this is ordinary — see
@@ -472,10 +521,10 @@ impl Notifier for RecordingNotifier {
 /// while this block only carries bytes to the bus and clicks back from it.
 ///
 /// **Clicks flow through `on_action`.** The daemon reports an invoked action
-/// as a D-Bus signal for the notification's id, and `notify-rust` surfaces it
-/// only to a caller that keeps the handle and blocks on it — so each posted
-/// notification that could be acted on parks one thread in
-/// `wait_for_action`, which returns on click *or* dismissal. The callback is
+/// as a D-Bus signal for the notification's id. `notify-rust` surfaces only
+/// the first one (`wait_for_action` returns on it), so the signals are read
+/// here instead: each posted notification that could be acted on parks one
+/// thread in [`hear_clicks`], which returns when it closes. The callback is
 /// injected once at startup (`set_on_action`) rather than passed per post,
 /// so [`Notifier`]'s signature — and every tested caller of it — stays
 /// untouched.
@@ -492,6 +541,31 @@ impl DbusNotifier {
     pub(crate) fn set_on_action(&self, f: std::sync::Arc<dyn Fn(Action) + Send + Sync>) {
         let _ = self.on_action.set(f);
     }
+}
+
+/// The daemon's signals about any notification, from this moment on.
+#[cfg(target_os = "linux")]
+fn daemon_signals() -> zbus::Result<impl Iterator<Item = Heard> + Send> {
+    let conn = zbus::blocking::Connection::session()?;
+    let daemon = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )?;
+    Ok(daemon.receive_all_signals()?.filter_map(|message| {
+        match message.header().member()?.as_str() {
+            "ActionInvoked" => {
+                let (id, key) = message.body().deserialize::<(u32, String)>().ok()?;
+                Some(Heard::Invoked(id, key))
+            }
+            "NotificationClosed" => {
+                let (id, _reason) = message.body().deserialize::<(u32, u32)>().ok()?;
+                Some(Heard::Closed(id))
+            }
+            _ => None,
+        }
+    }))
 }
 
 #[cfg(target_os = "linux")]
@@ -521,22 +595,28 @@ impl Notifier for DbusNotifier {
             };
         }
 
+        // Listening is only worth a thread when a click could mean something —
+        // actions to hear about and a dispatcher to tell. It starts before the
+        // notification is up, so no click comes too early to be heard; and a
+        // notification that cannot be clicked still says what it has to say.
+        let on_action = self.on_action.get().cloned().filter(|_| !n.actions.is_empty());
+        let listening = on_action.and_then(|on_action| match daemon_signals() {
+            Ok(signals) => Some((on_action, signals)),
+            Err(e) => {
+                tracing::warn!(%e, "clicks on this notification will not be heard");
+                None
+            }
+        });
+
         let handle = builder.show().map_err(|e| NotifyError::Unavailable(e.to_string()))?;
 
-        // Dropping the handle leaves the notification up; it only forfeits
-        // the click. So the thread is parked only when a click could mean
-        // something — actions to hear about and a dispatcher to tell.
-        if let Some(cb) = self.on_action.get().cloned() {
-            if !n.actions.is_empty() {
-                let actions = n.actions.clone();
-                std::thread::spawn(move || {
-                    handle.wait_for_action(move |key| {
-                        if let Some(action) = action_for_key(&actions, key) {
-                            cb(action);
-                        }
-                    });
-                });
-            }
+        if let Some((on_action, signals)) = listening {
+            let actions = n.actions.clone();
+            // The handle goes along: it holds the connection the notification
+            // was posted on, which is how a daemon tells who would answer.
+            std::thread::spawn(move || {
+                hear_clicks(handle.id(), &actions, signals, |action| on_action(action));
+            });
         }
         Ok(())
     }
@@ -750,6 +830,61 @@ mod tests {
             Some(Action::OpenEvent { event_id: 1, start_ms: T0900Z, end_ms: T0900Z + HOUR }),
             "clicking a reminder opens the app on the occurrence"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clicks(actions: &[Action], signals: &[Heard]) -> Vec<Action> {
+        let mut done = Vec::new();
+        hear_clicks(5, actions, signals.iter().cloned(), |action| done.push(action));
+        done
+    }
+
+    #[cfg(target_os = "linux")]
+    fn click(id: u32, key: &str) -> Heard {
+        Heard::Invoked(id, key.into())
+    }
+
+    /// A daemon that keeps a clicked notification offers it again, from its
+    /// history or log, and every click there has to land.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notification_answers_every_click_until_it_closes() {
+        let reminder =
+            notification_for(&due(Some("Standup"), None, Some("https://meet/x")), SOFIA).actions;
+        let open = Action::OpenEvent { event_id: 1, start_ms: T0900Z, end_ms: T0900Z + HOUR };
+        assert_eq!(
+            clicks(&reminder, &[click(5, "default"), click(5, "join"), click(5, "default")]),
+            [open.clone(), Action::Join("https://meet/x".into()), open.clone()],
+        );
+        assert_eq!(
+            clicks(&reminder, &[click(5, "default"), Heard::Closed(5), click(5, "default")]),
+            [open],
+            "closed, its id can be another notification's",
+        );
+    }
+
+    /// Every listener hears about every notification on the desktop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_notifications_signals_are_not_this_ones() {
+        let reminder = notification_for(&due(Some("Standup"), None, None), SOFIA).actions;
+        assert_eq!(clicks(&reminder, &[click(6, "default")]), []);
+        assert_eq!(clicks(&reminder, &[Heard::Closed(6), click(5, "snooze")]), [SNOOZE_THIS]);
+    }
+
+    /// Accepted from the card, then declined in the app: a later click on the
+    /// same card must not accept it again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_invitation_is_answered_once_and_opened_after_that() {
+        let accept = Action::AcceptInvite { event_id: 7, start_ms: T0900Z };
+        let open = Action::OpenEvent { event_id: 7, start_ms: T0900Z, end_ms: T0900Z };
+        let twice = [click(5, "default"), click(5, "default"), click(5, "default")];
+        assert_eq!(clicks(std::slice::from_ref(&accept), &twice), [accept, open.clone(), open.clone()]);
+
+        let maybe = Action::RespondInvite { event_id: 7, start_ms: T0900Z, response: InviteResponse::Maybe };
+        let no = Action::RespondInvite { event_id: 7, start_ms: T0900Z, response: InviteResponse::Decline };
+        assert_eq!(clicks(&[maybe.clone(), no], &[click(5, "maybe"), click(5, "decline")]), [maybe, open]);
     }
 
     /// The click's payload is the `Due`'s own occurrence — id, anchor, end —
