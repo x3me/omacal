@@ -118,6 +118,8 @@ export type Harness = {
    *  could not make would: what the Settings specs use to reach a failed
    *  save that no refusal can produce. */
   failNextSetting(key: string, message: string): void;
+  /** Makes every `set_setting` reject with `message`, until told `null`. */
+  failEverySetting(message: string | null): void;
   /** Make the next call to `set_calendar_selected` or `set_calendar_sync` reject —
    *  what a CalendarPopover spec uses to drive the failed-toggle path. */
   failNextCalendarCall(cmd: 'set_calendar_selected' | 'set_calendars_shown' | 'set_calendar_sync' | 'set_task_completed' | 'add_google_calendar', message: string): void;
@@ -256,6 +258,7 @@ let failUpdateOnce: string | null = null;
 let failCreateOnce: string | null = null;
 let failOpenLocationOnce: string | null = null;
 let failSettingOnce: { key: string; message: string } | null = null;
+let failAllSettings: string | null = null;
 let failCalendarOnce: { cmd: string; message: string } | null = null;
 /** Held search calls, oldest first — see `holdNextSearch`. Module level, like
  *  the calendar and event parks beside it: the harness object that releases
@@ -413,6 +416,9 @@ const harness: Harness = {
   },
   failNextSetting(key, message) {
     failSettingOnce = { key, message };
+  },
+  failEverySetting(message) {
+    failAllSettings = message;
   },
   failNextUpdate(message) {
     failUpdateOnce = message;
@@ -1471,6 +1477,7 @@ export function installTauriStub(scenario: string): Harness {
       // would let a form which forgot its own guard pass every spec.
       case 'set_setting': {
         const { key, value } = args.setting as { key: string; value: any };
+        if (failAllSettings !== null) throw new Error(failAllSettings);
         if (failSettingOnce?.key === key) {
           const { message } = failSettingOnce;
           failSettingOnce = null;
