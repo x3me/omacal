@@ -84,7 +84,7 @@ pub(crate) fn face(day: Option<u32>, white: bool, macos: bool) -> (Image<'static
 /// The same picture in white. Recoloured here rather than drawn as another
 /// thirty-two files, which would have to be kept in step with these.
 fn in_white(icon: &Image<'_>) -> Image<'static> {
-    let rgba = icon.rgba().chunks_exact(4).flat_map(|p| [255, 255, 255, p[3]]).collect();
+    let rgba = icon.rgba().as_chunks::<4>().0.iter().flat_map(|p| [255, 255, 255, p[3]]).collect();
     Image::new_owned(rgba, icon.width(), icon.height())
 }
 
@@ -94,7 +94,7 @@ mod tests {
 
     /// The colours and the see-through-ness of a picture, apart.
     fn split(img: &Image<'_>) -> (Vec<[u8; 3]>, Vec<u8>) {
-        img.rgba().chunks_exact(4).map(|p| ([p[0], p[1], p[2]], p[3])).unzip()
+        img.rgba().as_chunks::<4>().0.iter().map(|p| ([p[0], p[1], p[2]], p[3])).unzip()
     }
 
     /// #300, whose reporter had the date in the tray: white covers the date
